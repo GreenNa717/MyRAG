@@ -1,0 +1,18 @@
+# 构建镜像时排除的目录，避免把本机数据与依赖打进镜像
+.git
+.gitignore
+.venv
+**/.venv
+**/__pycache__
+**/*.pyc
+node_modules
+**/node_modules
+**/.next
+.local
+.tmp
+.screenshots
+mock_nas
+*.log
+.env
+.env.*
+!.env.example

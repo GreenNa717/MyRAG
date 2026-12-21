@@ -1,0 +1,88 @@
+# 析源 · 竞赛团队 NAS 智能档案馆
+
+部署在团队局域网里的一套「资料管家 + 备赛军师」：把散落在 NAS 与各台电脑上的往届代码、报告、赛题自动去重配对、解析入库，再用带引用的问答把经验捞出来。
+
+- **存**：网页投递或扫描 NAS，AI 自动识别归属、判重、配对，人工一键批准才入库。
+- **管**：项目卡片、完整文件履历、一键归档锁死；成员毕业只封账号，历史署名永久保留。
+- **查**：自然语言问答，回答必带 `[1][2]` 角标，点开就是报告原文或高亮源码。
+- **用**：多项目横向对比；粘贴新赛题即出《备赛开局清单》——相似项目、可复用代码、往年避坑。
+
+技术栈：FastAPI + PostgreSQL（pgvector 可选）+ Next.js 16 / React 19 / Tailwind 4。默认 `AI_PROVIDER=mock`，不配 Key 也能跑通全链路。
+
+---
+
+## 目录结构
+
+```
+├── backend/            # FastAPI 后端
+│   ├── app/api/        # 路由：auth/users/projects/files/reviews/scanner/dashboard/chat/compare/strategy
+│   ├── app/core/       # 配置、数据库、鉴权、AI 客户端（供应商注册表）
+│   ├── app/models/     # SQLAlchemy ORM
+│   └── app/services/   # 业务：classify/scanner/review/ingest/parsers/code_splitter/retrieval/strategy
+├── frontend/           # Next.js 前端（单文件首页 + 应用四页 + 对比 + 军师 + 成员管理）
+│   └── src/{app,components,lib}
+├── db/                 # schema.sql 与 migrations（pgvector 升级）
+├── mock_nas/           # 本地演示用 NAS 目录（可替换为真实只读挂载）
+├── docs/deploy.md      # 部署与运维手册
+├── docker-compose.yml  # db + backend + frontend 一键编排
+└── nas.md              # 产品需求与工程规范（核心宪法文档）
+```
+
+---
+
+## 快速启动（Windows 本机）
+
+```powershell
+# 1. 数据库（项目内独立集群，端口 5433）
+pg_ctl -D .local/pgdata -o "-p 5433" -l .local/pg.log start
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/schema.sql   # 仅首次
+
+# 2. 后端（8000）
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
+
+# 3. 前端（3000）
+cd frontend
+npm install      # 仅首次
+npm run build
+npm start
+```
+
+浏览器打开 <http://localhost:3000>，默认管理员 `admin / admin123`（首次启动自动创建，登录后请改密码）。
+
+服务器部署、NAS 只读挂载、备份与 pgvector 升级见 [docs/deploy.md](docs/deploy.md)。
+
+---
+
+## 页面地图
+
+| 页面 | 路径 | 谁能看 | 作用 |
+| :--- | :--- | :--- | :--- |
+| 首页 | `/` | 所有人 | 产品介绍、七步链路、指标演示 |
+| 对话 | `/chat` | 登录用户 | 流式问答 + 引用原文预览（源码高亮 + 真实行号） |
+| 仪表盘 | `/dashboard` | 登录用户 | 资产、待审、索引健康（含失败重试）、检索质量 |
+| 审核台 | `/review` | 管理员 | 建议单批准入库 / 退回 / 扫描 NAS |
+| 档案馆 | `/archive` | 登录用户 | 项目卡片筛选、投递资料、项目详情、归档锁死 |
+| 项目对比 | `/compare` | 登录用户 | 选 2~3 个项目看结构化差异表 |
+| 备赛军师 | `/strategy` | 登录用户 | 粘贴或上传赛题，生成《备赛开局清单》 |
+| 成员管理 | `/members` | 管理员 | 建号、改角色、毕业归档、重置密码 |
+
+主要接口：`POST /api/auth/login`、`POST /api/files/upload`、`POST /api/reviews/{id}/approve`、`POST /api/nas/scan`、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`。
+
+---
+
+## 文档
+
+| 文档 | 内容 |
+| :--- | :--- |
+| [nas.md](nas.md) | 产品需求、技术架构、数据库设计、API 与切分规范、里程碑（核心宪法） |
+| [docs/deploy.md](docs/deploy.md) | 本机开发、Docker 部署、NAS 挂载、备份恢复、故障排查 |
+| [HomePromet.md](HomePromet.md) | 首页设计规范（双主题、七光标、链路演示） |
+
+---
+
+## 当前状态
+
+- M1 底座与扫描审核、M2 双轨解析（tree-sitter + PDF/Word/PPT）、M3 混合检索与 SSE 问答、M4 引用溯源与多项目对比、M5 备赛军师与失败重试，均已可用。
+- 默认 mock 模型保证离线可演示；真实模型通过 `.env` 切换，业务代码零改动。
+- 已归档项目只读锁死；所有删除只作用于数据库索引，绝不动 NAS 原始文件。

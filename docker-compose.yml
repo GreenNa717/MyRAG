@@ -1,0 +1,77 @@
+# 竞赛团队 NAS 智能档案馆 —— 一键部署编排
+#
+# 三个容器：db（PostgreSQL + pgvector）、backend（FastAPI）、frontend（Next.js）。
+# NAS 以只读方式挂载进后端容器，业务代码只读不写，杜绝误删原始资料。
+#
+# 首次启动：
+#   1. 复制 .env.example 为 .env.docker 并修改密码与 NAS 路径
+#   2. docker compose up -d --build
+#   3. 浏览器打开 http://<宿主机IP>:3000
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-myrag}
+      POSTGRES_USER: ${POSTGRES_USER:-myrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-myrag_change_me}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      # 首次初始化时自动建表；已有数据卷时不会重复执行
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-myrag} -d ${POSTGRES_DB:-myrag}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # 容器内通过服务名访问数据库
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-myrag}:${POSTGRES_PASSWORD:-myrag_change_me}@db:5432/${POSTGRES_DB:-myrag}
+      JWT_SECRET: ${JWT_SECRET:-please-change-this-secret}
+      # NAS 只读挂载点与网页投递目录
+      NAS_ROOT: /data/nas_archive
+      UPLOAD_ROOT: /data/uploads
+      AI_PROVIDER: ${AI_PROVIDER:-mock}
+      AI_CHAT_BASE_URL: ${AI_CHAT_BASE_URL:-}
+      AI_CHAT_API_KEY: ${AI_CHAT_API_KEY:-}
+      AI_CHAT_MODEL: ${AI_CHAT_MODEL:-}
+      AI_EMBED_BASE_URL: ${AI_EMBED_BASE_URL:-}
+      AI_EMBED_API_KEY: ${AI_EMBED_API_KEY:-}
+      AI_EMBED_MODEL: ${AI_EMBED_MODEL:-}
+      AI_EMBED_DIM: ${AI_EMBED_DIM:-1024}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-admin123}
+    volumes:
+      # 宿主机上的 NAS 挂载点（只读）。Linux 上先 mount 到 /mnt/nas/competitions
+      - ${NAS_HOST_PATH:-./mock_nas}:/data/nas_archive:ro
+      # 网页投递暂存区，持久化保存
+      - uploads_data:/data/uploads
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        # 浏览器直连后端的地址；与前端同源反向代理时留空
+        NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://localhost:8000}
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+
+volumes:
+  db_data:
+  uploads_data:

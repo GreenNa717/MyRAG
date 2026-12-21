@@ -1,0 +1,165 @@
+# 部署与运维
+
+本文覆盖三种场景：本机开发（Windows，不用 Docker）、团队服务器部署（Docker Compose）、日常备份与升级。
+所有可变配置都通过环境变量注入，代码里不存在硬编码路径与密钥。
+
+---
+
+## 1. 部署形态一览
+
+| 场景 | 数据库 | 后端 | 前端 | 适用 |
+| :--- | :--- | :--- | :--- | :--- |
+| 本机开发 | 项目内独立 PostgreSQL 集群（端口 5433） | uvicorn 直跑 | `next start`（端口 3000） | 单人开发、演示 |
+| 团队服务器 | `pgvector/pgvector:pg17` 容器 | FastAPI 容器（8000） | Next.js 容器（3000） | 局域网长期使用 |
+
+默认 AI 供应商是 `mock`：不填任何 API Key 也能跑通扫描、解析、检索、流式问答全链路。
+接入真实模型只需改 `.env` 里的 `AI_PROVIDER` 与四组 `AI_*` 变量，无需改代码。
+
+---
+
+## 2. 本机开发（Windows）
+
+### 2.1 数据库
+
+项目使用独立集群，数据目录在 `.local/pgdata`，不污染系统安装的 PostgreSQL。
+
+```powershell
+# 启动（端口 5433）
+pg_ctl -D .local/pgdata -o "-p 5433" -l .local/pg.log start
+
+# 首次建表
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/schema.sql
+```
+
+### 2.2 后端
+
+```powershell
+cd backend
+.\.venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
+```
+
+依赖升级（使用 uv，比 pip 快且能复用缓存）：
+
+```powershell
+uv pip install --python backend\.venv\Scripts\python.exe -r backend\requirements.txt
+```
+
+### 2.3 前端
+
+```powershell
+cd frontend
+npm install          # 首次
+npm run build        # 每次改完前端都要重新编译
+npm start            # 生产模式，端口 3000
+```
+
+浏览器打开 `http://localhost:3000`。首次启动会自动创建管理员：`admin / admin123`，登录后请在成员管理里改密码。
+
+> 注意：Windows 上 `127.0.0.1:3000` 可能被其它程序占用，统一用 `http://localhost:3000` 访问。
+
+---
+
+## 3. 团队服务器部署（Docker Compose）
+
+### 3.1 准备 NAS 挂载
+
+业务代码不实现 SMB/NFS 客户端，一律由宿主机把 NAS 挂成本地目录，再只读映射进容器：
+
+```bash
+# Debian / Ubuntu 示例：把 NAS 共享挂到 /mnt/nas/competitions
+sudo mkdir -p /mnt/nas/competitions
+sudo mount -t cifs //192.168.1.10/competitions /mnt/nas/competitions \
+  -o username=nas_user,password=nas_password,ro,uid=1000,gid=1000
+
+# 写入 /etc/fstab 实现开机自动挂载（同样带 ro）
+```
+
+### 3.2 配置环境变量
+
+在仓库根目录创建 `.env.docker`（参考 `.env.example`，至少改这几项）：
+
+```dotenv
+POSTGRES_PASSWORD=换成强密码
+JWT_SECRET=用 python -c "import secrets;print(secrets.token_urlsafe(48))" 生成
+NAS_HOST_PATH=/mnt/nas/competitions
+NEXT_PUBLIC_API_BASE=http://192.168.1.100:8000
+BOOTSTRAP_ADMIN_PASSWORD=首次登录密码
+```
+
+> `NEXT_PUBLIC_API_BASE` 是**构建期**变量，决定浏览器直连哪个后端地址，必须是局域网内可访问的地址；
+> 改成同源反向代理部署时留空，由 Nginx/Caddy 把 `/api` 转发到 `backend:8000`。
+
+### 3.3 启动
+
+```bash
+docker compose --env-file .env.docker up -d --build
+docker compose ps
+docker compose logs -f backend
+```
+
+首次启动时 `db` 容器会自动执行 `db/schema.sql` 建表；数据目录已存在时不会重复执行。
+浏览器访问 `http://<服务器IP>:3000`。
+
+### 3.4 可选：统一入口与 HTTPS
+
+需要单端口访问时，在宿主机加一层反向代理（不放进 compose，避免多一套配置要维护）：
+
+```caddyfile
+:80 {
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+```
+
+此时把 `NEXT_PUBLIC_API_BASE` 置空并重新构建前端镜像即可。
+
+---
+
+## 4. 备份与恢复
+
+只备份业务库，向量可由 NAS 重新扫描重建，不必进备份包。
+
+```bash
+# 每日备份（示例：crontab 03:20 执行）
+docker compose exec -T db pg_dump -U myrag -d myrag -Fc > /backup/myrag_$(date +%F).dump
+
+# 恢复
+docker compose exec -T db pg_restore -U myrag -d myrag --clean --if-exists < /backup/myrag_2026-12-21.dump
+```
+
+网页投递的原始文件在 `uploads_data` 卷里，需要一并备份时：
+
+```bash
+docker run --rm -v myrag_uploads_data:/data -v /backup:/backup alpine \
+  tar czf /backup/uploads_$(date +%F).tar.gz -C /data .
+```
+
+---
+
+## 5. pgvector 升级
+
+当前 `embedding` 列使用 `real[]`，应用层做余弦计算，因此**不装 pgvector 也能跑**。
+数据量上来后可按下面步骤原地切到 pgvector 索引，无需重建数据：
+
+```bash
+docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/001_vector_upgrade.sql
+```
+
+升级后重启后端：`docker compose restart backend`。
+
+---
+
+## 6. 常见问题
+
+| 现象 | 原因与处理 |
+| :--- | :--- |
+| 打开页面空白 / 接口 401 | 后端未启动或 `NEXT_PUBLIC_API_BASE` 写错；先访问 `/api/health` 确认。 |
+| 端口 3000 被占用 | Windows 上常见，改用 `http://localhost:3000`，或改 `FRONTEND_PORT` 后重启。 |
+| 上传后项目里没有文件 | 文件停在待审队列，需要管理员在审核台批准，批准后才会切分入库。 |
+| 文件索引失败 | 项目详情里能看到失败原因；仪表盘「索引健康」卡片可直接重试。 |
+| 提示「旧版 Word 无法解析」 | `.doc/.ppt` 二进制格式无可靠纯 Python 解析器，请另存为 `.docx/.pptx` 后重新投递。 |
+| 问答总说找不到资料 | 检查项目状态是否为 `draft/archived`（待审项目不参与检索），以及文件是否为 `READY`。 |
