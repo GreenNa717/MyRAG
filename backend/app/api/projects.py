@@ -1,0 +1,220 @@
+"""档案馆：项目卡片查询、详情、手工建项、归档锁死。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user, require_admin
+from app.core.db import get_session
+from app.models.entities import FileAsset, Project, ProjectMember, User
+
+router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+class CreateProjectRequest(BaseModel):
+    """管理员手工建项。AI 自动建项走审核批准流程，不经过这里。"""
+
+    name: str = Field(min_length=1, max_length=255)
+    competition: str | None = None
+    year: int | None = None
+    track: str | None = None
+    summary: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    status: str = Field(default="draft", pattern="^(pending_review|draft|archived)$")
+
+
+class UpdateProjectRequest(BaseModel):
+    """项目字段微调。已归档项目不允许修改。"""
+
+    name: str | None = None
+    competition: str | None = None
+    year: int | None = None
+    track: str | None = None
+    summary: str | None = None
+    tags: list[str] | None = None
+    status: str | None = Field(default=None, pattern="^(pending_review|draft|archived)$")
+
+
+def project_public(p: Project, file_count: int = 0) -> dict:
+    """项目卡片的对外结构。file_count 由调用方聚合后传入，避免 N+1 查询。"""
+    return {
+        "id": str(p.id),
+        "name": p.name,
+        "competition": p.competition,
+        "year": p.year,
+        "track": p.track,
+        "summary": p.summary,
+        "tags": p.tags,
+        "status": p.status,
+        "source": p.source,
+        "file_count": file_count,
+        "locked_at": p.locked_at.isoformat() if p.locked_at else None,
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+    }
+
+
+@router.get("")
+async def list_projects(
+    year: int | None = None,
+    track: str | None = None,
+    project_status: str | None = Query(default=None, alias="status"),
+    q: str | None = None,
+    limit: int = Query(default=100, le=500),
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[dict]:
+    """项目卡片列表，支持年份 / 赛道 / 状态 / 关键词筛选。"""
+    stmt = select(Project).order_by(Project.year.desc().nullslast(), Project.created_at.desc())
+    if year is not None:
+        stmt = stmt.where(Project.year == year)
+    if track:
+        stmt = stmt.where(Project.track == track)
+    if project_status:
+        stmt = stmt.where(Project.status == project_status)
+    if q:
+        stmt = stmt.where(Project.name.ilike(f"%{q}%"))
+    projects = (await session.execute(stmt.limit(limit))).scalars().all()
+
+    # 一次聚合所有项目的文件数，避免逐行查询
+    counts: dict[uuid.UUID, int] = {}
+    if projects:
+        rows = (
+            await session.execute(
+                select(FileAsset.project_id, func.count(FileAsset.id))
+                .where(
+                    FileAsset.project_id.in_([p.id for p in projects]),
+                    FileAsset.is_deleted.is_(False),
+                )
+                .group_by(FileAsset.project_id)
+            )
+        ).all()
+        counts = {pid: cnt for pid, cnt in rows if pid}
+
+    return [project_public(p, counts.get(p.id, 0)) for p in projects]
+
+
+@router.get("/{project_id}")
+async def get_project(
+    project_id: uuid.UUID,
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """项目详情：卡片信息 + 文件清单 + 索引状态分布。"""
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+
+    files = (
+        await session.execute(
+            select(FileAsset)
+            .where(FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False))
+            .order_by(FileAsset.relative_path)
+        )
+    ).scalars().all()
+
+    return {
+        **project_public(project, len(files)),
+        "files": [
+            {
+                "id": str(f.id),
+                "file_name": f.file_name,
+                "relative_path": f.relative_path,
+                "doc_type": f.doc_type,
+                "language": f.language,
+                "file_size": f.file_size,
+                "index_status": f.index_status,
+                "error_msg": f.error_msg,
+                "content_metrics": f.content_metrics,
+                "version_no": f.version_no,
+            }
+            for f in files
+        ],
+    }
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_project(
+    body: CreateProjectRequest,
+    user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """管理员手工建项（AI 建议建项走审核台）。"""
+    project = Project(
+        name=body.name,
+        competition=body.competition,
+        year=body.year,
+        track=body.track,
+        summary=body.summary,
+        tags=body.tags,
+        status=body.status,
+        source="manual",
+        owner_id=user.id,
+    )
+    session.add(project)
+    await session.flush()
+    session.add(ProjectMember(project_id=project.id, user_id=user.id, member_role="owner"))
+    await session.commit()
+    return project_public(project)
+
+
+@router.patch("/{project_id}")
+async def update_project(
+    project_id: uuid.UUID,
+    body: UpdateProjectRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """修改项目字段。已归档项目只读；普通队员只能改自己参与的 draft 项目。"""
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+    if project.status == "archived":
+        raise HTTPException(status.HTTP_409_CONFLICT, "项目已归档锁死，不可修改")
+
+    if user.role != "admin":
+        member = (
+            await session.execute(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == project.id,
+                    ProjectMember.user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if member is None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "你不是该项目成员，无法修改")
+
+    for field in ("name", "competition", "year", "track", "summary", "tags", "status"):
+        value = getattr(body, field)
+        if value is not None:
+            setattr(project, field, value)
+    project.updated_at = datetime.now(UTC)
+
+    await session.commit()
+    return project_public(project)
+
+
+@router.post("/{project_id}/archive")
+async def archive_project(
+    project_id: uuid.UUID,
+    user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """一键归档锁死。只改数据库状态，不动 NAS 上的任何文件。"""
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+    if project.status == "archived":
+        return project_public(project)
+
+    project.status = "archived"
+    project.locked_by = user.id
+    project.locked_at = datetime.now(UTC)
+    project.updated_at = datetime.now(UTC)
+    await session.commit()
+    return project_public(project)

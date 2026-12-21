@@ -1,0 +1,13 @@
+# M1 阶段后端依赖。刻意保持精简：解析类库（tree-sitter / PyMuPDF / python-docx）
+# 等到 M2 真正做双轨解析时再加，避免安装等待与无用依赖。
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+sqlalchemy[asyncio]>=2.0,<3.0
+asyncpg>=0.29
+pydantic>=2.7
+pydantic-settings>=2.2
+PyJWT>=2.8
+bcrypt>=4.1
+python-multipart>=0.0.9
+sse-starlette>=2.1
+numpy>=1.26

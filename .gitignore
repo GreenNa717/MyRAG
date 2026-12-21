@@ -1,0 +1,32 @@
+# ---------- 本地运行时产物（不入库） ----------
+.local/            # 项目内独立 PostgreSQL 数据目录与日志
+.tmp/              # 临时脚本、调试输出、截图
+*.log
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- Node / Next.js ----------
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.eslintcache
+
+# ---------- 环境变量（.env.example 才入库） ----------
+.env
+.env.local
+.env.*.local
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
