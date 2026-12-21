@@ -1,0 +1,90 @@
+"use client";
+
+/**
+ * 引用原文预览弹窗。
+ *
+ * 点击回答里的 [n] 角标时打开，按 chunk_id 拉取原文片段，
+ * 展示文件路径、行号或页码，以及切片正文。
+ */
+
+import { useEffect, useState } from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { Alert, LoadingBlock } from "@/components/ui/feedback";
+import { Modal } from "@/components/ui/modal";
+import { previewChunk } from "@/lib/api";
+import { DOC_TYPE_LABEL } from "@/lib/format";
+import type { ChunkPreview } from "@/lib/types";
+
+export function CitationPreview({
+  chunkId,
+  onClose,
+}: {
+  chunkId: string | null;
+  onClose: () => void;
+}) {
+  const [data, setData] = useState<ChunkPreview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!chunkId) return;
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    setData(null);
+
+    previewChunk(chunkId)
+      .then((preview) => {
+        if (alive) setData(preview);
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : "原文读取失败");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [chunkId]);
+
+  return (
+    <Modal
+      open={Boolean(chunkId)}
+      onClose={onClose}
+      title={data?.file_name ?? "引用原文"}
+      kicker="SOURCE · 原文片段"
+      description={data?.relative_path}
+      width="lg"
+    >
+      {loading ? <LoadingBlock label="正在读取原文" /> : null}
+      {error ? <Alert tone="danger">{error}</Alert> : null}
+
+      {data ? (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Badge tone="info">{DOC_TYPE_LABEL[data.doc_type] ?? data.doc_type}</Badge>
+            {data.language ? <Badge>{data.language}</Badge> : null}
+            {data.start_line ? (
+              <Badge>
+                L{data.start_line}-L{data.end_line ?? data.start_line}
+              </Badge>
+            ) : null}
+            {data.page_num ? <Badge>第 {data.page_num} 页</Badge> : null}
+            {data.symbol_name ? <Badge tone="violet">{data.symbol_name}</Badge> : null}
+          </div>
+
+          <pre className="max-h-[52vh] overflow-auto whitespace-pre-wrap break-words rounded-[10px] border border-line bg-surface2 px-4 py-3 font-mono text-[12px] leading-[1.8] text-ink2">
+            {data.content || "（该片段没有可展示的正文）"}
+          </pre>
+
+          <p className="text-center text-[11.5px] text-ink3">
+            预览只读取索引里的切片，不会改动 NAS 上的原始文件。
+          </p>
+        </div>
+      ) : null}
+    </Modal>
+  );
+}

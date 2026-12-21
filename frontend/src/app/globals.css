@@ -1,0 +1,259 @@
+/* =============================================================================
+ * 全局样式与设计令牌
+ *
+ * 约定：
+ *   1. 所有颜色、圆角、字体只从下方 token 取，页面里禁止写死色值；
+ *   2. 应用默认「宣纸」浅色主题，可切「夜幕」深色主题，与首页共用同一套色板；
+ *   3. 动效只做 120–200ms 的微过渡，不做弹跳、霓虹、渐变等花哨效果；
+ *   4. 卡片全平面：1px 细线 + 留白，不投影。
+ * ========================================================================== */
+
+@import "tailwindcss";
+
+/* ---------- 宣纸主题（默认） ---------- */
+:root,
+:root[data-theme="paper"] {
+  --bg: #f7f6f1;
+  --surface: #fcfbf8;
+  --surface-2: #f2f0e8;
+  --surface-3: #e9e6db;
+  --ink: #1a1a18;
+  --ink-2: #5f5f59;
+  --ink-3: #8a8a82;
+  --line: rgba(26, 26, 24, 0.14);
+  --line-strong: rgba(26, 26, 24, 0.32);
+  --accent: #2f7cf6;
+  --accent-soft: rgba(47, 124, 246, 0.08);
+  --accent-ink: #ffffff;
+  --geometry: #cf3f2c;
+  --ok: #4d7c3a;
+  --ok-soft: rgba(143, 203, 122, 0.22);
+  --warn: #96690f;
+  --warn-soft: rgba(240, 194, 101, 0.26);
+  --danger: #b04430;
+  --danger-soft: rgba(242, 126, 102, 0.16);
+  --info: #2d7d79;
+  --info-soft: rgba(95, 198, 194, 0.2);
+  --violet: #6753b4;
+  --violet-soft: rgba(185, 168, 244, 0.22);
+}
+
+/* ---------- 夜幕主题 ---------- */
+:root[data-theme="night"] {
+  --bg: #000000;
+  --surface: #0d0e11;
+  --surface-2: #111318;
+  --surface-3: #17191f;
+  --ink: #eeebe2;
+  --ink-2: #9f9e96;
+  --ink-3: #74736c;
+  --line: rgba(238, 235, 226, 0.13);
+  --line-strong: rgba(238, 235, 226, 0.3);
+  --accent: #3b9eff;
+  --accent-soft: rgba(59, 158, 255, 0.12);
+  --accent-ink: #ffffff;
+  --geometry: #f26850;
+  --ok: #8fcb7a;
+  --ok-soft: rgba(143, 203, 122, 0.14);
+  --warn: #f0c265;
+  --warn-soft: rgba(240, 194, 101, 0.14);
+  --danger: #f27e66;
+  --danger-soft: rgba(242, 126, 102, 0.14);
+  --info: #5fc6c2;
+  --info-soft: rgba(95, 198, 194, 0.14);
+  --violet: #b9a8f4;
+  --violet-soft: rgba(185, 168, 244, 0.14);
+}
+
+/* ---------- 把令牌映射成 Tailwind 语义类 ---------- */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface2: var(--surface-2);
+  --color-surface3: var(--surface-3);
+  --color-ink: var(--ink);
+  --color-ink2: var(--ink-2);
+  --color-ink3: var(--ink-3);
+  --color-line: var(--line);
+  --color-line2: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-geometry: var(--geometry);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-violet: var(--violet);
+  --color-violet-soft: var(--violet-soft);
+
+  --font-sans: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system,
+    "Segoe UI", sans-serif;
+  --font-serif: "Noto Serif SC", "Songti SC", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", Menlo, Consolas, "Courier New", monospace;
+
+  --radius-card: 14px;
+  --radius-control: 10px;
+}
+
+/* ---------- 基础排版 ---------- */
+html {
+  color-scheme: light;
+}
+
+:root[data-theme="night"] {
+  color-scheme: dark;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  border-color: var(--line);
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 细滚动条：避免默认滚动条打断留白节奏 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+/* ---------- 可复用的语义类 ---------- */
+
+/* 等宽小角标：用于维度、状态、路径等辅助信息 */
+.label-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+/* 标准卡片：平面、细线、留白充足 */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+/* 列表/表格里的细分隔线 */
+.hairline {
+  border-top: 1px solid var(--line);
+}
+
+/* 打字机光标（首页与对话流式状态共用） */
+@keyframes blink-caret {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 1px;
+  vertical-align: -0.12em;
+  background: var(--accent);
+  animation: blink-caret 1s steps(1, end) infinite;
+}
+
+/* 流式回答的三点等待指示 */
+@keyframes dot-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.typing-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: dot-breathe 1.1s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* 登录页与首页的工程图纸背景（极淡，只作氛围） */
+.blueprint {
+  background-image: linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 72px 72px;
+  background-position: center top;
+}
+
+/* 内容区统一最大宽度，避免宽屏拉散 */
+.page-wrap {
+  width: 100%;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 28px;
+}
+
+@media (max-width: 720px) {
+  .page-wrap {
+    padding: 0 16px;
+  }
+}
+
+/* 降低动效偏好：所有过渡与动画立即结束 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

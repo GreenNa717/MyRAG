@@ -1,0 +1,238 @@
+/**
+ * 与后端接口对应的类型定义。
+ *
+ * 这里只描述前端实际消费的字段，字段名与 FastAPI 的返回保持一致，
+ * 后端新增字段不会影响已有页面的编译。
+ */
+
+/** 用户对外信息（不含密码哈希）。 */
+export interface User {
+  id: string;
+  username: string;
+  display_name: string;
+  role: "member" | "admin";
+  status: "active" | "graduated";
+  cohort_year: number | null;
+}
+
+/** 引用角标：回答里的 [1][2] 指向这段原文。 */
+export interface Citation {
+  index: number;
+  chunk_id: string;
+  project: string;
+  doc_type: string;
+  path: string;
+  line_range: string | null;
+  page_num: number | null;
+  snippet: string;
+  score: number;
+}
+
+/** 引用原文预览（点击角标后拉取）。 */
+export interface ChunkPreview {
+  chunk_id: string;
+  file_name: string;
+  relative_path: string;
+  doc_type: string;
+  language: string | null;
+  symbol_name: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  page_num: number | null;
+  content: string;
+}
+
+/** 对话消息的本地状态。 */
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: Citation[];
+  status?: string;
+  pending?: boolean;
+  error?: string;
+  latency_ms?: number;
+}
+
+/** 历史会话摘要。 */
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  mode: string;
+  created_at: string;
+}
+
+/** 后端返回的历史消息。 */
+export interface StoredMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: Citation[] | null;
+  created_at: string;
+}
+
+/** 仪表盘聚合数据。 */
+export interface DashboardSummary {
+  assets: {
+    projects: number;
+    projects_by_status: { draft: number; archived: number; pending_review: number };
+    files: number;
+    chunks: number;
+    storage_bytes: number;
+  };
+  review: { pending: number; oldest_waiting_hours: number | null };
+  index: Record<"PENDING" | "PARSING" | "EMBEDDING" | "READY" | "FAILED" | "SKIPPED", number>;
+  retrieval: {
+    asked_7d: number;
+    answered_7d: number;
+    no_answer_rate: number;
+    avg_latency_ms: number;
+    sessions: number;
+  };
+}
+
+/** 档案馆项目卡片。 */
+export interface ProjectCard {
+  id: string;
+  name: string;
+  competition: string | null;
+  year: number | null;
+  track: string | null;
+  summary: string | null;
+  tags: string[];
+  status: "pending_review" | "draft" | "archived";
+  source: "ai_generated" | "manual";
+  file_count: number;
+  locked_at: string | null;
+  created_at: string | null;
+}
+
+/** 项目内单个文件。 */
+export interface ProjectFile {
+  id: string;
+  file_name: string;
+  relative_path: string;
+  doc_type: "code" | "report" | "rule" | "ppt" | "other";
+  language: string | null;
+  file_size: number;
+  index_status: "PENDING" | "PARSING" | "EMBEDDING" | "READY" | "FAILED" | "SKIPPED";
+  error_msg: string | null;
+  content_metrics: Record<string, number | string>;
+  version_no: number;
+}
+
+/** 项目详情 = 卡片信息 + 文件清单。 */
+export interface ProjectDetail extends ProjectCard {
+  files: ProjectFile[];
+}
+
+/** 审核单摘要（列表用）。 */
+export interface ReviewSummary {
+  id: string;
+  batch_id: string;
+  status: "pending" | "approved" | "rejected";
+  source_type: "web_upload" | "nas_scan";
+  origin_path: string | null;
+  user_note: string | null;
+  file_count: number;
+  summary: string;
+  project_proposal: ProjectProposal | null;
+  duplicate_count: number;
+  similar_count: number;
+  created_at: string;
+}
+
+/** AI 项目卡建议。 */
+export interface ProjectProposal {
+  name: string;
+  competition?: string;
+  year?: number | null;
+  track?: string;
+  summary?: string;
+  tags?: string[];
+}
+
+/** 相似版本判定。 */
+export interface SimilarVersion {
+  relative_path: string;
+  existing_file_id: string;
+  existing_file_name: string;
+  score: number;
+  newer: "current" | "existing";
+  completeness: "current" | "existing" | "equal" | "unknown";
+  current_lines: number;
+  existing_lines: number;
+}
+
+/** 审核单里的问题项。 */
+export interface SuggestionIssue {
+  relative_path: string;
+  reason: string;
+}
+
+/** 审核建议单完整内容（后端 JSONB 原样返回）。 */
+export interface AiSuggestion {
+  scan_group?: string;
+  project_proposal?: ProjectProposal;
+  stats?: {
+    file_count?: number;
+    code_count?: number;
+    report_count?: number;
+    total_bytes?: number;
+  };
+  duplicates?: Array<{
+    relative_path: string;
+    existing_file_id: string | null;
+    existing_file_name: string | null;
+    existing_project_id: string | null;
+    reason: string;
+  }>;
+  similar_versions?: SimilarVersion[];
+  pairing_suggestions?: Array<{ project_id: string; project_name: string; score: number }>;
+  issues?: SuggestionIssue[];
+  files?: Array<{
+    relative_path: string;
+    file_name: string;
+    doc_type: string;
+    language: string | null;
+    file_size: number;
+    sha256: string;
+    duplicate: boolean;
+  }>;
+  reject_reason?: string;
+}
+
+/** 审核单里的文件条目。 */
+export interface ReviewFile {
+  id: string;
+  relative_path: string;
+  file_name: string;
+  doc_type: string;
+  language: string | null;
+  file_size: number;
+  index_status: string;
+  origin_archive: string | null;
+}
+
+/** 审核单详情。 */
+export interface ReviewDetail {
+  id: string;
+  status: "pending" | "approved" | "rejected";
+  user_note: string | null;
+  ai_suggestion: AiSuggestion | null;
+  batch: {
+    id: string | null;
+    source_type: string | null;
+    origin_path: string | null;
+    status: string | null;
+  };
+  files: ReviewFile[];
+}
+
+/** 批准入库结果。 */
+export interface ApproveResult {
+  project_id: string;
+  project_name: string;
+  approved_count: number;
+  skipped_count: number;
+}

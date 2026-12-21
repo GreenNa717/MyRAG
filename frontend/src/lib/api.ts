@@ -1,0 +1,351 @@
+/**
+ * 后端接口封装。
+ *
+ * 统一处理三件事，页面层不再重复：
+ *   1. 拼接 API 基地址、附加 Authorization 头；
+ *   2. 把 FastAPI 的错误体（detail 字符串或校验数组）压成一句中文提示；
+ *   3. 401 时清空本地会话，交给上层跳转登录页。
+ *
+ * SSE 问答单独由 streamChat 处理，因为它需要按事件增量回调。
+ */
+
+import { clearSession, getToken } from "./session";
+import type {
+  ApproveResult,
+  ChatSessionSummary,
+  ChunkPreview,
+  Citation,
+  DashboardSummary,
+  ProjectCard,
+  ProjectDetail,
+  ReviewDetail,
+  ReviewSummary,
+  StoredMessage,
+  User,
+} from "./types";
+
+/** 后端基地址。默认本机开发端口，打包时可用 NEXT_PUBLIC_API_BASE 覆盖。 */
+export const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
+
+/** 带 HTTP 状态码的接口错误，页面据 status 区分提示文案。 */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** 把后端的错误响应体转成可读文案。 */
+async function readError(response: Response): Promise<string> {
+  try {
+    const data = (await response.json()) as { detail?: unknown };
+    const detail = data?.detail;
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      // pydantic 校验错误：取每条 msg 拼成一句话
+      const messages = detail
+        .map((item) =>
+          typeof item === "object" && item !== null && "msg" in item
+            ? String((item as { msg: unknown }).msg)
+            : "",
+        )
+        .filter(Boolean);
+      if (messages.length) return messages.join("；");
+    }
+  } catch {
+    // 响应不是 JSON，走兜底文案
+  }
+  return `请求失败（HTTP ${response.status}）`;
+}
+
+/**
+ * 通用请求函数。
+ *
+ * @param path 以 / 开头的接口路径，如 /api/projects
+ * @param init fetch 配置；body 非 FormData 时自动补 JSON 头
+ */
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+
+  if (response.status === 401) {
+    clearSession();
+    throw new ApiError("登录已失效，请重新登录", 401);
+  }
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status);
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+/** JSON 请求的快捷写法。 */
+function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {
+  return request<T>(path, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/* ------------------------------ 鉴权 ------------------------------ */
+
+/** 登录成功返回的载荷。 */
+export interface LoginResult {
+  token: string;
+  user: User;
+}
+
+/** 账号密码登录。 */
+export function login(username: string, password: string): Promise<LoginResult> {
+  return sendJson<LoginResult>("/api/auth/login", "POST", { username, password });
+}
+
+/** 校验当前 token 并取用户信息。 */
+export function fetchMe(): Promise<User> {
+  return request<User>("/api/auth/me");
+}
+
+/* ------------------------------ 问答 ------------------------------ */
+
+/** 发起问答时的检索过滤条件。 */
+export interface ChatFilters {
+  year?: number | null;
+  project_ids?: string[];
+  doc_types?: string[];
+}
+
+/** 问答入参。 */
+export interface ChatStreamRequest {
+  query: string;
+  session_id?: string | null;
+  mode?: "qa" | "compare" | "strategy";
+  filters?: ChatFilters | null;
+}
+
+/** 流式问答的增量回调。每个事件只会触发其中一个。 */
+export interface ChatStreamHandlers {
+  onSession?: (sessionId: string) => void;
+  onStatus?: (payload: { step: string; message: string }) => void;
+  onCitations?: (citations: Citation[]) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (payload: { message_id: string; session_id: string; latency_ms: number }) => void;
+  onError?: (message: string) => void;
+}
+
+/**
+ * 发起 SSE 问答并逐事件回调。
+ *
+ * 手写 SSE 解析而不引入 EventSource，是因为请求需要 POST + 自定义头，
+ * 而 EventSource 只支持 GET。解析按空行切分事件块，兼容 CRLF。
+ */
+export async function streamChat(
+  payload: ChatStreamRequest,
+  handlers: ChatStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const token = getToken();
+  const response = await fetch(`${API_BASE}/api/chat/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status);
+  }
+  if (!response.body) {
+    throw new ApiError("当前浏览器不支持流式响应", 0);
+  }
+
+  /** 解析单个 SSE 事件块并分发。 */
+  const dispatch = (block: string) => {
+    let eventName = "message";
+    const dataLines: string[] = [];
+
+    for (const rawLine of block.split(/\r?\n/)) {
+      const line = rawLine.trimEnd();
+      if (!line || line.startsWith(":")) continue; // 空行与心跳注释直接跳过
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+
+    if (!dataLines.length) return;
+    let data: unknown;
+    try {
+      data = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return; // 半截 JSON 不应打断整条回答
+    }
+
+    switch (eventName) {
+      case "session":
+        handlers.onSession?.((data as { session_id: string }).session_id);
+        break;
+      case "status":
+        handlers.onStatus?.(data as { step: string; message: string });
+        break;
+      case "citations":
+        handlers.onCitations?.(data as Citation[]);
+        break;
+      case "delta":
+        handlers.onDelta?.((data as { content: string }).content);
+        break;
+      case "done":
+        handlers.onDone?.(
+          data as { message_id: string; session_id: string; latency_ms: number },
+        );
+        break;
+      case "error":
+        handlers.onError?.((data as { message: string }).message);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    // 最后一段可能是不完整事件，留在 buffer 里等下一块数据
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() ?? "";
+    blocks.forEach(dispatch);
+  }
+
+  // 收尾：补处理没有以空行结尾的最后一段
+  buffer += decoder.decode();
+  if (buffer.trim()) dispatch(buffer);
+}
+
+/** 历史会话列表。 */
+export function listChatSessions(): Promise<ChatSessionSummary[]> {
+  return request<ChatSessionSummary[]>("/api/chat/sessions");
+}
+
+/** 某个会话的历史消息。 */
+export function listChatMessages(sessionId: string): Promise<StoredMessage[]> {
+  return request<StoredMessage[]>(`/api/chat/sessions/${sessionId}/messages`);
+}
+
+/** 引用片段原文预览。 */
+export function previewChunk(chunkId: string): Promise<ChunkPreview> {
+  return request<ChunkPreview>(`/api/chunks/${chunkId}/preview`);
+}
+
+/* ------------------------------ 仪表盘 ------------------------------ */
+
+/** 仪表盘四块聚合数据。 */
+export function fetchDashboard(): Promise<DashboardSummary> {
+  return request<DashboardSummary>("/api/dashboard/summary");
+}
+
+/* ------------------------------ 档案馆 ------------------------------ */
+
+/** 项目列表筛选条件。 */
+export interface ProjectQuery {
+  q?: string;
+  year?: number;
+  status?: string;
+  track?: string;
+  limit?: number;
+}
+
+/** 查询项目卡片列表。 */
+export function listProjects(query: ProjectQuery = {}): Promise<ProjectCard[]> {
+  const params = new URLSearchParams();
+  if (query.q) params.set("q", query.q);
+  if (query.year) params.set("year", String(query.year));
+  if (query.status) params.set("status", query.status);
+  if (query.track) params.set("track", query.track);
+  if (query.limit) params.set("limit", String(query.limit));
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return request<ProjectCard[]>(`/api/projects${suffix}`);
+}
+
+/** 项目详情（含文件清单）。 */
+export function getProject(projectId: string): Promise<ProjectDetail> {
+  return request<ProjectDetail>(`/api/projects/${projectId}`);
+}
+
+/** 归档锁死项目（管理员）。 */
+export function archiveProject(projectId: string): Promise<ProjectCard> {
+  return sendJson<ProjectCard>(`/api/projects/${projectId}/archive`, "POST");
+}
+
+/* ------------------------------ 审核台 ------------------------------ */
+
+/** 审核单列表。status 传 all 查全部。 */
+export function listReviews(reviewStatus = "pending"): Promise<ReviewSummary[]> {
+  return request<ReviewSummary[]>(`/api/reviews?status=${encodeURIComponent(reviewStatus)}`);
+}
+
+/** 审核单详情。 */
+export function getReview(reviewId: string): Promise<ReviewDetail> {
+  return request<ReviewDetail>(`/api/reviews/${reviewId}`);
+}
+
+/** 批准入参。 */
+export interface ApprovePayload {
+  file_ids?: string[];
+  project_id?: string | null;
+  project?: {
+    name?: string;
+    competition?: string;
+    year?: number | null;
+    track?: string;
+    summary?: string;
+    tags?: string[];
+  } | null;
+}
+
+/** 批准批次入库。 */
+export function approveReview(reviewId: string, payload: ApprovePayload): Promise<ApproveResult> {
+  return sendJson<ApproveResult>(`/api/reviews/${reviewId}/approve`, "POST", payload);
+}
+
+/** 退回批次。 */
+export function rejectReview(reviewId: string, reason: string): Promise<{ status: string }> {
+  return sendJson<{ status: string }>(`/api/reviews/${reviewId}/reject`, "POST", { reason });
+}
+
+/* ------------------------------ NAS 扫描 ------------------------------ */
+
+/** 扫描结果摘要。 */
+export interface ScanResult {
+  created: Array<{
+    batch_id: string;
+    origin_path: string;
+    file_count: number;
+    issue_count: number;
+  }>;
+  message: string;
+}
+
+/** 触发 NAS 增量扫描（管理员）。 */
+export function scanNas(): Promise<ScanResult> {
+  return sendJson<ScanResult>("/api/nas/scan", "POST");
+}
