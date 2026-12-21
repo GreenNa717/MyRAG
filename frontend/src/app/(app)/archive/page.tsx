@@ -11,12 +11,13 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { UploadModal } from "@/components/archive/upload-modal";
 import { Badge, projectTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, EmptyState, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { Input, Select } from "@/components/ui/form";
-import { IconArrowRight, IconFile, IconRefresh, IconSearch } from "@/components/ui/icons";
+import { IconArrowRight, IconFile, IconRefresh, IconSearch, IconUpload } from "@/components/ui/icons";
 import { listProjects } from "@/lib/api";
 import { PROJECT_STATUS_LABEL, formatRelative, truncate } from "@/lib/format";
 import type { ProjectCard as ProjectCardType } from "@/lib/types";
@@ -32,6 +33,7 @@ export default function ArchivePage() {
   const [keyword, setKeyword] = useState("");
   const [year, setYear] = useState<string>(ALL_YEARS);
   const [status, setStatus] = useState<string>("all");
+  const [uploadOpen, setUploadOpen] = useState(false);
 
   /** 拉取全量项目卡片。 */
   const load = useCallback(async () => {
@@ -88,10 +90,16 @@ export default function ArchivePage() {
         title="档案馆"
         description="历届比赛的代码、报告与赛题原件都在这里，按年份和赛道快速翻找。"
         actions={
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <IconRefresh size={14} />
-            刷新
-          </Button>
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <IconRefresh size={14} />
+              刷新
+            </Button>
+            <Button size="sm" onClick={() => setUploadOpen(true)}>
+              <IconUpload size={14} />
+              投递资料
+            </Button>
+          </>
         }
       />
 
@@ -210,6 +218,8 @@ export default function ArchivePage() {
           共 {filtered.length} / {projects.length} 个项目
         </p>
       ) : null}
+
+      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} />
     </div>
   );
 }

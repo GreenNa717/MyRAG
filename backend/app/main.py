@@ -13,7 +13,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 
-from app.api import auth, chat, dashboard, files, projects, reviews, scanner, users
+from app.api import (
+    auth,
+    chat,
+    compare,
+    dashboard,
+    files,
+    projects,
+    reviews,
+    scanner,
+    strategy,
+    users,
+)
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.core.security import hash_password
@@ -74,7 +85,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, users, projects, files, reviews, scanner, dashboard, chat):
+for module in (
+    auth,
+    users,
+    projects,
+    files,
+    reviews,
+    scanner,
+    dashboard,
+    chat,
+    compare,
+    strategy,
+):
     app.include_router(module.router)
 
 

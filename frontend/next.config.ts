@@ -10,6 +10,8 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   // 关闭生产构建时的 X-Powered-By 头，减少无意义的信息暴露
   poweredByHeader: false,
+  // 产出 standalone 目录，Docker 镜像只拷贝运行必需的文件
+  output: "standalone",
 };
 
 export default nextConfig;

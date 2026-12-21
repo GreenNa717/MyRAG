@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardTitle, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { IconRefresh } from "@/components/ui/icons";
-import { fetchDashboard } from "@/lib/api";
+import { fetchDashboard, reindexProject } from "@/lib/api";
 import { formatBytes, formatMs, formatPercent } from "@/lib/format";
 import type { DashboardSummary } from "@/lib/types";
 
@@ -92,6 +92,9 @@ export default function DashboardPage() {
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /** 正在重跑索引的项目 id，用于禁用按钮。 */
+  const [retrying, setRetrying] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   /** 拉取聚合数据；刷新按钮与首次进入共用。 */
   const load = useCallback(async () => {
@@ -109,6 +112,22 @@ export default function DashboardPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 对某个项目一键重跑索引。 */
+  async function retryIndex(projectId: string) {
+    setRetrying(projectId);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await reindexProject(projectId);
+      setNotice(result.message);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重跑索引失败");
+    } finally {
+      setRetrying(null);
+    }
+  }
 
   const totalFiles = data?.assets.files ?? 0;
   const ready = data?.index.READY ?? 0;
@@ -137,6 +156,11 @@ export default function DashboardPage() {
       {error ? (
         <Alert tone="danger" className="mx-auto max-w-[560px]">
           {error}
+        </Alert>
+      ) : null}
+      {notice ? (
+        <Alert tone="ok" className="mx-auto mb-4 max-w-[560px]">
+          {notice}
         </Alert>
       ) : null}
 
@@ -221,10 +245,43 @@ export default function DashboardPage() {
                 )}
               </div>
               {failed > 0 ? (
-                <p className="mt-4 text-center text-[11.5px] leading-relaxed text-danger">
-                  有 {failed} 个文件索引失败，可在档案馆项目详情里查看错误信息。
-                </p>
+                <div className="mt-4 flex flex-col gap-2 border-t border-line pt-4">
+                  <p className="text-center text-[11.5px] leading-relaxed text-danger">
+                    有 {failed} 个文件索引失败，可在这里直接重跑。
+                  </p>
+                  {data.indexing.failed_projects.map((item) => (
+                    <div
+                      key={item.project_id}
+                      className="flex items-center justify-between gap-3 rounded-[8px] bg-surface2 px-3 py-2"
+                    >
+                      <span className="min-w-0 flex-1 truncate text-left text-[12px] text-ink2">
+                        {item.project_name}
+                        <span className="ml-2 font-mono text-[10.5px] text-danger">{item.count} 个</span>
+                      </span>
+                      {user.role === "admin" ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={retrying === item.project_id}
+                          onClick={() => void retryIndex(item.project_id)}
+                        >
+                          {retrying === item.project_id ? "排队中…" : "重试"}
+                        </Button>
+                      ) : (
+                        <span className="label-mono shrink-0">联系管理员</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
               ) : null}
+
+              <div className="hairline mt-4 flex flex-wrap items-center justify-center gap-2 pt-4">
+                <span className="label-mono">近 7 天索引 {data.indexing.indexed_7d} 个文件</span>
+                <span className="label-mono">·</span>
+                <span className="label-mono">
+                  平均耗时 {data.indexing.avg_seconds > 0 ? `${data.indexing.avg_seconds}s` : "—"}
+                </span>
+              </div>
             </Card>
 
             {/* 04 检索质量 */}

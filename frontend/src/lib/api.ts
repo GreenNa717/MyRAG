@@ -15,12 +15,14 @@ import type {
   ChatSessionSummary,
   ChunkPreview,
   Citation,
+  CompareResult,
   DashboardSummary,
   ProjectCard,
   ProjectDetail,
   ReviewDetail,
   ReviewSummary,
   StoredMessage,
+  StrategyPlan,
   User,
 } from "./types";
 
@@ -296,6 +298,23 @@ export function archiveProject(projectId: string): Promise<ProjectCard> {
   return sendJson<ProjectCard>(`/api/projects/${projectId}/archive`, "POST");
 }
 
+/** 重跑索引的结果：重置了多少个文件、项目是否已进入队列。 */
+export interface ReindexResult {
+  project_id: string;
+  project_name: string;
+  queued: number;
+  message: string;
+}
+
+/**
+ * 重跑某个项目的解析与向量化（管理员）。
+ *
+ * 会把 FAILED / PENDING 的文件重置后重新切分，索引失败时用它一键重试。
+ */
+export function reindexProject(projectId: string): Promise<ReindexResult> {
+  return sendJson<ReindexResult>(`/api/projects/${projectId}/reindex`, "POST");
+}
+
 /* ------------------------------ 审核台 ------------------------------ */
 
 /** 审核单列表。status 传 all 查全部。 */
@@ -348,4 +367,84 @@ export interface ScanResult {
 /** 触发 NAS 增量扫描（管理员）。 */
 export function scanNas(): Promise<ScanResult> {
   return sendJson<ScanResult>("/api/nas/scan", "POST");
+}
+
+/* ------------------------------ 网页投递 ------------------------------ */
+
+/** 投递结果：生成了一条待审建议单，等管理员确认。 */
+export interface UploadResult {
+  batch_id: string;
+  review_id: string;
+  file_count: number;
+  message: string;
+}
+
+/**
+ * 网页投递资料。
+ *
+ * 用 multipart 一次上传多个文件（可混入 zip），后端会自动解包并生成建议单。
+ * 这里不设 Content-Type，交给浏览器自动补 boundary。
+ */
+export function uploadFiles(files: File[], note: string): Promise<UploadResult> {
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file));
+  form.append("note", note);
+  return request<UploadResult>("/api/files/upload", { method: "POST", body: form });
+}
+
+/* ------------------------------ 成员管理 ------------------------------ */
+
+/** 新建成员的入参。 */
+export interface CreateUserPayload {
+  username: string;
+  password: string;
+  display_name: string;
+  role?: "member" | "admin";
+  cohort_year?: number | null;
+}
+
+/** 修改成员的入参，字段全部可选。 */
+export interface UpdateUserPayload {
+  display_name?: string;
+  role?: "member" | "admin";
+  status?: "active" | "graduated";
+  password?: string;
+  cohort_year?: number | null;
+}
+
+/** 成员列表（含已毕业账号，署名需要）。 */
+export function listUsers(): Promise<User[]> {
+  return request<User[]>("/api/users");
+}
+
+/** 新建成员。 */
+export function createUser(payload: CreateUserPayload): Promise<User> {
+  return sendJson<User>("/api/users", "POST", payload);
+}
+
+/** 修改成员：改角色、办毕业、重置密码。 */
+export function updateUser(userId: string, payload: UpdateUserPayload): Promise<User> {
+  return sendJson<User>(`/api/users/${userId}`, "PATCH", payload);
+}
+
+/* ------------------------------ 多项目对比 ------------------------------ */
+
+/** 拉取 2~3 个项目的结构化对比。 */
+export function compareProjects(projectIds: string[]): Promise<CompareResult> {
+  const params = new URLSearchParams({ project_ids: projectIds.join(",") });
+  return request<CompareResult>(`/api/compare?${params.toString()}`);
+}
+
+/* ------------------------------ 备赛军师 ------------------------------ */
+
+/** 粘贴赛题文本生成开局清单。 */
+export function planStrategy(problemText: string): Promise<StrategyPlan> {
+  return sendJson<StrategyPlan>("/api/strategy/plan", "POST", { problem_text: problemText });
+}
+
+/** 直接上传赛题文件（PDF / Word / PPT / 文本）生成开局清单。 */
+export function planStrategyFromFile(file: File): Promise<StrategyPlan> {
+  const form = new FormData();
+  form.append("file", file);
+  return request<StrategyPlan>("/api/strategy/plan/file", { method: "POST", body: form });
 }

@@ -123,6 +123,42 @@ async def summary(
 
     no_answer_rate = round(no_citation / answered, 3) if answered else 0.0
 
+    # 5) 索引耗时与失败分布（近 7 天）
+    # 用 files.updated_at - created_at 近似「从登记到可检索」的耗时，
+    # 不额外建任务表，避免为统计引入一套调度记录。
+    indexed_7d = (
+        await session.execute(
+            select(func.count(FileAsset.id)).where(
+                FileAsset.index_status == "READY",
+                FileAsset.updated_at >= since,
+                FileAsset.is_deleted.is_(False),
+            )
+        )
+    ).scalar_one()
+    avg_index_seconds = (
+        await session.execute(
+            select(
+                func.avg(
+                    func.extract("epoch", FileAsset.updated_at - FileAsset.created_at)
+                )
+            ).where(
+                FileAsset.index_status == "READY",
+                FileAsset.updated_at >= since,
+                FileAsset.is_deleted.is_(False),
+            )
+        )
+    ).scalar_one()
+    failed_rows = (
+        await session.execute(
+            select(Project.id, Project.name, func.count(FileAsset.id))
+            .join(FileAsset, FileAsset.project_id == Project.id)
+            .where(FileAsset.index_status == "FAILED", FileAsset.is_deleted.is_(False))
+            .group_by(Project.id, Project.name)
+            .order_by(func.count(FileAsset.id).desc())
+            .limit(10)
+        )
+    ).all()
+
     return {
         "assets": {
             "projects": project_total,
@@ -146,6 +182,14 @@ async def summary(
             "READY": index_status.get("READY", 0),
             "FAILED": index_status.get("FAILED", 0),
             "SKIPPED": index_status.get("SKIPPED", 0),
+        },
+        "indexing": {
+            "indexed_7d": indexed_7d,
+            "avg_seconds": round(float(avg_index_seconds), 1) if avg_index_seconds else 0.0,
+            "failed_projects": [
+                {"project_id": str(pid), "project_name": name, "count": count}
+                for pid, name, count in failed_rows
+            ],
         },
         "retrieval": {
             "asked_7d": asked,

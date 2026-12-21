@@ -82,6 +82,12 @@ export interface DashboardSummary {
   };
   review: { pending: number; oldest_waiting_hours: number | null };
   index: Record<"PENDING" | "PARSING" | "EMBEDDING" | "READY" | "FAILED" | "SKIPPED", number>;
+  /** 近 7 天索引耗时与失败项目分布。 */
+  indexing: {
+    indexed_7d: number;
+    avg_seconds: number;
+    failed_projects: Array<{ project_id: string; project_name: string; count: number }>;
+  };
   retrieval: {
     asked_7d: number;
     answered_7d: number;
@@ -235,4 +241,87 @@ export interface ApproveResult {
   project_name: string;
   approved_count: number;
   skipped_count: number;
+}
+
+/* ------------------------------ 多项目对比 ------------------------------ */
+
+/** 对比表格的一行：一个维度在各项目上的取值。 */
+export interface CompareRow {
+  key: string;
+  label: string;
+  values: string[];
+  /** 各项目取值是否不同，用于前端高亮差异行。 */
+  diff: boolean;
+}
+
+/** 单个项目的对比素材。 */
+export interface CompareProject {
+  id: string;
+  name: string;
+  competition: string | null;
+  year: number | null;
+  track: string | null;
+  status: string;
+  summary: string | null;
+  tags: string[];
+  created_at: string | null;
+  file_total: number;
+  chunk_total: number;
+  languages: string[];
+  key_files: string[];
+}
+
+/** 多项目对比接口的完整返回值。 */
+export interface CompareResult {
+  projects: CompareProject[];
+  rows: CompareRow[];
+  /** 自动总结的差异点，一句话一条。 */
+  differences: string[];
+}
+
+/* ------------------------------ 备赛军师 ------------------------------ */
+
+/** 相似往届项目。 */
+export interface StrategyProject {
+  project_id: string;
+  name: string;
+  year: number | null;
+  track: string | null;
+  score: number;
+  reason: string;
+}
+
+/** 可复用代码或资料片段。 */
+export interface StrategyReuse {
+  project: string;
+  path: string;
+  doc_type: string;
+  symbol: string | null;
+  line_range: string | null;
+  chunk_id: string;
+  snippet: string;
+  score: number;
+}
+
+/** 历史踩坑点。 */
+export interface StrategyPitfall {
+  title: string;
+  detail: string;
+  source: string | null;
+}
+
+/** 一份分组清单。 */
+export interface StrategyChecklistGroup {
+  title: string;
+  items: string[];
+}
+
+/** 《备赛开局清单》完整结构。 */
+export interface StrategyPlan {
+  problem_summary: string;
+  similar_projects: StrategyProject[];
+  reusable: StrategyReuse[];
+  pitfalls: StrategyPitfall[];
+  checklist: StrategyChecklistGroup[];
+  citations: Citation[];
 }

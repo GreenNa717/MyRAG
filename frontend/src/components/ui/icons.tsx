@@ -230,3 +230,33 @@ export function IconUpload(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconUsers(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="9" cy="8" r="3.2" />
+      <path d="M3.5 19.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5" />
+      <path d="M16 5.6a3.2 3.2 0 0 1 0 5.8" />
+      <path d="M17.5 14.9c1.8.6 3 2.4 3 4.6" />
+    </Svg>
+  );
+}
+
+export function IconCompare(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="3.5" y="4.5" width="7" height="15" rx="1.5" />
+      <rect x="13.5" y="4.5" width="7" height="15" rx="1.5" />
+      <path d="M6 9h2M6 12h2M16 9h2M16 12h2" />
+    </Svg>
+  );
+}
+
+export function IconCompass(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M15.2 8.8l-2.1 5-5 2.1 2.1-5z" />
+    </Svg>
+  );
+}

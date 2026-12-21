@@ -18,14 +18,11 @@ import { MessageBubble } from "@/components/chat/message-bubble";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/card";
 import { Alert, Spinner } from "@/components/ui/feedback";
-import { Segmented, Textarea } from "@/components/ui/form";
+import { Textarea } from "@/components/ui/form";
 import { IconHistory, IconPlus, IconSend, IconStop } from "@/components/ui/icons";
 import { listChatMessages, streamChat } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { ChatMessage, ChatSessionSummary, Citation } from "@/lib/types";
-
-/** 问答模式。 */
-type ChatMode = "qa" | "compare" | "strategy";
 
 /** 空状态展示的示例问题，点一下即可填入输入框。 */
 const EXAMPLES: string[] = [
@@ -47,7 +44,6 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [input, setInput] = useState("");
-  const [mode, setMode] = useState<ChatMode>("qa");
   const [streaming, setStreaming] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -120,7 +116,7 @@ export default function ChatPage() {
 
       try {
         await streamChat(
-          { query, session_id: sessionId, mode },
+          { query, session_id: sessionId, mode: "qa" },
           {
             onSession: (sid) => setSessionId(sid),
             onStatus: (payload) => {
@@ -166,7 +162,7 @@ export default function ChatPage() {
         abortRef.current = null;
       }
     },
-    [appendDelta, mode, patchMessage, sessionId, streaming],
+    [appendDelta, patchMessage, sessionId, streaming],
   );
 
   /** 点击示例问题：填入输入框并聚焦，不直接发送。 */
@@ -239,15 +235,6 @@ export default function ChatPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Segmented
-              value={mode}
-              onChange={setMode}
-              options={[
-                { value: "qa", label: "问答" },
-                { value: "compare", label: "版本对比" },
-                { value: "strategy", label: "备赛建议" },
-              ]}
-            />
             <Button variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>
               <IconHistory size={15} />
               历史

@@ -1,19 +1,21 @@
 """入库与向量化：把已批准的文件切成分块并写入检索表。
 
-当前切分策略（M1 占位实现，M2 会替换为 tree-sitter 语法树切分）：
-  * 源码按空行与缩进边界做行级累积，尽量让一个函数不被切断；
-  * 文档按行累积，优先在 Markdown 标题处断开；
-  * 每块顶部强制拼接「项目 / 文件 / 符号或章节」上下文头，这是检索命中的关键。
+双轨切分（M2）：
+  * 源码 → `code_splitter.split_code`，tree-sitter 按函数/类切，保留行号与符号名；
+  * 文档 → `parsers.parse_document`，PDF 按页、Word 按章节、PPT 按幻灯片，
+    保留页码与章节标题；
+  * 其他纯文本（.md / .txt / .tex …）→ 按 Markdown 标题与长度累积切分。
 
-所有分块都会带上 start_line / end_line，前端引用弹窗据此高亮源码位置。
+所有分块都会在正文前拼接「项目 / 文件 / 符号或页码」上下文头，这是检索命中的关键；
+引用弹窗依赖 start_line / end_line / page_num 三个字段来定位原文。
 """
 
 from __future__ import annotations
 
 import asyncio
-import io
 import re
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import delete, select
@@ -23,18 +25,27 @@ from app.core.ai_client import ai_client
 from app.core.config import settings
 from app.models.entities import DocumentChunk, FileAsset, Project
 from app.services.classify import decode_text
+from app.services.code_splitter import split_code
+from app.services.parsers import DocumentParseError, parse_document
 
-# 单块目标字符数与相邻块重叠字符数（与需求文档 8.2 一致）
+# 纯文本切分的单块目标字符数与重叠字符数（与 nas.md 8.2 一致）
 CHUNK_TARGET = 700
 CHUNK_OVERLAP = 60
 # 单次送入向量化的文本条数
 EMBED_BATCH = 16
-# 识别函数/类声明的简易正则，用于给分块打标签
-_SYMBOL_RE = re.compile(
-    r"^\s*(?:async\s+)?(?:def|class|function|func|public|private|protected)\s+([A-Za-z_][\w]*)",
-    re.MULTILINE,
-)
+# 纯文本切分时用于识别章节标题的正则
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+
+@dataclass(slots=True)
+class ChunkDraft:
+    """切片草稿：切分阶段产出，向量化阶段只关心 text 与位置信息。"""
+
+    text: str
+    symbol: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    page_num: int | None = None
 
 
 def resolve_source_path(file: FileAsset) -> Path:
@@ -43,8 +54,8 @@ def resolve_source_path(file: FileAsset) -> Path:
     return (root / file.relative_path).resolve()
 
 
-async def read_file_text(file: FileAsset) -> str | None:
-    """读取文件正文（异步包装，避免大文件阻塞事件循环）。
+async def read_file_bytes(file: FileAsset) -> bytes | None:
+    """读取文件原始字节（异步包装，避免大文件阻塞事件循环）。
 
     三种情况：
       1. 来自压缩包 —— 回到包内按条目名读取；
@@ -52,19 +63,15 @@ async def read_file_text(file: FileAsset) -> str | None:
       3. 网页投递 —— 从上传暂存区读。
     """
     if file.origin_archive:
-        return await asyncio.to_thread(_read_from_archive, file)
+        return await asyncio.to_thread(_read_bytes_from_archive, file)
     path = resolve_source_path(file)
     if not path.exists():
         return None
-    raw = await asyncio.to_thread(path.read_bytes)
-    return decode_text(raw)
+    return await asyncio.to_thread(path.read_bytes)
 
 
-def _read_from_archive(file: FileAsset) -> str | None:
-    """从原始 zip 包中取出某个条目的文本内容。
-
-    网页投递的包在上传暂存区，NAS 扫描的包在只读挂载区，按来源选根目录。
-    """
+def _read_bytes_from_archive(file: FileAsset) -> bytes | None:
+    """从原始 zip 包中取出某个条目的字节流。"""
     root = settings.upload_root_path if file.source_type == "web_upload" else settings.nas_root_path
     archive_path = (root / file.origin_archive).resolve()
     if not archive_path.exists():
@@ -75,15 +82,23 @@ def _read_from_archive(file: FileAsset) -> str | None:
     try:
         with zipfile.ZipFile(archive_path) as zf:
             with zf.open(member) as fh:
-                return decode_text(fh.read())
+                return fh.read()
     except (KeyError, zipfile.BadZipFile, OSError):
         return None
 
 
-def _build_header(project: Project, file: FileAsset, symbol: str | None, start: int, end: int) -> str:
+def _build_header(
+    project: Project,
+    file: FileAsset,
+    *,
+    symbol: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    page_num: int | None = None,
+) -> str:
     """构造分块上下文头。检索命中后，用户第一眼看到的就是这几行。"""
     if file.doc_type == "code":
-        loc = f"L{start}-L{end}"
+        loc = f"L{start_line}-L{end_line}" if start_line and end_line else "全文"
         symbol_line = f"[符号] {symbol}" if symbol else "[符号] 文件片段"
         return (
             f"[项目] {project.name}\n"
@@ -91,7 +106,8 @@ def _build_header(project: Project, file: FileAsset, symbol: str | None, start: 
             f"{symbol_line}\n"
             + "-" * 40
         )
-    page = f" (第{start}行起)" if start else ""
+
+    page = f" (第{page_num}页)" if page_num else ""
     section = f"[章节] {symbol}" if symbol else "[章节] 正文"
     return (
         f"[项目] {project.name}\n"
@@ -101,73 +117,101 @@ def _build_header(project: Project, file: FileAsset, symbol: str | None, start: 
     )
 
 
-def _split_lines(text: str, file: FileAsset) -> list[tuple[int, int, str | None, str]]:
-    """把正文切成 (起始行, 结束行, 符号/章节名, 块文本) 列表。
+def _split_plain_text(text: str) -> list[ChunkDraft]:
+    """纯文本切分：按行累积到目标长度，优先在 Markdown 标题处断开。
 
-    实现要点：按行累积到目标长度再断开，并保留少量重叠行，避免答案被切成两半。
+    用于 .md / .txt / .tex 这类没有分页信息、也不需要二进制解析的文档。
     """
     lines = text.splitlines()
     if not lines:
         return []
 
-    blocks: list[tuple[int, int, str | None, str]] = []
-    buf: list[str] = []
-    buf_start = 1
-    buf_len = 0
+    drafts: list[ChunkDraft] = []
+    buffer: list[str] = []
+    buffer_start = 1
+    buffer_len = 0
 
     def flush(end_line: int) -> None:
-        nonlocal buf, buf_len
-        if not buf:
+        nonlocal buffer, buffer_len
+        if not buffer:
             return
-        chunk_text = "\n".join(buf).strip()
-        if chunk_text:
-            symbol = _detect_symbol(chunk_text, file)
-            blocks.append((buf_start, end_line, symbol, chunk_text))
+        body = "\n".join(buffer).strip()
+        if body:
+            drafts.append(
+                ChunkDraft(
+                    text=body,
+                    symbol=_detect_heading(body),
+                    start_line=buffer_start,
+                    end_line=end_line,
+                )
+            )
         # 保留尾部若干行做重叠
         keep: list[str] = []
         keep_len = 0
-        for line in reversed(buf):
+        for line in reversed(buffer):
             keep.insert(0, line)
             keep_len += len(line) + 1
             if keep_len >= CHUNK_OVERLAP:
                 break
-        buf = keep
-        buf_len = keep_len
+        buffer = keep
+        buffer_len = keep_len
 
-    for idx, line in enumerate(lines, start=1):
-        is_boundary = False
-        if file.doc_type == "code":
-            # 代码：遇到新的顶层定义或空行后跟新定义时断开更自然
-            is_boundary = bool(_SYMBOL_RE.match(line)) and buf_len > CHUNK_TARGET * 0.6
-        else:
-            is_boundary = bool(_HEADING_RE.match(line)) and buf_len > CHUNK_TARGET * 0.6
+    for index, line in enumerate(lines, start=1):
+        is_boundary = bool(_HEADING_RE.match(line)) and buffer_len > CHUNK_TARGET * 0.6
+        if is_boundary:
+            flush(index - 1)
+            buffer_start = index
 
-        if is_boundary and buf_len >= CHUNK_TARGET * 0.6:
-            flush(idx - 1)
-            buf_start = idx
+        if not buffer:
+            buffer_start = index
+        buffer.append(line)
+        buffer_len += len(line) + 1
 
-        if not buf:
-            buf_start = idx
-        buf.append(line)
-        buf_len += len(line) + 1
-
-        if buf_len >= CHUNK_TARGET:
-            flush(idx)
+        if buffer_len >= CHUNK_TARGET:
+            flush(index)
 
     flush(len(lines))
-    return blocks
+    return drafts
 
 
-def _detect_symbol(chunk_text: str, file: FileAsset) -> str | None:
-    """给分块打标签：源码取第一个函数/类名，文档取第一个标题。"""
-    if file.doc_type == "code":
-        m = _SYMBOL_RE.search(chunk_text)
-        return m.group(1) if m else None
-    for line in chunk_text.splitlines():
-        m = _HEADING_RE.match(line)
-        if m:
-            return m.group(2).strip()
+def _detect_heading(text: str) -> str | None:
+    """给纯文本片段打章节标签：取片段里第一个 Markdown 标题。"""
+    for line in text.splitlines():
+        match = _HEADING_RE.match(line)
+        if match:
+            return match.group(2).strip()[:120]
     return None
+
+
+async def _build_drafts(file: FileAsset, raw: bytes) -> list[ChunkDraft]:
+    """按文件类型选择切分策略，产出切片草稿。
+
+    源码优先走语法树，文档优先走格式解析，其余按纯文本处理。
+    解析失败抛 DocumentParseError，由调用方标记 FAILED。
+    """
+    if file.doc_type == "code":
+        source = decode_text(raw)
+        blocks = await asyncio.to_thread(split_code, source, file.language)
+        return [
+            ChunkDraft(
+                text=block.text,
+                symbol=block.symbol,
+                start_line=block.start_line,
+                end_line=block.end_line,
+            )
+            for block in blocks
+        ]
+
+    # 文档类：先尝试结构化解析（PDF / docx / pptx）
+    parsed = await asyncio.to_thread(parse_document, file.file_name, raw)
+    if parsed is not None:
+        return [
+            ChunkDraft(text=block.text, symbol=block.section, page_num=block.page_num)
+            for block in parsed
+        ]
+
+    # 纯文本：解码后按标题与长度切
+    return await asyncio.to_thread(_split_plain_text, decode_text(raw))
 
 
 async def ingest_file(session: AsyncSession, file: FileAsset, project: Project) -> int:
@@ -175,21 +219,40 @@ async def ingest_file(session: AsyncSession, file: FileAsset, project: Project) 
 
     失败时把文件标为 FAILED 并记录原因，不抛异常，避免拖垮整批任务。
     """
-    text = await read_file_text(file)
-    if text is None:
+    raw = await read_file_bytes(file)
+    if raw is None:
         file.index_status = "FAILED"
         file.error_msg = "无法读取文件内容（路径不存在或压缩包条目缺失）"
         return 0
-
-    blocks = _split_lines(text, file)
-    if not blocks:
+    if not raw:
         file.index_status = "FAILED"
-        file.error_msg = "文件为空或无可切分内容"
+        file.error_msg = "文件为空"
+        return 0
+
+    try:
+        drafts = await _build_drafts(file, raw)
+    except DocumentParseError as exc:
+        file.index_status = "FAILED"
+        file.error_msg = str(exc)[:500]
+        return 0
+
+    if not drafts:
+        file.index_status = "FAILED"
+        file.error_msg = "文件里没有可切分的内容"
         return 0
 
     payloads = [
-        _build_header(project, file, symbol, start, end) + "\n" + chunk_text
-        for start, end, symbol, chunk_text in blocks
+        _build_header(
+            project,
+            file,
+            symbol=draft.symbol,
+            start_line=draft.start_line,
+            end_line=draft.end_line,
+            page_num=draft.page_num,
+        )
+        + "\n"
+        + draft.text
+        for draft in drafts
     ]
 
     # 重新入库前先清掉旧分块，保证同一文件不会留下重复结果
@@ -199,20 +262,20 @@ async def ingest_file(session: AsyncSession, file: FileAsset, project: Project) 
     for i in range(0, len(payloads), EMBED_BATCH):
         vectors.extend(await ai_client.embed(payloads[i : i + EMBED_BATCH]))
 
-    for idx, ((start, end, symbol, _raw), content, vector) in enumerate(
-        zip(blocks, payloads, vectors, strict=False)
+    for idx, (draft, content, vector) in enumerate(
+        zip(drafts, payloads, vectors, strict=False)
     ):
         session.add(
             DocumentChunk(
                 project_id=project.id,
                 file_id=file.id,
                 chunk_index=idx,
-                doc_type="code" if file.doc_type == "code" else file.doc_type,
+                doc_type=file.doc_type,
                 language=file.language,
-                symbol_name=symbol,
-                start_line=start if file.doc_type == "code" else None,
-                end_line=end if file.doc_type == "code" else None,
-                page_num=None,
+                symbol_name=draft.symbol,
+                start_line=draft.start_line,
+                end_line=draft.end_line,
+                page_num=draft.page_num,
                 content=content,
                 embedding=vector,
             )
@@ -222,8 +285,7 @@ async def ingest_file(session: AsyncSession, file: FileAsset, project: Project) 
     file.error_msg = None
     file.content_metrics = {
         **(file.content_metrics or {}),
-        "lines": text.count("\n") + 1,
-        "chars": len(text),
+        "bytes": len(raw),
         "chunks": len(payloads),
     }
     return len(payloads)

@@ -17,9 +17,12 @@ import { Button } from "@/components/ui/button";
 import {
   IconArchive,
   IconChat,
+  IconCompare,
+  IconCompass,
   IconDashboard,
   IconLogout,
   IconReview,
+  IconUsers,
 } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import type { User } from "@/lib/types";
@@ -33,12 +36,15 @@ interface NavItem {
   adminOnly?: boolean;
 }
 
-/** 全站导航表。 */
+/** 全站导航表。顺序即侧栏顺序：先日常使用，再管理与维护。 */
 const NAV_ITEMS: NavItem[] = [
   { href: "/chat", label: "对话", en: "CHAT", icon: IconChat },
   { href: "/dashboard", label: "仪表盘", en: "DASHBOARD", icon: IconDashboard },
   { href: "/review", label: "审核台", en: "REVIEW", icon: IconReview, adminOnly: true },
   { href: "/archive", label: "档案馆", en: "ARCHIVE", icon: IconArchive },
+  { href: "/compare", label: "项目对比", en: "COMPARE", icon: IconCompare },
+  { href: "/strategy", label: "备赛军师", en: "STRATEGY", icon: IconCompass },
+  { href: "/members", label: "成员管理", en: "MEMBERS", icon: IconUsers, adminOnly: true },
 ];
 
 /** 根据当前路径判断导航项是否激活。 */

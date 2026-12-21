@@ -1,5 +1,4 @@
-# M1 阶段后端依赖。刻意保持精简：解析类库（tree-sitter / PyMuPDF / python-docx）
-# 等到 M2 真正做双轨解析时再加，避免安装等待与无用依赖。
+# 后端依赖。保持精简：能用标准库解决的不引入第三方包。
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30
 sqlalchemy[asyncio]>=2.0,<3.0
@@ -11,3 +10,12 @@ bcrypt>=4.1
 python-multipart>=0.0.9
 sse-starlette>=2.1
 numpy>=1.26
+# ---- M2 双轨解析 ----
+pypdf>=5.0
+python-docx>=1.1
+python-pptx>=1.0
+tree-sitter>=0.23
+tree-sitter-python>=0.23
+tree-sitter-javascript>=0.23
+tree-sitter-typescript>=0.23
+tree-sitter-cpp>=0.23

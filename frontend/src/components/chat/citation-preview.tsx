@@ -10,6 +10,7 @@
 import { useEffect, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { CodeBlock } from "@/components/ui/code-block";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { Modal } from "@/components/ui/modal";
 import { previewChunk } from "@/lib/api";
@@ -76,9 +77,18 @@ export function CitationPreview({
             {data.symbol_name ? <Badge tone="violet">{data.symbol_name}</Badge> : null}
           </div>
 
-          <pre className="max-h-[52vh] overflow-auto whitespace-pre-wrap break-words rounded-[10px] border border-line bg-surface2 px-4 py-3 font-mono text-[12px] leading-[1.8] text-ink2">
-            {data.content || "（该片段没有可展示的正文）"}
-          </pre>
+          {/* 源码走高亮 + 真实行号；报告与赛题保持纯文本，避免把正文当成代码 */}
+          {data.doc_type === "code" ? (
+            <CodeBlock
+              code={data.content || "// 该片段没有可展示的正文"}
+              language={data.language}
+              startLine={data.start_line ?? 1}
+            />
+          ) : (
+            <pre className="max-h-[52vh] overflow-auto whitespace-pre-wrap break-words rounded-[10px] border border-line bg-surface2 px-4 py-3 text-[12.5px] leading-[1.9] text-ink2">
+              {data.content || "（该片段没有可展示的正文）"}
+            </pre>
+          )}
 
           <p className="text-center text-[11.5px] text-ink3">
             预览只读取索引里的切片，不会改动 NAS 上的原始文件。
