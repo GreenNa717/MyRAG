@@ -18,6 +18,9 @@ import type {
   CompareResult,
   DashboardSummary,
   DataSource,
+  EmbeddingProfileInfo,
+  EmbeddingProfilePayload,
+  EmbeddingSwitchResult,
   ProjectCard,
   ProjectDetail,
   ReviewDetail,
@@ -431,6 +434,32 @@ export function getScanJob(jobId: string): Promise<ScanJobInfo> {
 /** 查看某个数据源最近的扫描任务。 */
 export function listSourceScanJobs(sourceId: string, limit = 10): Promise<ScanJobInfo[]> {
   return request<ScanJobInfo[]>(`/api/sources/${sourceId}/scan-jobs?limit=${limit}`);
+}
+
+/* ------------------------------ 向量模型档案 ------------------------------ */
+
+/** 列出全部向量模型档案与覆盖率（管理员）。 */
+export function listEmbeddingProfiles(): Promise<EmbeddingProfileInfo[]> {
+  return request<EmbeddingProfileInfo[]>("/api/system/embedding-profiles");
+}
+
+/** 登记新的向量模型档案。 */
+export function createEmbeddingProfile(
+  payload: EmbeddingProfilePayload,
+): Promise<EmbeddingProfileInfo & { message: string }> {
+  return sendJson<EmbeddingProfileInfo & { message: string }>(
+    "/api/system/embedding-profiles",
+    "POST",
+    payload,
+  );
+}
+
+/** 切换向量模型：历史向量完整则立即切换，否则后台补齐并自动切换。 */
+export function switchEmbeddingProfile(profileId: string): Promise<EmbeddingSwitchResult> {
+  return sendJson<EmbeddingSwitchResult>(
+    `/api/system/embedding-profiles/${profileId}/switch`,
+    "POST",
+  );
 }
 
 /* ------------------------------ 系统状态与工具 ------------------------------ */

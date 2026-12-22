@@ -314,6 +314,8 @@ CREATE TABLE IF NOT EXISTS index_jobs (
     progress        JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 进度：units_total / chunks_done 等
     attempts        INT   NOT NULL DEFAULT 0,
     max_attempts    INT   NOT NULL DEFAULT 3,
+    target_model    VARCHAR(240),                        -- 重嵌入任务的目标模型（provider:model:dim）
+    target_dim      INT,
     worker_id       VARCHAR(64),
     heartbeat_at    TIMESTAMPTZ,
     error           TEXT,
@@ -325,7 +327,7 @@ CREATE TABLE IF NOT EXISTS index_jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_queue ON index_jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_file  ON index_jobs (file_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active
-    ON index_jobs (file_id, kind) WHERE status IN ('pending','running');
+    ON index_jobs (file_id, kind, COALESCE(target_model, '')) WHERE status IN ('pending','running');
 
 -- -----------------------------------------------------------------------------
 -- 13. 工具调用审计日志
@@ -369,3 +371,34 @@ CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue  ON scan_jobs (status, updated_at
 CREATE INDEX IF NOT EXISTS idx_scan_jobs_source ON scan_jobs (source_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_jobs_active
     ON scan_jobs (source_id) WHERE status IN ('pending','running');
+
+-- -----------------------------------------------------------------------------
+-- 15. 向量模型档案与平滑切换
+--     每个模型保留自己的向量，切回曾用模型可直接复用；
+--     切换新模型时后台补齐缺失分块，完成后自动原子切换 active。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS embedding_profiles (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name          VARCHAR(100) NOT NULL,
+    provider      VARCHAR(32)  NOT NULL DEFAULT 'mock',
+    base_url      VARCHAR(500) NOT NULL DEFAULT '',
+    api_key       TEXT         NOT NULL DEFAULT '',      -- 加密后的密钥
+    model         VARCHAR(160) NOT NULL DEFAULT '',
+    dim           INT          NOT NULL DEFAULT 1024,
+    model_key     VARCHAR(240) NOT NULL UNIQUE,
+    is_active     BOOLEAN      NOT NULL DEFAULT FALSE,
+    status        VARCHAR(16)  NOT NULL DEFAULT 'ready'
+                  CHECK (status IN ('ready','building','failed')),
+    last_error    TEXT,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    activated_at  TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_embedding_profiles_active
+    ON embedding_profiles (is_active) WHERE is_active = TRUE;
+
+CREATE TABLE IF NOT EXISTS system_settings (
+    key        VARCHAR(100) PRIMARY KEY,
+    value      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);

@@ -329,6 +329,51 @@ export interface SourceTestResult {
   detail?: Record<string, unknown>;
 }
 
+/** 向量模型档案的覆盖率统计。 */
+export interface EmbeddingCoverage {
+  total: number;
+  embedded: number;
+  missing: number;
+  percent: number;
+}
+
+/** 向量模型档案：支持后台补齐并平滑切换。 */
+export interface EmbeddingProfileInfo {
+  id: string;
+  name: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  dim: number;
+  model_key: string;
+  is_active: boolean;
+  status: "ready" | "building" | "failed";
+  last_error: string | null;
+  has_api_key: boolean;
+  coverage?: EmbeddingCoverage;
+  created_at: string | null;
+  updated_at: string | null;
+  activated_at: string | null;
+}
+
+/** 新建向量模型档案入参。 */
+export interface EmbeddingProfilePayload {
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+  dim: number;
+}
+
+/** 切换向量模型接口返回。 */
+export interface EmbeddingSwitchResult extends EmbeddingProfileInfo {
+  switch_status: "already_active" | "activated" | "building";
+  missing_chunks: number;
+  queued_files: number;
+  message: string;
+}
+
 /** 系统状态：模型、向量库、任务队列。 */
 export interface SystemStatus {
   ai: {
@@ -346,6 +391,10 @@ export interface SystemStatus {
   };
   index_jobs: { pending: number; running: number; done: number; failed: number };
   scan_jobs?: { pending: number; running: number; done: number; failed: number };
+  embedding?: {
+    active: EmbeddingProfileInfo | null;
+    profiles: EmbeddingProfileInfo[];
+  };
   sources: number;
 }
 

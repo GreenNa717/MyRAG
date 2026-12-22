@@ -155,16 +155,18 @@ docker run --rm -v myrag_uploads_data:/data -v /backup:/backup alpine \
 
 ## 5. 架构升级迁移与 pgvector
 
-已有数据库先执行幂等迁移（新增数据源、页记录、向量隔离、索引任务、扫描任务等表，并回填旧数据）：
+已有数据库先执行幂等迁移（新增数据源、页记录、向量隔离、索引任务、扫描任务、向量模型档案等表，并回填旧数据）：
 
 ```bash
 # 本机
 psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/002_architecture_upgrade.sql
 psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/003_worker_and_scan_jobs.sql
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/004_embedding_profiles.sql
 
 # 容器
 docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/002_architecture_upgrade.sql
 docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/003_worker_and_scan_jobs.sql
+docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/004_embedding_profiles.sql
 ```
 
 向量库默认 `VECTOR_BACKEND=pg`：后端启动时自动探测 pgvector，可用则创建 `chunk_vectors_<dim>` 表与 HNSW 索引，SQL 侧完成向量检索；未安装时自动退回应用层余弦计算，功能可用但大库性能受限。**几十万页大文档场景请使用 `pgvector/pgvector:pg17` 镜像。**
@@ -182,6 +184,12 @@ curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Beare
 任务持久化在 `index_jobs` 与 `scan_jobs`，重启后按游标/分组续跑。为避免几十万页大文档长期霸占 worker，索引任务按 `INDEX_UNITS_PER_CLAIM`（默认 200 个解析单元）与 `INDEX_EMBED_CHUNKS_PER_CLAIM`（默认 512 个分块）分片执行，达到阈值就保留游标主动让出到队尾，多文件轮转推进。数据源扫描默认异步入队（`POST /api/sources/{id}/scan` 返回 `job_id`，用 `GET /api/sources/scan-jobs/{job_id}` 查询进度；`?async=false` 可走同步模式），同数据源同时只允许一个活跃扫描任务。
 
 真实模型调用失败时会按 `AI_MAX_RETRIES`（默认 3）与 `AI_RETRY_BASE_SECONDS` / `AI_RETRY_MAX_SECONDS` 对 429/5xx 与网络错误做指数退避重试，仍失败且开启 `AI_FALLBACK_TO_MOCK` 时退回 mock。
+
+**向量模型平滑切换**：系统把每个 embedding 模型登记为档案（`embedding_profiles`），旧模型向量按 `model_key` 保留不删除。管理员可在数据源页的「向量模型」区域登记新模型并点击切换：
+- 目标模型已有完整历史向量（例如切回曾用模型）：立即切换，不触发重嵌入；
+- 存在缺失分块：旧模型继续服务问答，后台只补缺失分块，补齐到 100% 后由 worker 自动原子切换；
+- 也可修改 `.env` 的 `AI_EMBED_*` 并重启：启动时会检测环境变量变化并走同样的后台补齐流程，不会覆盖接口里切换过的模型；
+- 相关接口：`GET/POST /api/system/embedding-profiles`、`POST /api/system/embedding-profiles/{id}/switch`；`POST /api/system/reembed` 保留为当前模型增量补齐入口。
 
 **大文档相关配置**：`UPLOAD_MAX_BYTES`（默认 2GB）、`UPLOAD_CHUNK_SIZE`（默认 8MB）、`INDEX_PAGE_BATCH`（检查点间隔，默认 16 个解析单元）、`INDEX_EMBED_BATCH`（默认 32 条）、`INDEX_UNITS_PER_CLAIM`（单次让出阈值）、`TEMP_ROOT`（S3 落地与压缩包成员抽取临时目录）、`APP_SECRET_KEY`（数据源凭据加密密钥，生产务必更换）。
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -10,8 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user, require_admin
 from app.core.ai_client import ai_client
 from app.core.db import get_session
-from app.models.entities import DataSource, IndexJob, ScanJob, User
-from app.services.ingest import enqueue_reembed_all
+from app.models.entities import DataSource, EmbeddingProfile, IndexJob, ScanJob, User
+from app.services.embedding_profiles import (
+    coverage_stats,
+    create_profile,
+    enqueue_reembed_active,
+    list_embedding_profiles,
+    profile_public,
+    request_switch,
+    resolve_active_profile,
+)
 from app.services.tools import list_tools, run_tool
 from app.services.vector_store import vector_store
 
@@ -22,6 +32,17 @@ class ToolRunRequest(BaseModel):
     """工具调用入参。"""
 
     args: dict = Field(default_factory=dict)
+
+
+class EmbeddingProfileCreate(BaseModel):
+    """新建向量模型档案入参。"""
+
+    name: str = Field(default="", max_length=100)
+    provider: str = Field(default="openai-compatible", max_length=32)
+    base_url: str = Field(default="", max_length=500)
+    api_key: str = Field(default="", max_length=2000)
+    model: str = Field(default="", max_length=160)
+    dim: int = Field(default=1024, ge=1, le=8192)
 
 
 @router.get("/system/status")
@@ -45,9 +66,15 @@ async def system_status(
     source_count = (
         await session.execute(select(func.count(DataSource.id)))
     ).scalar_one()
+    profiles = await list_embedding_profiles(session)
+    active_profile = next((item for item in profiles if item["is_active"]), None)
     return {
         "ai": ai_client.describe(),
         "vector": await vector_store.health(session),
+        "embedding": {
+            "active": active_profile,
+            "profiles": profiles,
+        },
         "index_jobs": {
             "pending": job_counts.get("pending", 0),
             "running": job_counts.get("running", 0),
@@ -69,13 +96,76 @@ async def reembed_all(
     _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """换 embedding 模型后，为所有缺少当前模型向量的分块重新排队嵌入。"""
-    count = await enqueue_reembed_all(session)
+    """为当前生效模型补齐缺失向量（增量；换模型建议直接走档案切换接口）。"""
+    files, chunks = await enqueue_reembed_active(session)
     await session.commit()
+    active = await resolve_active_profile(session)
     return {
-        "queued_files": count,
-        "model": ai_client.describe()["embed"]["model_key"],
-        "message": f"已为 {count} 个文件排队重新嵌入" if count else "所有分块都已是当前模型向量",
+        "queued_files": files,
+        "missing_chunks": chunks,
+        "model": active.model_key,
+        "message": (
+            f"已为 {files} 个文件（{chunks} 个分块）排队补齐向量"
+            if files
+            else "所有分块都已是当前模型向量"
+        ),
+    }
+
+
+@router.get("/system/embedding-profiles")
+async def get_embedding_profiles(
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> list[dict]:
+    """列出全部向量模型档案及覆盖率（管理员）。"""
+    return await list_embedding_profiles(session)
+
+
+@router.post("/system/embedding-profiles")
+async def create_embedding_profile(
+    body: EmbeddingProfileCreate,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """登记一个新的向量模型档案（不会自动切换）。"""
+    try:
+        profile = await create_profile(
+            session,
+            name=body.name,
+            provider=body.provider,
+            base_url=body.base_url,
+            api_key=body.api_key,
+            model=body.model,
+            dim=body.dim,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    stats = await coverage_stats(session, profile.model_key)
+    return {
+        **profile_public(profile, stats),
+        "message": "档案已创建，可点击切换在后台补齐向量",
+    }
+
+
+@router.post("/system/embedding-profiles/{profile_id}/switch")
+async def switch_embedding_profile(
+    profile_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """切换向量模型：历史向量完整则立即切换，否则后台补齐期间旧模型继续服务。"""
+    profile = await session.get(EmbeddingProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "向量模型档案不存在")
+    result = await request_switch(session, profile)
+    target = result["profile"]
+    stats = await coverage_stats(session, target.model_key)
+    return {
+        **profile_public(target, stats),
+        "switch_status": result["status"],
+        "missing_chunks": result["missing_chunks"],
+        "queued_files": result["queued_files"],
+        "message": result["message"],
     }
 
 

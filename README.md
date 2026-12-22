@@ -68,7 +68,7 @@ npm start
 | 备赛军师 | `/strategy` | 登录用户 | 粘贴或上传赛题，生成《备赛开局清单》 |
 | 成员管理 | `/members` | 管理员 | 建号、改角色、毕业归档、重置密码 |
 
-主要接口：`POST /api/auth/login`、`POST /api/files/upload`（及分片上传 `init/chunk/complete`）、`POST /api/reviews/{id}/approve`、`GET/POST /api/sources`、`POST /api/sources/{id}/scan`（默认异步入队）、`GET /api/sources/scan-jobs/{job_id}`（扫描进度）、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`、`GET /api/system/status`、`GET /api/tools`。
+主要接口：`POST /api/auth/login`、`POST /api/files/upload`（及分片上传 `init/chunk/complete`）、`POST /api/reviews/{id}/approve`、`GET/POST /api/sources`、`POST /api/sources/{id}/scan`（默认异步入队）、`GET /api/sources/scan-jobs/{job_id}`（扫描进度）、`GET/POST /api/system/embedding-profiles`、`POST /api/system/embedding-profiles/{id}/switch`（向量模型平滑切换）、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`、`GET /api/system/status`、`GET /api/tools`。
 
 ---
 

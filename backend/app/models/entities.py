@@ -308,6 +308,9 @@ class IndexJob(Base):
     progress: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="3")
+    # 重嵌入任务的目标向量模型（provider:model:dim）与维度；入库任务为空表示使用当前生效模型
+    target_model: Mapped[str | None] = mapped_column(String(240))
+    target_dim: Mapped[int | None] = mapped_column(Integer)
     worker_id: Mapped[str | None] = mapped_column(String(64))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
@@ -315,6 +318,33 @@ class IndexJob(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class EmbeddingProfile(Base):
+    """向量模型档案：保存连接配置与切换状态，支持平滑切换与旧向量复用。"""
+
+    __tablename__ = "embedding_profiles"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ready','building','failed')",
+            name="ck_embedding_profiles_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, server_default="mock")
+    base_url: Mapped[str] = mapped_column(String(500), nullable=False, server_default="")
+    api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    model: Mapped[str] = mapped_column(String(160), nullable=False, server_default="")
+    dim: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1024")
+    model_key: Mapped[str] = mapped_column(String(240), unique=True, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ready")
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ScanJob(Base):

@@ -18,18 +18,26 @@ import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import { IconCheck, IconClose, IconPlus, IconRefresh, IconServer } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
 import {
+  createEmbeddingProfile,
   createSource,
   deleteSource,
   fetchSystemStatus,
   getScanJob,
   listSources,
   scanSource,
+  switchEmbeddingProfile,
   testSource,
   updateSource,
   type SourcePayload,
 } from "@/lib/api";
 import { formatRelative } from "@/lib/format";
-import type { DataSource, ScanJobInfo, SourceKind, SystemStatus } from "@/lib/types";
+import type {
+  DataSource,
+  EmbeddingProfileInfo,
+  ScanJobInfo,
+  SourceKind,
+  SystemStatus,
+} from "@/lib/types";
 
 const KIND_LABEL: Record<SourceKind, string> = {
   upload: "网页投递",
@@ -189,6 +197,23 @@ export default function SourcesPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // 向量模型档案：新建弹窗、切换中按钮状态
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileBusyId, setProfileBusyId] = useState<string | null>(null);
+  const [profileForm, setProfileForm] = useState({
+    name: "",
+    provider: "openai-compatible",
+    base_url: "",
+    api_key: "",
+    model: "BAAI/bge-m3",
+    dim: 1024,
+  });
+
+  const embeddingProfiles = status?.embedding?.profiles ?? [];
+  const hasBuildingProfile = embeddingProfiles.some((item) => item.status === "building");
+
   /** 拉取数据源列表与系统状态。 */
   const load = useCallback(async () => {
     setLoading(true);
@@ -262,6 +287,65 @@ export default function SourcesPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 有档案正在后台补齐向量时，定时刷新系统状态展示进度，完成后自动停止
+  useEffect(() => {
+    if (!hasBuildingProfile) return;
+    const timer = setInterval(() => {
+      fetchSystemStatus()
+        .then((sys) => setStatus(sys))
+        .catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [hasBuildingProfile]);
+
+  /** 切换向量模型：完整则立即切换，否则后台补齐期间旧模型继续服务。 */
+  async function handleSwitchProfile(profile: EmbeddingProfileInfo) {
+    setProfileBusyId(profile.id);
+    setMessage(null);
+    try {
+      const result = await switchEmbeddingProfile(profile.id);
+      setMessage({
+        tone: result.switch_status === "building" ? "info" : "ok",
+        text: `${profile.name}：${result.message}`,
+      });
+      await load();
+    } catch (err) {
+      setMessage({ tone: "danger", text: err instanceof Error ? err.message : "切换失败" });
+    } finally {
+      setProfileBusyId(null);
+    }
+  }
+
+  /** 登记新的向量模型档案。 */
+  async function handleCreateProfile() {
+    if (!profileForm.model.trim()) {
+      setProfileError("请填写向量模型名称");
+      return;
+    }
+    if (profileForm.provider !== "mock" && !profileForm.base_url.trim()) {
+      setProfileError("请填写模型服务地址 BASE_URL");
+      return;
+    }
+    setProfileSaving(true);
+    setProfileError(null);
+    try {
+      const created = await createEmbeddingProfile({
+        ...profileForm,
+        name: profileForm.name.trim(),
+        base_url: profileForm.base_url.trim(),
+        model: profileForm.model.trim(),
+        dim: Number(profileForm.dim) || 1024,
+      });
+      setProfileModalOpen(false);
+      setMessage({ tone: "ok", text: `${created.name}：${created.message}` });
+      await load();
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "创建失败");
+    } finally {
+      setProfileSaving(false);
+    }
+  }
 
   // 刷新页面后若数据源仍有活跃扫描任务，自动恢复进度轮询
   useEffect(() => {
@@ -453,6 +537,82 @@ export default function SourcesPage() {
                 </div>
               ) : null}
             </div>
+          </div>
+        </Card>
+      ) : null}
+
+      {status?.embedding ? (
+        <Card className="mb-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="label-mono">EMBEDDING PROFILES · 向量模型</div>
+              <p className="mt-1 text-[12px] leading-relaxed text-ink3">
+                切换新模型时旧模型继续服务，后台只补缺失分块并自动切换；切回曾用模型可直接复用历史向量。
+              </p>
+            </div>
+            {isAdmin ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setProfileError(null);
+                  setProfileModalOpen(true);
+                }}
+              >
+                <IconPlus size={14} />
+                登记模型
+              </Button>
+            ) : null}
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+            {embeddingProfiles.map((profile) => {
+              const coverage = profile.coverage ?? { total: 0, embedded: 0, missing: 0, percent: 0 };
+              const building = profile.status === "building";
+              return (
+                <div key={profile.id} className="rounded-[10px] border border-line bg-surface2/40 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-ink">{profile.name}</span>
+                    {profile.is_active ? <Badge tone="ok">当前生效</Badge> : null}
+                    {building ? <Badge tone="warn">后台补齐中</Badge> : null}
+                    {profile.status === "failed" ? <Badge tone="danger">构建失败</Badge> : null}
+                    <span className="font-mono text-[10.5px] text-ink3">
+                      {profile.provider} / {profile.model} / {profile.dim} 维
+                    </span>
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[10.5px] text-ink3">
+                    {profile.model_key}
+                  </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface">
+                      <div className="h-full bg-accent" style={{ width: `${coverage.percent}%` }} />
+                    </div>
+                    <span className="shrink-0 font-mono text-[10.5px] text-ink3">
+                      {coverage.embedded}/{coverage.total} · {coverage.percent}%
+                    </span>
+                  </div>
+                  {profile.last_error ? (
+                    <div className="mt-1 text-[11px] text-danger">{profile.last_error}</div>
+                  ) : null}
+                  {isAdmin && !profile.is_active ? (
+                    <div className="mt-2 flex justify-end">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={profileBusyId === profile.id}
+                        onClick={() => void handleSwitchProfile(profile)}
+                      >
+                        {profileBusyId === profile.id ? <Spinner size={13} /> : null}
+                        {profile.status === "failed"
+                          ? "重试并切换"
+                          : coverage.missing > 0
+                            ? "后台补齐并切换"
+                            : "立即切换"}
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </Card>
       ) : null}
@@ -754,6 +914,91 @@ export default function SourcesPage() {
           ) : null}
 
           {formError ? <Alert tone="danger">{formError}</Alert> : null}
+        </div>
+      </Modal>
+
+      {/* 登记向量模型档案 */}
+      <Modal
+        open={profileModalOpen}
+        onClose={() => !profileSaving && setProfileModalOpen(false)}
+        title="登记向量模型"
+        kicker="EMBEDDING PROFILE"
+        description="登记后可点击切换；后台只补缺失分块，期间旧模型继续服务，完成后自动切换。"
+        width="lg"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setProfileModalOpen(false)} disabled={profileSaving}>
+              取消
+            </Button>
+            <Button onClick={() => void handleCreateProfile()} disabled={profileSaving}>
+              {profileSaving ? <Spinner size={13} className="border-bg/40 border-t-bg" /> : null}
+              保存
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="档案名称">
+              <Input
+                value={profileForm.name}
+                onChange={(event) => setProfileForm({ ...profileForm, name: event.target.value })}
+                placeholder="如：硅基流动 bge-m3"
+                disabled={profileSaving}
+              />
+            </Field>
+            <Field label="供应商">
+              <Select
+                value={profileForm.provider}
+                onChange={(event) =>
+                  setProfileForm({ ...profileForm, provider: event.target.value })
+                }
+                disabled={profileSaving}
+              >
+                <option value="openai-compatible">OpenAI 兼容接口</option>
+                <option value="ollama">Ollama</option>
+                <option value="mock">Mock（测试用）</option>
+              </Select>
+            </Field>
+            <Field label="服务地址 BASE_URL" className="sm:col-span-2">
+              <Input
+                value={profileForm.base_url}
+                onChange={(event) => setProfileForm({ ...profileForm, base_url: event.target.value })}
+                placeholder="https://api.siliconflow.cn/v1"
+                disabled={profileSaving || profileForm.provider === "mock"}
+              />
+            </Field>
+            <Field label="API Key">
+              <Input
+                type="password"
+                value={profileForm.api_key}
+                onChange={(event) => setProfileForm({ ...profileForm, api_key: event.target.value })}
+                placeholder="sk-..."
+                disabled={profileSaving || profileForm.provider === "mock"}
+              />
+            </Field>
+            <Field label="模型名称">
+              <Input
+                value={profileForm.model}
+                onChange={(event) => setProfileForm({ ...profileForm, model: event.target.value })}
+                placeholder="BAAI/bge-m3"
+                disabled={profileSaving}
+              />
+            </Field>
+            <Field label="向量维度" hint="必须与模型实际输出维度一致，例如 bge-m3 为 1024。">
+              <Input
+                type="number"
+                min={1}
+                max={8192}
+                value={profileForm.dim}
+                onChange={(event) =>
+                  setProfileForm({ ...profileForm, dim: Number(event.target.value) || 1024 })
+                }
+                disabled={profileSaving}
+              />
+            </Field>
+          </div>
+          {profileError ? <Alert tone="danger">{profileError}</Alert> : null}
         </div>
       </Modal>
     </div>

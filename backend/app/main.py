@@ -31,6 +31,7 @@ from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.core.security import hash_password
 from app.models.entities import User
+from app.services.embedding_profiles import sync_env_profile
 from app.services.ingest import start_workers, stop_workers
 from app.services.scan_queue import start_scan_workers, stop_scan_workers
 from app.services.sources.registry import dispose_all, ensure_builtin_sources
@@ -66,10 +67,18 @@ async def _bootstrap() -> None:
                 settings.bootstrap_admin_password,
             )
 
-        # 探测向量库能力（pgvector 不可用时自动退回应用层计算）
+        # 同步环境变量里的向量模型配置：首次创建档案；换模型时自动后台补齐并平滑切换
+        try:
+            active_profile = await sync_env_profile(session)
+            logger.info("当前生效向量模型：%s", active_profile.model_key)
+        except Exception as exc:
+            logger.warning("向量模型档案同步失败：%s", exc)
+
+        # 探测向量库能力（pgvector 不可用时自动退回应用层计算），按当前生效维度建表
         try:
             async with AsyncSessionLocal() as probe_session:
-                await vector_store.ensure(probe_session)
+                active = await sync_env_profile(probe_session)
+                await vector_store.ensure(probe_session, int(active.dim))
         except Exception as exc:
             logger.warning("向量库初始化探测失败：%s", exc)
 

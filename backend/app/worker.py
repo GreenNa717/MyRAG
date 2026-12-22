@@ -19,6 +19,8 @@ import logging
 import signal
 
 from app.core.config import settings
+from app.core.db import AsyncSessionLocal
+from app.services.embedding_profiles import sync_env_profile
 from app.services.ingest import (
     process_pending_jobs,
     start_workers,
@@ -50,6 +52,14 @@ async def _run(*, once: bool, max_jobs: int) -> None:
     settings.upload_root_path.mkdir(parents=True, exist_ok=True)
     settings.temp_root_path.mkdir(parents=True, exist_ok=True)
     settings.nas_root_path.mkdir(parents=True, exist_ok=True)
+
+    # 同步环境变量中的向量模型档案（幂等；与 API 同时启动时由唯一索引兜底）
+    try:
+        async with AsyncSessionLocal() as session:
+            active = await sync_env_profile(session)
+            logger.info("worker 使用向量模型档案：%s", active.model_key)
+    except Exception as exc:
+        logger.warning("worker 同步向量模型档案失败：%s", exc)
 
     if once:
         count = await process_pending_jobs(max_jobs)

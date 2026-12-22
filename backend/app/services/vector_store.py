@@ -43,6 +43,8 @@ class VectorStore:
         self.backend = (backend or settings.vector_backend or "pg").strip().lower()
         self._mode: str | None = None
         self._table: str | None = None
+        # 维度 -> 向量表名：不同维度的模型各自使用独立表，切换模型时互不干扰
+        self._tables: dict[int, str] = {}
         self._prefix = (
             settings.vector_table_prefix
             if _IDENT_RE.match(settings.vector_table_prefix or "")
@@ -76,13 +78,15 @@ class VectorStore:
             self._mode = "fallback"
         return self._mode
 
-    async def ensure(self, session: AsyncSession | None = None) -> str:
-        """确保向量表与索引存在，返回当前模式。"""
+    async def ensure(self, session: AsyncSession | None = None, dim: int | None = None) -> str:
+        """确保指定维度的向量表与索引存在，返回当前模式。"""
         mode = await self.detect(session)
         if mode != "pgvector":
             return mode
-        dim = int(settings.ai_embed_dim)
+        dim = int(dim or settings.ai_embed_dim)
         table = f"{self._prefix}_{dim}"
+        if self._tables.get(dim) == table:
+            return mode
         self._table = table
         try:
             async with engine.begin() as conn:
@@ -110,6 +114,7 @@ class VectorStore:
             logger.warning("创建 pgvector 表/索引失败，降级为应用层回退：%s", exc)
             self._mode = "fallback"
             return self._mode
+        self._tables[dim] = table
         return mode
 
     # ------------------------------------------------------------------
@@ -131,8 +136,8 @@ class VectorStore:
         if not items:
             return
         model = model or settings.embedding_model_key
-        dim = dim or int(settings.ai_embed_dim)
-        mode = await self.ensure(session)
+        dim = int(dim or settings.ai_embed_dim)
+        mode = await self.ensure(session, dim)
 
         # 1) 元数据表：记录该分块已用哪个模型嵌入
         metadata_rows = [
@@ -155,9 +160,9 @@ class VectorStore:
         )
         await session.execute(stmt)
 
-        # 2) pgvector 模式：向量写入动态表
+        # 2) pgvector 模式：向量写入该维度的动态表
         if mode == "pgvector":
-            table = self._table or f"{self._prefix}_{dim}"
+            table = self._tables.get(dim) or f"{self._prefix}_{dim}"
             for item in items:
                 await session.execute(
                     text(
@@ -224,14 +229,14 @@ class VectorStore:
     ) -> list[tuple[str, float]]:
         """向量检索，返回 [(chunk_id, score)]，按相似度降序。"""
         model = model or settings.embedding_model_key
-        dim = dim or int(settings.ai_embed_dim)
-        mode = await self.ensure(session)
+        dim = int(dim or settings.ai_embed_dim)
+        mode = await self.ensure(session, dim)
         params: dict[str, Any] = {"model": model, "dim": dim, "limit": int(limit)}
         conditions, _ = self._filter_conditions(filters, params)
         where_sql = " AND ".join(conditions)
 
         if mode == "pgvector":
-            table = self._table or f"{self._prefix}_{dim}"
+            table = self._tables.get(dim) or f"{self._prefix}_{dim}"
             params["q"] = _vector_literal(query_vector)
             sql = f"""
                 SELECT c.id AS chunk_id,
@@ -283,19 +288,51 @@ class VectorStore:
     # 状态与重嵌入
     # ------------------------------------------------------------------
     async def health(self, session: AsyncSession | None = None) -> dict[str, Any]:
-        """返回向量库状态，供仪表盘/管理页展示。"""
-        mode = await self.ensure(session)
+        """返回向量库状态，优先展示当前生效档案的模型与维度。"""
+        model = settings.embedding_model_key
+        dim = int(settings.ai_embed_dim)
+        if session is not None:
+            # 档案表存在时以数据库中的 active 档案为准（支持运行时平滑切换）
+            try:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT model_key, dim FROM embedding_profiles "
+                            "WHERE is_active = TRUE LIMIT 1"
+                        )
+                    )
+                ).first()
+                if row is not None:
+                    model = str(row.model_key)
+                    dim = int(row.dim)
+            except Exception:
+                # 未执行 004 迁移或表暂时不可用时退回环境变量配置
+                await session.rollback()
+        mode = await self.ensure(session, dim)
         return {
             "backend": self.backend,
             "mode": mode,
-            "table": self._table,
-            "model": settings.embedding_model_key,
-            "dim": settings.ai_embed_dim,
+            "table": self._tables.get(dim) or f"{self._prefix}_{dim}",
+            "model": model,
+            "dim": dim,
         }
 
     async def stale_chunk_count(self, session: AsyncSession) -> int:
-        """统计还没有当前模型向量的分块数量。"""
+        """统计还没有当前生效模型向量的分块数量。"""
         model = settings.embedding_model_key
+        try:
+            row_active = (
+                await session.execute(
+                    text(
+                        "SELECT model_key FROM embedding_profiles "
+                        "WHERE is_active = TRUE LIMIT 1"
+                    )
+                )
+            ).first()
+            if row_active is not None:
+                model = str(row_active.model_key)
+        except Exception:
+            await session.rollback()
         row = (
             await session.execute(
                 text(

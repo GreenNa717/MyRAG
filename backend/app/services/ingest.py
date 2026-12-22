@@ -24,7 +24,6 @@ from typing import Any
 from sqlalchemy import and_, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.ai_client import ai_client
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.entities import (
@@ -32,9 +31,19 @@ from app.models.entities import (
     DataSource,
     DocumentChunk,
     DocumentPage,
+    EmbeddingProfile,
     FileAsset,
     IndexJob,
     Project,
+)
+from app.services.embedding_profiles import (
+    embed_texts,
+    enqueue_reembed_active,
+    get_active_profile,
+    get_profile_by_key,
+    mark_profile_failed_async,
+    maybe_activate_profile,
+    resolve_active_profile,
 )
 from app.services.parsers import (
     DocumentParseError,
@@ -120,16 +129,25 @@ async def enqueue_project_ingest(session: AsyncSession, project_id: str | uuid.U
     return len(files)
 
 
-async def enqueue_embed(session: AsyncSession, file: FileAsset) -> IndexJob | None:
-    """为文件创建重嵌入任务；已有活跃任务时跳过。"""
+async def enqueue_embed(
+    session: AsyncSession,
+    file: FileAsset,
+    *,
+    target_model: str | None = None,
+    target_dim: int | None = None,
+) -> IndexJob | None:
+    """为文件创建重嵌入任务；同一目标模型已有活跃任务时跳过。"""
+    conditions = [
+        IndexJob.file_id == file.id,
+        IndexJob.kind == "embed",
+        IndexJob.status.in_(("pending", "running")),
+    ]
+    if target_model is None:
+        conditions.append(IndexJob.target_model.is_(None))
+    else:
+        conditions.append(IndexJob.target_model == target_model)
     existing = (
-        await session.execute(
-            select(IndexJob).where(
-                IndexJob.file_id == file.id,
-                IndexJob.kind == "embed",
-                IndexJob.status.in_(("pending", "running")),
-            )
-        )
+        await session.execute(select(IndexJob).where(*conditions))
     ).scalar_one_or_none()
     if existing is not None:
         return existing
@@ -138,6 +156,8 @@ async def enqueue_embed(session: AsyncSession, file: FileAsset) -> IndexJob | No
         project_id=file.project_id,
         kind="embed",
         status="pending",
+        target_model=target_model,
+        target_dim=target_dim,
         max_attempts=settings.index_job_max_attempts,
     )
     session.add(job)
@@ -146,30 +166,9 @@ async def enqueue_embed(session: AsyncSession, file: FileAsset) -> IndexJob | No
 
 
 async def enqueue_reembed_all(session: AsyncSession) -> int:
-    """为所有缺少当前模型向量的文件排队重嵌入，返回涉及文件数。"""
-    model = settings.embedding_model_key
-    rows = (
-        await session.execute(
-            text(
-                """
-                SELECT DISTINCT c.file_id
-                FROM document_chunks c
-                LEFT JOIN chunk_embeddings e
-                  ON e.chunk_id = c.id AND e.model = :model
-                WHERE e.chunk_id IS NULL
-                """
-            ),
-            {"model": model},
-        )
-    ).scalars().all()
-    count = 0
-    for file_id in rows:
-        file = await session.get(FileAsset, file_id)
-        if file is None or file.is_deleted:
-            continue
-        await enqueue_embed(session, file)
-        count += 1
-    return count
+    """为所有缺少当前生效模型向量的文件排队重嵌入，返回涉及文件数。"""
+    files, _ = await enqueue_reembed_active(session)
+    return files
 
 
 # ---------------------------------------------------------------------------
@@ -336,12 +335,13 @@ async def _flush_chunks(
     project: Project,
     pending: list[tuple[ChunkDraft, str, str]],
     next_chunk_index: int,
+    profile: EmbeddingProfile,
 ) -> int:
     """把一批分块送去向量化并写入数据库，返回新的 chunk_index。"""
     if not pending:
         return next_chunk_index
     payloads = [item[1] for item in pending]
-    vectors = await ai_client.embed(payloads)
+    vectors = await embed_texts(session, payloads, profile=profile)
 
     chunks: list[DocumentChunk] = []
     for offset, (draft, payload, content_hash) in enumerate(pending):
@@ -372,6 +372,8 @@ async def _flush_chunks(
     await vector_store.upsert(
         session,
         [{"chunk_id": chunk.id, "vector": vector} for chunk, vector in zip(chunks, vectors, strict=False)],
+        model=profile.model_key,
+        dim=int(profile.dim),
     )
     return next_chunk_index + len(chunks)
 
@@ -423,6 +425,10 @@ async def _yield_ingest_job(
 
 async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
     """执行一个入库任务，支持断点续跑。"""
+    # 入库统一使用当前生效的向量模型档案
+    embed_profile = await get_active_profile(session)
+    if embed_profile is None:
+        embed_profile = await resolve_active_profile(session)
     file = await session.get(FileAsset, job.file_id)
     if file is None or file.is_deleted:
         job.status = "canceled"
@@ -535,14 +541,14 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                         pending.append((draft, payload, _sha256_text(payload)))
                     if len(pending) >= settings.index_embed_batch:
                         next_chunk_index = await _flush_chunks(
-                            session, file, project, pending, next_chunk_index
+                            session, file, project, pending, next_chunk_index, embed_profile
                         )
                         pending = []
 
                 batch_counter += 1
                 if batch_counter >= max(1, settings.index_page_batch):
                     next_chunk_index = await _flush_chunks(
-                        session, file, project, pending, next_chunk_index
+                        session, file, project, pending, next_chunk_index, embed_profile
                     )
                     pending = []
                     progress.update(
@@ -564,7 +570,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                 # 公平调度：达到单次上限后刷出剩余分块、落检查点并让出
                 if units_per_claim and slice_units >= units_per_claim:
                     next_chunk_index = await _flush_chunks(
-                        session, file, project, pending, next_chunk_index
+                        session, file, project, pending, next_chunk_index, embed_profile
                     )
                     pending = []
                     progress.update(
@@ -590,7 +596,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
 
         # 3) 收尾：刷出剩余分块，更新最终状态
         next_chunk_index = await _flush_chunks(
-            session, file, project, pending, next_chunk_index
+            session, file, project, pending, next_chunk_index, embed_profile
         )
         file.pages_total = file.pages_total or last_unit_index
         file.pages_done = last_unit_index
@@ -625,6 +631,25 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         job.progress = progress
         job.cursor = {"unit_index": last_unit_index + 1, "chunk_index": next_chunk_index}
         job.updated_at = datetime.now(UTC)
+
+        # 若处理期间向量模型发生了切换，收尾时为该文件补一条针对新模型的嵌入任务
+        current_active = await get_active_profile(session)
+        if (
+            next_chunk_index > 0
+            and current_active is not None
+            and current_active.model_key != embed_profile.model_key
+        ):
+            await enqueue_embed(
+                session,
+                file,
+                target_model=current_active.model_key,
+                target_dim=int(current_active.dim),
+            )
+            logger.info(
+                "入库期间向量模型已切换，文件 %s 将后台补嵌入新模型 %s",
+                file.file_name,
+                current_active.model_key,
+            )
         await session.commit()
     finally:
         if materialized is not None and materialized.cleanup:
@@ -662,7 +687,16 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
         await session.commit()
         return
 
-    model = settings.embedding_model_key
+    # 目标模型优先取任务指定的档案；未指定时使用当前生效档案
+    profile: EmbeddingProfile | None = None
+    if job.target_model:
+        profile = await get_profile_by_key(session, job.target_model)
+    if profile is None:
+        profile = await get_active_profile(session)
+    if profile is None:
+        profile = await resolve_active_profile(session)
+    model = profile.model_key
+    dim = int(profile.dim)
     cursor = dict(job.cursor or {})
     last_index = int(cursor.get("last_chunk_index") or -1)
     total_done = int((job.progress or {}).get("embeddings_done") or 0)
@@ -692,7 +726,9 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
         chunks = (await session.execute(stmt)).scalars().all()
         if not chunks:
             break
-        vectors = await ai_client.embed([chunk.content for chunk in chunks])
+        vectors = await embed_texts(
+            session, [chunk.content for chunk in chunks], profile=profile
+        )
         await vector_store.upsert(
             session,
             [
@@ -700,7 +736,7 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
                 for chunk, vector in zip(chunks, vectors, strict=False)
             ],
             model=model,
-            dim=settings.ai_embed_dim,
+            dim=dim,
         )
         last_index = chunks[-1].chunk_index
         total_done += len(chunks)
@@ -729,6 +765,8 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     job.finished_at = datetime.now(UTC)
     job.updated_at = datetime.now(UTC)
     await session.commit()
+    # 若该任务是为待切换档案补齐向量，检查覆盖率并自动切换 active
+    await maybe_activate_profile(session, profile)
 
 
 # ---------------------------------------------------------------------------
@@ -754,6 +792,9 @@ async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: 
         if file is not None:
             file.index_status = "FAILED"
             file.error_msg = error[:500]
+        # 目标模型档案构建失败时标记 failed，便于管理页看到原因并重试
+        if job.kind == "embed" and job.target_model:
+            await mark_profile_failed_async(session, job.target_model, error)
     await session.commit()
 
 
@@ -797,6 +838,11 @@ async def claim_job(session: AsyncSession) -> uuid.UUID | None:
 async def run_job(job_id: uuid.UUID) -> None:
     """执行单个任务并处理异常与重试。"""
     async with AsyncSessionLocal() as session:
+        # 确保数据库里已有生效模型档案（全新库/迁移后首次运行会在此初始化）
+        try:
+            await resolve_active_profile(session)
+        except Exception:
+            logger.exception("初始化向量模型档案失败，任务将按环境变量兜底执行")
         job = await session.get(IndexJob, job_id)
         if job is None:
             return

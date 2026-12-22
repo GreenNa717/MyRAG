@@ -15,12 +15,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from sqlalchemy import Select, false, or_, select
+from sqlalchemy import Select, case, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_client import ai_client
 from app.core.config import settings
 from app.models.entities import DocumentChunk, FileAsset, Project
+from app.services.embedding_profiles import embed_texts, resolve_active_profile
 from app.services.vector_store import vector_store
 
 # 只在这些状态的项目里检索：待审核批次不参与问答
@@ -57,6 +58,10 @@ class RetrievalHit:
     start_line: int | None
     end_line: int | None
     page_num: int | None
+    page_start: int | None
+    page_end: int | None
+    section_path: str | None
+    chunk_level: str
     content: str
     score: float = 0.0
     fused_score: float = 0.0
@@ -82,6 +87,11 @@ class RetrievalHit:
             "path": self.relative_path,
             "line_range": line_range,
             "page_num": self.page_num,
+            # 大文档的精确位置：页码区间、章节路径与切片层级，便于前端展示与审计
+            "page_start": self.page_start,
+            "page_end": self.page_end,
+            "section_path": self.section_path,
+            "chunk_level": self.chunk_level,
             "snippet": self.snippet,
             "score": round(self.score, 3),
         }
@@ -125,6 +135,10 @@ def _base_select() -> Select:
             DocumentChunk.start_line,
             DocumentChunk.end_line,
             DocumentChunk.page_num,
+            DocumentChunk.page_start,
+            DocumentChunk.page_end,
+            DocumentChunk.section_path,
+            DocumentChunk.chunk_level,
             DocumentChunk.embedding,
             FileAsset.id.label("file_id"),
             FileAsset.file_name,
@@ -152,6 +166,10 @@ def _row_to_hit(row) -> RetrievalHit:
         start_line=row.start_line,
         end_line=row.end_line,
         page_num=row.page_num,
+        page_start=row.page_start,
+        page_end=row.page_end,
+        section_path=row.section_path,
+        chunk_level=row.chunk_level or "page",
         content=row.content,
     )
 
@@ -183,9 +201,18 @@ async def keyword_search(
 
     stmt = _base_select()
     stmt = _apply_filters(stmt, filters)
-    # 任一关键词出现即进入候选集
+    # 任一关键词出现即进入候选集；在 SQL 侧先按命中词数排序并截断，
+    # 避免大库下任意取前 N 行导致高分片段被截掉或全表结果被拉回应用层。
     like_terms = [DocumentChunk.content.ilike(f"%{_escape_like(t)}%") for t in tokens]
-    stmt = stmt.where(or_(*like_terms)).limit(limit * 8)
+    sql_score = case((like_terms[0], 1), else_=0)
+    for term in like_terms[1:]:
+        sql_score = sql_score + case((term, 1), else_=0)
+    stmt = (
+        stmt.add_columns(sql_score.label("sql_score"))
+        .where(or_(*like_terms))
+        .order_by(sql_score.desc(), func.length(DocumentChunk.content).asc())
+        .limit(limit * 8)
+    )
 
     rows = (await session.execute(stmt)).all()
     if not rows:
@@ -213,10 +240,18 @@ async def vector_search(
 
     * pgvector 可用时：数据库侧 HNSW 近似检索，SQL 完成过滤与排序；
     * 没有 pgvector 时：自动退回应用层余弦计算，功能可用但规模受限；
-    * 向量按模型隔离，换 embedding 模型后旧向量不会被误用。
+    * 查询向量使用数据库里当前 active 的模型档案，切换期间旧模型继续服务。
     """
-    query_vec = (await ai_client.embed([query]))[0]
-    scored = await vector_store.search(session, query_vec, filters, limit)
+    profile = await resolve_active_profile(session)
+    query_vec = (await embed_texts(session, [query], profile=profile))[0]
+    scored = await vector_store.search(
+        session,
+        query_vec,
+        filters,
+        limit,
+        model=profile.model_key,
+        dim=int(profile.dim),
+    )
     if not scored:
         return []
 
