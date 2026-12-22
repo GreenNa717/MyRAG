@@ -55,6 +55,17 @@ class Settings(BaseSettings):
     retrieval_rerank_min_score: float = 0.35
     retrieval_final_top_n: int = 5
 
+    # ---------- 跨域 ----------
+    # 仅放行本机与局域网私有网段的任意端口：前端换端口或另一台电脑访问时不必改代码，
+    # 同时又不会对公网来源开放。生产同源部署时该正则不会命中任何外部来源。
+    cors_allow_origin_regex: str = (
+        r"^http://(localhost|127\.0\.0\.1"
+        r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|192\.168\.\d{1,3}\.\d{1,3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})"
+        r"(:\d{1,5})?$"
+    )
+
     # ---------- 首次启动引导 ----------
     # 库中没有任何用户时，自动创建该管理员账号，避免装完无法登录
     bootstrap_admin_username: str = "admin"

@@ -76,10 +76,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# 局域网前端（Next.js 开发服务器）需要访问，生产同源部署时这段不会产生副作用
+# 局域网前端需要跨域访问后端。白名单由 .env 的正则注入：
+# 默认只放行 localhost 与私有网段的任意端口，前端换端口或换机器访问都不必改代码。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origin_regex=settings.cors_allow_origin_regex,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
