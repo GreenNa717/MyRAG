@@ -1,7 +1,7 @@
 """FastAPI 应用入口。
 
-只做三件事：装配路由、配置跨域、启动时补齐运行前提（目录与首个管理员）。
-业务逻辑一律在 services 与 api 模块内，这里保持轻薄。
+只做三件事：装配路由、配置跨域、启动时补齐运行前提（目录、首个管理员、内置数据源、
+后台索引 worker）。业务逻辑一律在 services 与 api 模块内，这里保持轻薄。
 """
 
 from __future__ import annotations
@@ -22,57 +22,72 @@ from app.api import (
     projects,
     reviews,
     scanner,
+    sources,
     strategy,
+    system,
     users,
 )
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.core.security import hash_password
 from app.models.entities import User
+from app.services.ingest import start_workers, stop_workers
+from app.services.sources.registry import dispose_all, ensure_builtin_sources
+from app.services.vector_store import vector_store
 
 logger = logging.getLogger("myrag")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
 async def _bootstrap() -> None:
-    """启动引导：确保本地目录存在，并在库中无用户时创建首个管理员。
-
-    只在用户表为空时执行，不会覆盖已有账号或重置密码。
-    """
+    """启动引导：确保本地目录存在、内置数据源存在，并在库中无用户时创建首个管理员。"""
     settings.upload_root_path.mkdir(parents=True, exist_ok=True)
+    settings.temp_root_path.mkdir(parents=True, exist_ok=True)
     settings.nas_root_path.mkdir(parents=True, exist_ok=True)
 
     async with AsyncSessionLocal() as session:
-        count = (await session.execute(select(func.count(User.id)))).scalar_one()
-        if count > 0:
-            return
+        await ensure_builtin_sources(session)
 
-        admin = User(
-            username=settings.bootstrap_admin_username,
-            password_hash=hash_password(settings.bootstrap_admin_password),
-            display_name=settings.bootstrap_admin_display_name,
-            role="admin",
-            status="active",
-        )
-        session.add(admin)
-        await session.commit()
-        logger.info(
-            "已创建初始管理员：%s / %s（请登录后尽快修改密码）",
-            settings.bootstrap_admin_username,
-            settings.bootstrap_admin_password,
-        )
+        count = (await session.execute(select(func.count(User.id)))).scalar_one()
+        if count == 0:
+            admin = User(
+                username=settings.bootstrap_admin_username,
+                password_hash=hash_password(settings.bootstrap_admin_password),
+                display_name=settings.bootstrap_admin_display_name,
+                role="admin",
+                status="active",
+            )
+            session.add(admin)
+            await session.commit()
+            logger.info(
+                "已创建初始管理员：%s / %s（请登录后尽快修改密码）",
+                settings.bootstrap_admin_username,
+                settings.bootstrap_admin_password,
+            )
+
+        # 探测向量库能力（pgvector 不可用时自动退回应用层计算）
+        try:
+            async with AsyncSessionLocal() as probe_session:
+                await vector_store.ensure(probe_session)
+        except Exception as exc:
+            logger.warning("向量库初始化探测失败：%s", exc)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """应用生命周期钩子。"""
     await _bootstrap()
-    yield
+    await start_workers()
+    try:
+        yield
+    finally:
+        await stop_workers()
+        await dispose_all()
 
 
 app = FastAPI(
-    title="竞赛团队 NAS 智能档案馆",
-    version="0.1.0",
+    title="竞赛团队资料档案馆",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -93,10 +108,12 @@ for module in (
     files,
     reviews,
     scanner,
+    sources,
     dashboard,
     chat,
     compare,
     strategy,
+    system,
 ):
     app.include_router(module.router)
 
@@ -104,4 +121,8 @@ for module in (
 @app.get("/api/health")
 async def health() -> dict:
     """健康检查：前端与运维脚本用它判断后端是否就绪。"""
-    return {"status": "ok", "provider": settings.ai_provider}
+    return {
+        "status": "ok",
+        "provider": settings.ai_chat_provider_resolved,
+        "embedding": settings.embedding_model_key,
+    }

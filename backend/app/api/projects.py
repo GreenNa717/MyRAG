@@ -5,15 +5,15 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
-from app.core.db import AsyncSessionLocal, get_session
-from app.models.entities import FileAsset, Project, ProjectMember, User
-from app.services.ingest import ingest_project
+from app.core.db import get_session
+from app.models.entities import FileAsset, IndexJob, Project, ProjectMember, User
+from app.services.ingest import enqueue_project_ingest
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -119,6 +119,19 @@ async def get_project(
         )
     ).scalars().all()
 
+    # 最近一次索引任务状态，供前端展示大文档处理进度
+    job_map: dict[uuid.UUID, IndexJob] = {}
+    if files:
+        jobs = (
+            await session.execute(
+                select(IndexJob)
+                .where(IndexJob.file_id.in_([f.id for f in files]))
+                .order_by(IndexJob.created_at.desc())
+            )
+        ).scalars().all()
+        for job in jobs:
+            job_map.setdefault(job.file_id, job)
+
     return {
         **project_public(project, len(files)),
         "files": [
@@ -133,6 +146,15 @@ async def get_project(
                 "error_msg": f.error_msg,
                 "content_metrics": f.content_metrics,
                 "version_no": f.version_no,
+                "source_id": str(f.source_id) if f.source_id else None,
+                "pages_total": f.pages_total,
+                "pages_done": f.pages_done,
+                "chunks_count": f.chunks_count,
+                "ocr_needed": f.ocr_needed,
+                "parse_engine": f.parse_engine,
+                "job_status": job_map[f.id].status if f.id in job_map else None,
+                "job_progress": job_map[f.id].progress if f.id in job_map else None,
+                "job_error": job_map[f.id].error if f.id in job_map else None,
             }
             for f in files
         ],
@@ -224,47 +246,26 @@ async def archive_project(
 @router.post("/{project_id}/reindex")
 async def reindex_project(
     project_id: uuid.UUID,
-    background: BackgroundTasks,
     _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """重跑索引：把未就绪的文件重置为 PENDING，再异步重新解析与向量化。
-
-    只处理 PENDING / FAILED 两种状态，已就绪的文件不会被无谓地重算；
-    接口本身立即返回，前端轮询项目详情即可看到状态变化。
-    """
+    """重跑索引：把未就绪/失败的文件重新入队，由后台 worker 断点续跑。"""
     project = await session.get(Project, project_id)
     if project is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
 
-    files = (
-        await session.execute(
-            select(FileAsset).where(
-                FileAsset.project_id == project.id,
-                FileAsset.is_deleted.is_(False),
-                FileAsset.index_status.in_(("PENDING", "FAILED")),
-            )
-        )
-    ).scalars().all()
-
-    for file in files:
-        file.index_status = "PENDING"
-        file.error_msg = None
-
-    if files:
+    queued = await enqueue_project_ingest(session, project.id)
+    if queued:
         project.updated_at = datetime.now(UTC)
-        await session.commit()
-        background.add_task(ingest_project, AsyncSessionLocal, str(project.id))
-    else:
-        await session.commit()
+    await session.commit()
 
     return {
         "project_id": str(project.id),
         "project_name": project.name,
-        "queued": len(files),
+        "queued": queued,
         "message": (
-            f"已重新排队 {len(files)} 个文件，稍后刷新即可看到结果"
-            if files
+            f"已重新排队 {queued} 个文件，稍后刷新即可看到结果"
+            if queued
             else "没有待处理或失败的文件，无需重跑"
         ),
     }

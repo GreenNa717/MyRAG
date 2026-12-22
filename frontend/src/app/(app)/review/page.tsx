@@ -26,17 +26,29 @@ import {
   getReview,
   listProjects,
   listReviews,
+  listSources,
   rejectReview,
   scanNas,
+  scanSource,
   type ApprovePayload,
 } from "@/lib/api";
 import { DOC_TYPE_LABEL, REVIEW_STATUS_LABEL, formatBytes, formatRelative } from "@/lib/format";
 import type {
   ApproveResult,
+  DataSource,
   ProjectCard,
   ReviewDetail,
   ReviewSummary,
 } from "@/lib/types";
+
+/** 来源类型的中文角标。 */
+const SOURCE_LABEL: Record<string, string> = {
+  web_upload: "WEB",
+  nas_scan: "NAS",
+  local_scan: "LOCAL",
+  s3_scan: "S3",
+  db_scan: "DB",
+};
 
 /** 左侧列表的筛选状态。 */
 type Tab = "pending" | "approved" | "rejected" | "all";
@@ -78,6 +90,8 @@ export default function ReviewPage() {
 
   const [scanning, setScanning] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [sources, setSources] = useState<DataSource[]>([]);
+  const [scanSourceId, setScanSourceId] = useState("");
 
   const isAdmin = user.role === "admin";
 
@@ -112,6 +126,18 @@ export default function ReviewPage() {
     listProjects({ limit: 200 })
       .then(setProjects)
       .catch(() => setProjects([]));
+  }, [isAdmin]);
+
+  /** 加载可扫描的数据源（内置网页投递不需要扫描）。 */
+  useEffect(() => {
+    if (!isAdmin) return;
+    listSources()
+      .then((list) => {
+        const scannable = list.filter((item) => item.kind !== "upload" && item.enabled);
+        setSources(scannable);
+        setScanSourceId((prev) => prev || scannable[0]?.id || "");
+      })
+      .catch(() => setSources([]));
   }, [isAdmin]);
 
   /** 选中审核单后拉取详情，并重置表单与勾选状态。 */
@@ -229,12 +255,12 @@ export default function ReviewPage() {
     }
   }
 
-  /** 扫描 NAS：只生成待审批次，不直接入库。 */
+  /** 扫描数据源：只生成待审批次，不直接入库。 */
   async function handleScan() {
     setScanning(true);
     setScanMessage(null);
     try {
-      const result = await scanNas();
+      const result = scanSourceId ? await scanSource(scanSourceId) : await scanNas();
       setScanMessage(result.message);
       void loadReviews(tab, false);
     } catch (err) {
@@ -271,12 +297,26 @@ export default function ReviewPage() {
       <PageHeader
         kicker="REVIEW · 批次审核"
         title="审核台"
-        description="一次 NAS 扫描或网页投递生成一条建议单。确认文件范围与项目归属后，资料才会进入正式档案馆。"
+        description="一次数据源扫描或网页投递生成一条建议单。确认文件范围与项目归属后，资料才会进入正式档案馆。"
         actions={
           <>
+            {sources.length > 0 ? (
+              <Select
+                value={scanSourceId}
+                onChange={(event) => setScanSourceId(event.target.value)}
+                className="max-w-[180px]"
+                title="选择要扫描的数据源"
+              >
+                {sources.map((source) => (
+                  <option key={source.id} value={source.id}>
+                    {source.name}
+                  </option>
+                ))}
+              </Select>
+            ) : null}
             <Button variant="outline" size="sm" onClick={() => void handleScan()} disabled={scanning}>
               {scanning ? <Spinner size={13} /> : <IconServer size={14} />}
-              扫描 NAS
+              扫描数据源
             </Button>
             <Button variant="ghost" size="sm" onClick={() => void loadReviews(tab, false)}>
               <IconRefresh size={14} />
@@ -320,7 +360,7 @@ export default function ReviewPage() {
               <p className="px-4 py-12 text-center text-[12.5px] leading-relaxed text-ink3">
                 这个筛选下没有批次。
                 <br />
-                可点右上角「扫描 NAS」生成新的待审单。
+                可点右上角「扫描数据源」或让队员在档案馆页投递资料。
               </p>
             ) : null}
 
@@ -340,7 +380,7 @@ export default function ReviewPage() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[10px] text-ink3">
-                          {review.source_type === "nas_scan" ? "NAS" : "WEB"} ·{" "}
+                          {SOURCE_LABEL[review.source_type] ?? review.source_type} ·{" "}
                           {review.origin_path ?? "网页投递"}
                         </span>
                         <Badge tone={reviewTone(review.status)}>
@@ -381,7 +421,7 @@ export default function ReviewPage() {
               {/* 详情头部 */}
               <div className="border-b border-line px-6 py-4 text-center">
                 <div className="label-mono">
-                  {detail.batch.source_type === "nas_scan" ? "NAS SCAN" : "WEB UPLOAD"} ·{" "}
+                  {SOURCE_LABEL[detail.batch.source_type ?? ""] ?? "SOURCE"} ·{" "}
                   {detail.batch.origin_path ?? "网页投递"}
                 </div>
                 <h2 className="mt-1 font-serif text-[19px] font-semibold text-ink">

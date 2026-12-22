@@ -1,13 +1,13 @@
-"""NAS 目录扫描与压缩包展开。
+"""目录扫描与压缩包展开（流式实现）。
 
 本模块只做「文件系统 → 候选文件列表」的纯读取工作，不碰数据库，方便单独测试。
 真正的入库判定（去重、相似、建建议单）由 services/review.py 完成。
 
-压缩包策略（已与需求方对齐）：
-  * .zip 解压后逐个文件登记入库，origin_archive 记录来源包名；
-  * 支持嵌套 zip，最多递归 2 层，防止压缩炸弹；
-  * 加密包不尝试破解，整体记为一条失败记录；
-  * .rar / .7z 不在标准库能力内，按不可解析的整包资产登记并标记原因。
+大文件友好：
+  * 哈希采用分块流式计算，不把整份文件读进内存；
+  * 预览只读文件头部若干 KB，二进制文档不读正文；
+  * 压缩包按条目流式读取，嵌套 zip 最多递归 2 层，防止压缩炸弹；
+  * 每个候选文件带 locator，记录它在数据源内的定位（本地相对路径 / S3 key 等）。
 """
 
 from __future__ import annotations
@@ -19,9 +19,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from app.core.config import settings
 from app.services.classify import (
-    DATA_EXTS,
-    DATA_SIZE_LIMIT,
     decode_text,
     detect_doc_type,
     detect_language,
@@ -34,16 +33,21 @@ from app.services.classify import (
 MAX_FILES_PER_ARCHIVE = 2000
 # 单个待解析文件的预览文本上限
 PREVIEW_LIMIT = 8000
-# 文本类文件读取上限，超出只登记不解析
-TEXT_READ_LIMIT = 4 * 1024 * 1024
 MAX_NESTED_ZIP_DEPTH = 2
+
+# 这些扩展名按文本处理，读取头部即可生成预览
+TEXT_EXTS: frozenset[str] = frozenset(
+    {".md", ".markdown", ".txt", ".tex", ".py", ".c", ".h", ".cpp", ".cc", ".hpp",
+     ".java", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs", ".cs", ".php",
+     ".rb", ".sql", ".sh", ".ps1", ".json", ".yaml", ".yml", ".xml", ".html", ".css"}
+)
 
 
 @dataclass(slots=True)
 class ScannedFile:
     """一个待入库候选文件。字段与 files 表一一对应。"""
 
-    relative_path: str          # 相对 NAS 根目录的路径，全局唯一可追溯
+    relative_path: str          # 相对数据源根目录的路径，全局唯一可追溯
     file_name: str
     file_ext: str
     doc_type: str
@@ -54,6 +58,7 @@ class ScannedFile:
     origin_archive: str | None  # 解压来源包，直接投递时为 None
     preview: str                # 供生成建议单与摘要用的正文前若干字符
     metrics: dict = field(default_factory=dict)  # 行数、字符数等度量
+    locator: dict = field(default_factory=dict)  # 数据源内定位：路径/key/主键
 
 
 @dataclass(slots=True)
@@ -65,97 +70,155 @@ class ScanIssue:
 
 
 def _sha256(data: bytes) -> str:
-    """计算内容指纹，用于精确去重。"""
+    """计算字节串的内容指纹，用于精确去重。"""
     return hashlib.sha256(data).hexdigest()
 
 
-def _metrics_of_text(text: str, source_ext: str) -> dict:
-    """从文本内容提取度量：行数、字符数。供版本比对判断「哪份更全」。"""
-    return {"lines": text.count("\n") + 1, "chars": len(text), "ext": source_ext}
+def _stream_hash_head(fileobj, head_limit: int) -> tuple[str, bytes, int]:
+    """流式计算 sha256、读取头部字节并统计换行数。
+
+    返回 (sha256, head_bytes, newline_count)。文件指针从头开始读，读完不重置。
+    """
+    digest = hashlib.sha256()
+    head = bytearray()
+    newlines = 0
+    chunk_size = max(64 * 1024, settings.scan_hash_chunk_bytes)
+    while True:
+        chunk = fileobj.read(chunk_size)
+        if not chunk:
+            break
+        digest.update(chunk)
+        if len(head) < head_limit:
+            head.extend(chunk[: head_limit - len(head)])
+        newlines += chunk.count(b"\n")
+    return digest.hexdigest(), bytes(head), newlines
 
 
-def _read_text_preview(raw: bytes) -> tuple[str, dict]:
-    """解码文本并截出预览片段；二进制文档返回空预览。"""
-    text = decode_text(raw)
-    return text[:PREVIEW_LIMIT], _metrics_of_text(text, "")
+def _preview_of(head: bytes, ext: str, file_size: int) -> tuple[str, dict]:
+    """从头部字节生成预览与基础度量；二进制文件不尝试解码。"""
+    if ext not in TEXT_EXTS:
+        return "", {"bytes": file_size}
+    text = decode_text(head)[:PREVIEW_LIMIT]
+    return text, {"bytes": file_size, "head_lines": text.count("\n") + (1 if text else 0)}
 
 
-def _scan_zip(
+def _scan_zip_stream(
+    zf: zipfile.ZipFile,
+    archive_rel: str,
+    out: list[ScannedFile],
+    issues: list[ScanIssue],
+    depth: int,
+    member_prefix: str = "",
+) -> None:
+    """展开一个已打开的 zip，把内部可入库文件追加到 out。"""
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        if len(out) >= MAX_FILES_PER_ARCHIVE:
+            issues.append(ScanIssue(archive_rel, f"包内文件超过 {MAX_FILES_PER_ARCHIVE} 个，已截断"))
+            return
+
+        inner_name = fix_zip_name(info.filename).replace("\\", "/")
+        parts = inner_name.split("/")
+        if any(is_ignored_dir(p) for p in parts[:-1]):
+            continue
+
+        member = f"{member_prefix}{inner_name}"
+        inner_rel = f"{archive_rel}/{member}"
+        inner_ext = Path(inner_name).suffix.lower()
+
+        try:
+            with zf.open(info) as fh:
+                # 嵌套压缩包：读入内存后递归展开（限制体积，避免压缩炸弹）
+                if inner_ext == ".zip":
+                    if depth >= MAX_NESTED_ZIP_DEPTH:
+                        issues.append(ScanIssue(inner_rel, "嵌套层级过深，未继续展开"))
+                        continue
+                    payload = fh.read(64 * 1024 * 1024 + 1)
+                    if len(payload) > 64 * 1024 * 1024:
+                        issues.append(ScanIssue(inner_rel, "嵌套压缩包超过 64MB，未展开"))
+                        continue
+                    _scan_zip_bytes(payload, archive_rel, out, issues, depth + 1, f"{member}/")
+                    continue
+
+                if should_skip_file(Path(inner_name), info.file_size):
+                    continue
+
+                sha, head, _ = _stream_hash_head(fh, settings.scan_head_bytes)
+        except RuntimeError:
+            issues.append(ScanIssue(inner_rel, "文件已加密，无法解压"))
+            continue
+        except OSError as exc:
+            issues.append(ScanIssue(inner_rel, f"读取压缩包条目失败：{exc}"))
+            continue
+
+        preview, metrics = _preview_of(head, inner_ext, info.file_size)
+        out.append(
+            ScannedFile(
+                relative_path=inner_rel,
+                file_name=parts[-1],
+                file_ext=inner_ext,
+                doc_type=detect_doc_type(parts[-1], inner_rel),
+                language=detect_language(parts[-1]),
+                sha256=sha,
+                file_size=info.file_size,
+                mtime=None,
+                origin_archive=archive_rel,
+                preview=preview,
+                metrics=metrics,
+                locator={"path": archive_rel, "member": member},
+            )
+        )
+
+
+def _scan_zip_bytes(
     raw: bytes,
     archive_rel: str,
     out: list[ScannedFile],
     issues: list[ScanIssue],
     depth: int,
+    member_prefix: str = "",
 ) -> None:
-    """展开一个 zip 包，把内部可入库文件追加到 out。"""
+    """从字节流打开 zip 并展开。"""
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except zipfile.BadZipFile:
         issues.append(ScanIssue(archive_rel, "压缩包损坏，无法读取"))
         return
-
     with zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            if len(out) >= MAX_FILES_PER_ARCHIVE:
-                issues.append(ScanIssue(archive_rel, f"包内文件超过 {MAX_FILES_PER_ARCHIVE} 个，已截断"))
-                return
+        _scan_zip_stream(zf, archive_rel, out, issues, depth, member_prefix)
 
-            inner_name = fix_zip_name(info.filename).replace("\\", "/")
-            parts = inner_name.split("/")
-            # 包内位于依赖目录/构建产物目录下的文件一律跳过
-            if any(is_ignored_dir(p) for p in parts[:-1]):
-                continue
 
-            inner_rel = f"{archive_rel}/{inner_name}"
-            try:
-                payload = zf.read(info)
-            except RuntimeError:
-                # 读取失败通常意味着该条目被加密
-                issues.append(ScanIssue(inner_rel, "文件已加密，无法解压"))
-                continue
-
-            inner_ext = Path(inner_name).suffix.lower()
-
-            # 嵌套压缩包：递归展开
-            if inner_ext == ".zip":
-                if depth < MAX_NESTED_ZIP_DEPTH:
-                    _scan_zip(payload, inner_rel, out, issues, depth + 1)
-                else:
-                    issues.append(ScanIssue(inner_rel, "嵌套层级过深，未继续展开"))
-                continue
-
-            if should_skip_file(Path(inner_name), len(payload)):
-                continue
-
-            preview, metrics = _read_text_preview(payload)
-            out.append(
-                ScannedFile(
-                    relative_path=inner_rel,
-                    file_name=parts[-1],
-                    file_ext=inner_ext,
-                    doc_type=detect_doc_type(parts[-1], inner_rel),
-                    language=detect_language(parts[-1]),
-                    sha256=_sha256(payload),
-                    file_size=len(payload),
-                    mtime=None,
-                    origin_archive=archive_rel,
-                    preview=preview,
-                    metrics=metrics,
-                )
-            )
+def _scan_zip_path(
+    path: Path,
+    archive_rel: str,
+    out: list[ScannedFile],
+    issues: list[ScanIssue],
+    depth: int,
+) -> None:
+    """按路径打开 zip 并流式展开，不把整包读入内存。"""
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        issues.append(ScanIssue(archive_rel, f"压缩包损坏或无法打开：{exc}"))
+        return
+    with zf:
+        _scan_zip_stream(zf, archive_rel, out, issues, depth)
 
 
 def scan_archive_bytes(raw: bytes, archive_rel: str) -> tuple[list[ScannedFile], list[ScanIssue]]:
-    """对外暴露的压缩包展开入口。
-
-    网页投递的 zip 与 NAS 扫描里的 zip 走同一套展开逻辑，
-    保证两条入口对 doc_type、忽略规则、编码处理的判断完全一致。
-    """
+    """对外暴露的压缩包展开入口（字节流版本）。"""
     files: list[ScannedFile] = []
     issues: list[ScanIssue] = []
-    _scan_zip(raw, archive_rel, files, issues, depth=0)
+    _scan_zip_bytes(raw, archive_rel, files, issues, depth=0)
+    return files, issues
+
+
+def scan_zip_file(path: Path, archive_rel: str) -> tuple[list[ScannedFile], list[ScanIssue]]:
+    """对外暴露的压缩包展开入口（路径版本，流式读取，不整包入内存）。"""
+    files: list[ScannedFile] = []
+    issues: list[ScanIssue] = []
+    _scan_zip_path(path, archive_rel, files, issues, depth=0)
     return files, issues
 
 
@@ -163,6 +226,7 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
     """扫描 group_dir 并返回候选文件列表与问题清单。
 
     root 只用于计算相对路径，group_dir 必须位于 root 之下。
+    所有文件均流式读取，支持几十万页/数 GB 的大文件。
     """
     files: list[ScannedFile] = []
     issues: list[ScanIssue] = []
@@ -184,12 +248,7 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
 
         # 压缩包先展开，不走普通文件分支
         if ext == ".zip":
-            try:
-                raw = path.read_bytes()
-            except OSError as exc:
-                issues.append(ScanIssue(rel, f"读取压缩包失败：{exc}"))
-                continue
-            _scan_zip(raw, rel, files, issues, depth=0)
+            _scan_zip_path(path, rel, files, issues, depth=0)
             continue
 
         if ext in {".rar", ".7z"}:
@@ -200,16 +259,13 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
             continue
 
         try:
-            raw = path.read_bytes() if stat.st_size <= TEXT_READ_LIMIT else b""
+            with path.open("rb") as fh:
+                sha, head, _ = _stream_hash_head(fh, settings.scan_head_bytes)
         except OSError as exc:
             issues.append(ScanIssue(rel, f"读取失败：{exc}"))
             continue
 
-        preview, metrics = _read_text_preview(raw) if raw else ("", {})
-        if not raw:
-            # 超过读取上限的大文件：只登记元数据，不解析正文
-            metrics = {"skipped_parse": True, "bytes": stat.st_size}
-
+        preview, metrics = _preview_of(head, ext, stat.st_size)
         files.append(
             ScannedFile(
                 relative_path=rel,
@@ -217,12 +273,13 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
                 file_ext=ext,
                 doc_type=detect_doc_type(path.name, rel),
                 language=detect_language(path.name),
-                sha256=_sha256(raw) if raw else _sha256(rel.encode("utf-8")),
+                sha256=sha,
                 file_size=stat.st_size,
                 mtime=datetime.fromtimestamp(stat.st_mtime, UTC),
                 origin_archive=None,
                 preview=preview,
                 metrics=metrics,
+                locator={"path": rel},
             )
         )
 

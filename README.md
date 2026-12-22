@@ -1,13 +1,13 @@
-# 析源 · 竞赛团队 NAS 智能档案馆
+# 析源 · 竞赛团队资料智能档案馆
 
-部署在团队局域网里的一套「资料管家 + 备赛军师」：把散落在 NAS 与各台电脑上的往届代码、报告、赛题自动去重配对、解析入库，再用带引用的问答把经验捞出来。
+部署在团队局域网里的一套「资料管家 + 备赛军师」：把散落在 NAS、云服务器、U 盘、对象存储或数据库里的往届代码、报告、赛题自动去重配对、解析入库，再用带引用的问答把经验捞出来。
 
-- **存**：网页投递或扫描 NAS，AI 自动识别归属、判重、配对，人工一键批准才入库。
+- **存**：网页投递（支持大文件分片）或扫描任意数据源，AI 自动识别归属、判重、配对，人工一键批准才入库。
 - **管**：项目卡片、完整文件履历、一键归档锁死；成员毕业只封账号，历史署名永久保留。
 - **查**：自然语言问答，回答必带 `[1][2]` 角标，点开就是报告原文或高亮源码。
 - **用**：多项目横向对比；粘贴新赛题即出《备赛开局清单》——相似项目、可复用代码、往年避坑。
 
-技术栈：FastAPI + PostgreSQL（pgvector 可选）+ Next.js 16 / React 19 / Tailwind 4。默认 `AI_PROVIDER=mock`，不配 Key 也能跑通全链路。
+技术栈：FastAPI + PostgreSQL（pgvector 默认，缺失时自动回退）+ Next.js 16 / React 19 / Tailwind 4。默认 `AI_PROVIDER=mock`，不配 Key 也能跑通全链路；embed / chat / rerank 三套模型可独立配置。
 
 ---
 
@@ -61,13 +61,14 @@ npm start
 | 首页 | `/` | 所有人 | 产品介绍、七步链路、指标演示 |
 | 对话 | `/chat` | 登录用户 | 流式问答 + 引用原文预览（源码高亮 + 真实行号） |
 | 仪表盘 | `/dashboard` | 登录用户 | 资产、待审、索引健康（含失败重试）、检索质量 |
-| 审核台 | `/review` | 管理员 | 建议单批准入库 / 退回 / 扫描 NAS |
+| 审核台 | `/review` | 管理员 | 建议单批准入库 / 退回 / 扫描数据源 |
+| 数据源 | `/sources` | 全员可读，管理员可编辑 | 本地目录 / S3 / 外部数据库 / 网页投递；测试、扫描、ACL |
 | 档案馆 | `/archive` | 登录用户 | 项目卡片筛选、投递资料、项目详情、归档锁死 |
 | 项目对比 | `/compare` | 登录用户 | 选 2~3 个项目看结构化差异表 |
 | 备赛军师 | `/strategy` | 登录用户 | 粘贴或上传赛题，生成《备赛开局清单》 |
 | 成员管理 | `/members` | 管理员 | 建号、改角色、毕业归档、重置密码 |
 
-主要接口：`POST /api/auth/login`、`POST /api/files/upload`、`POST /api/reviews/{id}/approve`、`POST /api/nas/scan`、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`。
+主要接口：`POST /api/auth/login`、`POST /api/files/upload`（及分片上传 `init/chunk/complete`）、`POST /api/reviews/{id}/approve`、`GET/POST /api/sources`、`POST /api/sources/{id}/scan`、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`、`GET /api/system/status`、`GET /api/tools`。
 
 ---
 

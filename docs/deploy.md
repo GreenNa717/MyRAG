@@ -13,7 +13,9 @@
 | 团队服务器 | `pgvector/pgvector:pg17` 容器 | FastAPI 容器（8000） | Next.js 容器（3000） | 局域网长期使用 |
 
 默认 AI 供应商是 `mock`：不填任何 API Key 也能跑通扫描、解析、检索、流式问答全链路。
-接入真实模型只需改 `.env` 里的 `AI_PROVIDER` 与四组 `AI_*` 变量，无需改代码。
+接入真实模型按需配置 `AI_EMBED_*`、`AI_CHAT_*`、`AI_RERANK_*` 三组变量（各自可选 `mock / openai-compatible / ollama`），无需改代码；未单独配置时回退到 `AI_PROVIDER`。
+
+NAS 不再是必选项：数据源支持本地目录（云服务器磁盘 / U 盘 / 已挂载 NAS）、网页投递、S3 兼容对象存储、外部数据库只读查询，在「数据源」页统一管理。
 
 ---
 
@@ -140,16 +142,29 @@ docker run --rm -v myrag_uploads_data:/data -v /backup:/backup alpine \
 
 ---
 
-## 5. pgvector 升级
+## 5. 架构升级迁移与 pgvector
 
-当前 `embedding` 列使用 `real[]`，应用层做余弦计算，因此**不装 pgvector 也能跑**。
-数据量上来后可按下面步骤原地切到 pgvector 索引，无需重建数据：
+已有数据库先执行幂等迁移（新增数据源、页记录、向量隔离、索引任务等表，并回填旧数据）：
 
 ```bash
-docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/001_vector_upgrade.sql
+# 本机
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/002_architecture_upgrade.sql
+
+# 容器
+docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/002_architecture_upgrade.sql
 ```
 
-升级后重启后端：`docker compose restart backend`。
+向量库默认 `VECTOR_BACKEND=pg`：后端启动时自动探测 pgvector，可用则创建 `chunk_vectors_<dim>` 表与 HNSW 索引，SQL 侧完成向量检索；未安装时自动退回应用层余弦计算，功能可用但大库性能受限。**几十万页大文档场景请使用 `pgvector/pgvector:pg17` 镜像。**
+
+更换 embedding 模型或维度后，旧向量不会被误用；调用管理员接口重新排队嵌入（只重嵌入，不重切文本）：
+
+```bash
+curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Bearer <admin-token>"
+```
+
+索引任务由后端内置 worker 消费（`INDEX_WORKER_ENABLED=true`），进度与失败原因可在数据源页/项目详情查看；任务持久化在 `index_jobs`，重启后按游标续跑。
+
+**大文档相关配置**：`UPLOAD_MAX_BYTES`（默认 2GB）、`UPLOAD_CHUNK_SIZE`（默认 8MB）、`INDEX_PAGE_BATCH`（检查点间隔，默认 16 个解析单元）、`INDEX_EMBED_BATCH`（默认 32 条）、`TEMP_ROOT`（S3 落地与压缩包成员抽取临时目录）、`APP_SECRET_KEY`（数据源凭据加密密钥，生产务必更换）。
 
 ---
 

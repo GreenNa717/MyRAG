@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import DocumentChunk, FileAsset, Project
-from app.services.retrieval import RetrievalHit, hybrid_retrieve
+from app.services.retrieval import RetrievalHit, SearchFilters, hybrid_retrieve
 
 # 推荐的项目数量上限
 MAX_SIMILAR_PROJECTS = 3
@@ -388,12 +388,17 @@ def summarize_problem(problem_text: str) -> str:
     return collapsed[:120] + ("…" if len(collapsed) > 120 else "")
 
 
-async def build_strategy_plan(session: AsyncSession, problem_text: str) -> dict:
-    """生成《备赛开局清单》。这是本模块唯一对外入口。"""
+async def build_strategy_plan(
+    session: AsyncSession, problem_text: str, *, source_ids: list[str] | None = None
+) -> dict:
+    """生成《备赛开局清单》。这是本模块唯一对外入口。
+
+    source_ids 为当前用户可见的数据源；None 表示不限制（管理员）。
+    """
     text = problem_text.strip()
 
     # 1) 混合检索，尽量从真实资料里找依据
-    hits = await hybrid_retrieve(session, text)
+    hits = await hybrid_retrieve(session, text, SearchFilters(source_ids=source_ids))
 
     # 2) 相似项目
     project_ids = [hit.project_id for hit in hits]

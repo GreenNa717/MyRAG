@@ -15,8 +15,11 @@ import { Alert } from "@/components/ui/feedback";
 import { Field, Textarea } from "@/components/ui/form";
 import { IconClose, IconUpload } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
-import { uploadFiles, type UploadResult } from "@/lib/api";
+import { uploadFileChunked, uploadFiles, type UploadResult } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+
+/** 超过该体积的单文件走分片上传，避免大文档一次性占用浏览器与服务端内存。 */
+const CHUNKED_THRESHOLD = 16 * 1024 * 1024;
 
 export function UploadModal({
   open,
@@ -33,6 +36,7 @@ export function UploadModal({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<UploadResult | null>(null);
+  const [progress, setProgress] = useState<{ uploaded: number; total: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   /** 追加新选中的文件，同名同大小视为重复直接忽略。 */
@@ -66,6 +70,7 @@ export function UploadModal({
     setNote("");
     setError(null);
     setResult(null);
+    setProgress(null);
     onClose();
   }
 
@@ -77,11 +82,19 @@ export function UploadModal({
     }
     setUploading(true);
     setError(null);
+    setProgress(null);
     try {
-      const uploaded = await uploadFiles(files, note.trim());
+      // 单个大文件走分片上传；多文件或小文件仍走一次 multipart 提交
+      const uploaded =
+        files.length === 1 && files[0].size > CHUNKED_THRESHOLD
+          ? await uploadFileChunked(files[0], note.trim(), (done, total) =>
+              setProgress({ uploaded: done, total }),
+            )
+          : await uploadFiles(files, note.trim());
       setResult(uploaded);
       setFiles([]);
       setNote("");
+      setProgress(null);
       onUploaded?.(uploaded);
     } catch (err) {
       setError(err instanceof Error ? err.message : "投递失败，请稍后再试");
@@ -124,7 +137,7 @@ export function UploadModal({
           </span>
           <span className="text-[13px] text-ink">点击选择文件</span>
           <span className="text-[11.5px] leading-relaxed text-ink3">
-            支持 PDF / Word / PPT / 源码 / zip，单文件最大 100MB
+            支持 PDF / Word / PPT / 源码 / zip，单文件最大 2GB；超大文件自动分片上传
           </span>
         </button>
         <input
@@ -179,6 +192,25 @@ export function UploadModal({
             disabled={uploading}
           />
         </Field>
+
+        {progress ? (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between font-mono text-[10.5px] text-ink3">
+              <span>正在分片上传</span>
+              <span>
+                {formatBytes(progress.uploaded)} / {formatBytes(progress.total)}
+              </span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-surface2">
+              <div
+                className="h-full rounded-full bg-accent transition-[width] duration-150"
+                style={{
+                  width: `${progress.total ? Math.round((progress.uploaded / progress.total) * 100) : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
 
         {error ? <Alert tone="danger">{error}</Alert> : null}
 

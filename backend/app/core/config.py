@@ -3,6 +3,14 @@
 所有可调参数集中在这里，通过仓库根目录的 .env 注入，代码中禁止出现硬编码
 的路径、端口、模型名或密钥。新增配置项时只需在 Settings 里加字段，
 并在 .env.example 补一行说明，不必改动其它模块。
+
+配置分组：
+  * 数据库：元数据库连接与连接池（可指向云上托管 PostgreSQL）；
+  * 存储：上传暂存区、临时目录、扫描流式读取参数；
+  * 模型：embed / chat / rerank 三套独立配置，互不绑定；
+  * 向量库：默认 pgvector，保留切换后端的开关；
+  * 索引：后台 worker、页级检查点与批量大小，支撑几十万页大文档；
+  * 跨域与首次启动引导。
 """
 
 from __future__ import annotations
@@ -25,7 +33,12 @@ class Settings(BaseSettings):
     )
 
     # ---------- 数据库 ----------
+    # 可以是本机 PostgreSQL，也可以是云上托管 PostgreSQL（带 sslmode 参数）
     database_url: str = "postgresql+asyncpg://postgres@127.0.0.1:5433/myrag"
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 30
+    db_echo: bool = False
 
     # ---------- 鉴权 ----------
     jwt_secret: str = "dev-only-secret-change-me"
@@ -33,18 +46,77 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 10080  # 7 天，局域网内部使用
 
     # ---------- 存储 ----------
+    # 兼容旧配置：默认本地数据源指向该目录，可放 NAS 挂载点 / U 盘 / 云盘目录
     nas_root: str = "./mock_nas"
+    # 网页投递暂存区，长期保留
     upload_root: str = "./.local/uploads"
+    # 临时文件目录：S3 大文件落地、压缩包成员抽取、分片上传合并都放这里
+    temp_root: str = "./.local/tmp"
+    # 单个上传文件体积上限（默认 2GB），大文档可继续调大
+    upload_max_bytes: int = 2 * 1024 * 1024 * 1024
+    # 分片上传的单片大小（默认 8MB）
+    upload_chunk_size: int = 8 * 1024 * 1024
+    # 扫描时读取文件头部的字节数，用于预览与类型判断
+    scan_head_bytes: int = 8192
+    # 扫描时流式计算 sha256 的块大小
+    scan_hash_chunk_bytes: int = 1024 * 1024
+    # 源码文件走语法树解析的最大体积，超过则退化为按行切分
+    parse_max_code_bytes: int = 50 * 1024 * 1024
 
-    # ---------- AI ----------
-    ai_provider: str = "mock"  # mock | openai-compatible
-    ai_chat_base_url: str = ""
+    # ---------- 模型 ----------
+    # 旧的统一开关，作为三套配置的默认回退值
+    ai_provider: str = "mock"
+    # 真实模型调用失败时是否自动退回 mock，保证演示与离线可用
+    ai_fallback_to_mock: bool = True
+
+    # 对话模型（问答、审核摘要、军师文案等）
+    ai_chat_provider: str = ""          # mock | openai-compatible | ollama
+    ai_chat_base_url: str = ""          # 例如 https://api.deepseek.com/v1
     ai_chat_api_key: str = ""
     ai_chat_model: str = ""
+    ai_chat_temperature: float = 0.2
+    ai_chat_max_tokens: int = 2048
+    ai_chat_timeout: int = 120
+
+    # 向量模型（embedding）
+    ai_embed_provider: str = ""
     ai_embed_base_url: str = ""
     ai_embed_api_key: str = ""
     ai_embed_model: str = ""
     ai_embed_dim: int = 1024
+    ai_embed_batch: int = 32
+    ai_embed_timeout: int = 120
+
+    # 重排模型（rerank），不配置时使用轻量词面打分
+    ai_rerank_provider: str = ""
+    ai_rerank_base_url: str = ""
+    ai_rerank_api_key: str = ""
+    ai_rerank_model: str = ""
+    ai_rerank_timeout: int = 60
+
+    # ---------- 向量库 ----------
+    # 默认 pg：PostgreSQL + pgvector（不可用时自动退回应用层余弦计算）
+    vector_backend: str = "pg"
+    vector_table_prefix: str = "chunk_vectors"
+    vector_hnsw_m: int = 16
+    vector_hnsw_ef_construction: int = 64
+    # 无 pgvector 时应用层计算的候选上限，避免大库把内存吃满
+    vector_fallback_candidate_limit: int = 5000
+
+    # ---------- 索引与后台任务 ----------
+    index_worker_enabled: bool = True
+    index_worker_concurrency: int = 1
+    index_worker_poll_seconds: float = 2.0
+    index_heartbeat_seconds: int = 30
+    index_job_max_attempts: int = 3
+    # 每处理多少个解析单元（页/幻灯片/文本段）提交一次检查点
+    index_page_batch: int = 16
+    # 单次送入向量模型的文本条数
+    index_embed_batch: int = 32
+    # 单文件最多处理多少个单元，0 表示不限制
+    index_max_units_per_file: int = 0
+    # 扫描件是否启用 OCR（关闭时仅标记 OCR_NEEDED）
+    ocr_enabled: bool = False
 
     # ---------- 检索参数 ----------
     retrieval_top_k_vector: int = 20
@@ -72,16 +144,50 @@ class Settings(BaseSettings):
     bootstrap_admin_password: str = "admin123"
     bootstrap_admin_display_name: str = "队长"
 
+    # ---------- 应用级密钥 ----------
+    # 用于加密数据源凭据等敏感配置，生产环境务必替换为随机长串
+    app_secret_key: str = "dev-only-app-secret-change-me"
+
     # ---------- 派生路径（只读属性，避免各处自行拼接） ----------
     @property
     def nas_root_path(self) -> Path:
-        """NAS 归档根目录的绝对路径。"""
+        """默认本地数据源根目录的绝对路径。"""
         return self._abs(self.nas_root)
 
     @property
     def upload_root_path(self) -> Path:
         """网页投递暂存区的绝对路径。"""
         return self._abs(self.upload_root)
+
+    @property
+    def temp_root_path(self) -> Path:
+        """临时文件目录的绝对路径。"""
+        return self._abs(self.temp_root)
+
+    @property
+    def ai_embed_provider_resolved(self) -> str:
+        """向量模型供应商：未单独配置时回退到 AI_PROVIDER。"""
+        return (self.ai_embed_provider or self.ai_provider or "mock").strip()
+
+    @property
+    def ai_chat_provider_resolved(self) -> str:
+        """对话模型供应商：未单独配置时回退到 AI_PROVIDER。"""
+        return (self.ai_chat_provider or self.ai_provider or "mock").strip()
+
+    @property
+    def ai_rerank_provider_resolved(self) -> str:
+        """重排模型供应商：未单独配置时回退到 AI_PROVIDER。"""
+        return (self.ai_rerank_provider or self.ai_provider or "mock").strip()
+
+    @property
+    def embedding_model_key(self) -> str:
+        """当前 embedding 模型的身份串，用于隔离不同模型/维度的向量。
+
+        换模型或换维度后，旧向量不会被误用，系统会要求重新嵌入。
+        """
+        provider = self.ai_embed_provider_resolved
+        model = self.ai_embed_model or ("mock-hash" if provider == "mock" else "default")
+        return f"{provider}:{model}:{self.ai_embed_dim}"
 
     @staticmethod
     def _abs(raw: str) -> Path:

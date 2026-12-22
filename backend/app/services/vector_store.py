@@ -1,0 +1,317 @@
+"""向量库抽象与 PostgreSQL/pgvector 实现。
+
+设计目标：
+  * 业务层只调用 upsert / search，不关心底层是 pgvector 还是应用层回退；
+  * 分块文本与向量分离存储（document_chunks vs chunk_embeddings），
+    换 embedding 模型时只需重新嵌入，不用重切文本；
+  * 装好 pgvector 后自动建表、建 HNSW 索引，检索下推到数据库；
+  * 没有 pgvector 的环境（例如本机开发库）自动退回应用层余弦计算，
+    功能可用但会提示规模上限。
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from typing import Any
+
+import numpy as np
+from sqlalchemy import Float, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.db import engine
+from app.models.entities import ChunkEmbedding, DocumentChunk, FileAsset, Project
+
+logger = logging.getLogger("myrag.vector")
+
+# 合法的表名前缀，防止配置注入
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _vector_literal(vector: list[float]) -> str:
+    """把浮点数组转成 pgvector 接受的文本格式：[0.1,0.2,...]。"""
+    return "[" + ",".join(f"{float(x):.7g}" for x in vector) + "]"
+
+
+class VectorStore:
+    """向量存储门面。"""
+
+    def __init__(self, backend: str | None = None) -> None:
+        self.backend = (backend or settings.vector_backend or "pg").strip().lower()
+        self._mode: str | None = None
+        self._table: str | None = None
+        self._prefix = (
+            settings.vector_table_prefix
+            if _IDENT_RE.match(settings.vector_table_prefix or "")
+            else "chunk_vectors"
+        )
+
+    # ------------------------------------------------------------------
+    # 能力探测与建表
+    # ------------------------------------------------------------------
+    async def detect(self, session: AsyncSession | None = None) -> str:
+        """探测当前环境是否具备 pgvector，返回 pgvector | fallback。"""
+        if self._mode is not None:
+            return self._mode
+        if self.backend != "pg":
+            self._mode = "fallback"
+            return self._mode
+        try:
+            async with engine.connect() as conn:
+                await conn.execution_options(isolation_level="AUTOCOMMIT")
+                try:
+                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                except Exception:
+                    # 没有安装 pgvector 时 CREATE EXTENSION 会失败，直接走回退
+                    pass
+                result = await conn.execute(
+                    text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+                )
+                self._mode = "pgvector" if result.first() else "fallback"
+        except Exception as exc:
+            logger.warning("探测 pgvector 失败，使用应用层回退：%s", exc)
+            self._mode = "fallback"
+        return self._mode
+
+    async def ensure(self, session: AsyncSession | None = None) -> str:
+        """确保向量表与索引存在，返回当前模式。"""
+        mode = await self.detect(session)
+        if mode != "pgvector":
+            return mode
+        dim = int(settings.ai_embed_dim)
+        table = f"{self._prefix}_{dim}"
+        self._table = table
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {table} (
+                            chunk_id UUID NOT NULL REFERENCES document_chunks(id) ON DELETE CASCADE,
+                            model VARCHAR(160) NOT NULL,
+                            embedding vector({dim}) NOT NULL,
+                            PRIMARY KEY (chunk_id, model)
+                        )
+                        """
+                    )
+                )
+                await conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS idx_{table}_hnsw "
+                        f"ON {table} USING hnsw (embedding vector_cosine_ops) "
+                        f"WITH (m = {int(settings.vector_hnsw_m)}, "
+                        f"ef_construction = {int(settings.vector_hnsw_ef_construction)})"
+                    )
+                )
+        except Exception as exc:
+            logger.warning("创建 pgvector 表/索引失败，降级为应用层回退：%s", exc)
+            self._mode = "fallback"
+            return self._mode
+        return mode
+
+    # ------------------------------------------------------------------
+    # 写入与删除
+    # ------------------------------------------------------------------
+    async def upsert(
+        self,
+        session: AsyncSession,
+        items: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        dim: int | None = None,
+    ) -> None:
+        """批量写入分块向量。items: [{chunk_id, vector}]。
+
+        同时写入 chunk_embeddings 元数据；pgvector 模式下向量本体写入动态表，
+        回退模式下向量本体写入 chunk_embeddings.embedding。
+        """
+        if not items:
+            return
+        model = model or settings.embedding_model_key
+        dim = dim or int(settings.ai_embed_dim)
+        mode = await self.ensure(session)
+
+        # 1) 元数据表：记录该分块已用哪个模型嵌入
+        metadata_rows = [
+            {
+                "chunk_id": item["chunk_id"],
+                "model": model,
+                "dim": dim,
+                "embedding": None if mode == "pgvector" else item["vector"],
+            }
+            for item in items
+        ]
+        stmt = pg_insert(ChunkEmbedding).values(metadata_rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["chunk_id", "model"],
+            set_={
+                "dim": stmt.excluded.dim,
+                "embedding": stmt.excluded.embedding,
+                "created_at": text("NOW()"),
+            },
+        )
+        await session.execute(stmt)
+
+        # 2) pgvector 模式：向量写入动态表
+        if mode == "pgvector":
+            table = self._table or f"{self._prefix}_{dim}"
+            for item in items:
+                await session.execute(
+                    text(
+                        f"""
+                        INSERT INTO {table} (chunk_id, model, embedding)
+                        VALUES (:chunk_id, :model, CAST(:vec AS vector))
+                        ON CONFLICT (chunk_id, model)
+                        DO UPDATE SET embedding = EXCLUDED.embedding
+                        """
+                    ),
+                    {
+                        "chunk_id": item["chunk_id"],
+                        "model": model,
+                        "vec": _vector_literal(item["vector"]),
+                    },
+                )
+
+    # ------------------------------------------------------------------
+    # 检索
+    # ------------------------------------------------------------------
+    def _filter_conditions(
+        self, filters: Any, params: dict[str, Any]
+    ) -> tuple[list[str], list[str]]:
+        """根据检索过滤条件生成 SQL 条件与需要的 JOIN。
+
+        约定 filters 对象至少有 year / project_ids / doc_types / source_ids 四个属性。
+        source_ids 为 None 表示不限制；为空列表表示无可见数据源（直接返回空）。
+        """
+        conditions: list[str] = [
+            "f.is_deleted = FALSE",
+            "p.status IN ('draft', 'archived')",
+        ]
+        joins: list[str] = []
+        year = getattr(filters, "year", None)
+        if year is not None:
+            conditions.append("p.year = :year")
+            params["year"] = int(year)
+        project_ids = getattr(filters, "project_ids", None) or []
+        if project_ids:
+            conditions.append("p.id::text = ANY(:project_ids)")
+            params["project_ids"] = [str(x) for x in project_ids]
+        doc_types = getattr(filters, "doc_types", None) or []
+        if doc_types:
+            conditions.append("c.doc_type = ANY(:doc_types)")
+            params["doc_types"] = [str(x) for x in doc_types]
+        source_ids = getattr(filters, "source_ids", None)
+        if source_ids is not None:
+            if not source_ids:
+                conditions.append("FALSE")
+            else:
+                conditions.append("(f.source_id::text = ANY(:source_ids) OR f.source_id IS NULL)")
+                params["source_ids"] = [str(x) for x in source_ids]
+        return conditions, joins
+
+    async def search(
+        self,
+        session: AsyncSession,
+        query_vector: list[float],
+        filters: Any,
+        limit: int,
+        *,
+        model: str | None = None,
+        dim: int | None = None,
+    ) -> list[tuple[str, float]]:
+        """向量检索，返回 [(chunk_id, score)]，按相似度降序。"""
+        model = model or settings.embedding_model_key
+        dim = dim or int(settings.ai_embed_dim)
+        mode = await self.ensure(session)
+        params: dict[str, Any] = {"model": model, "dim": dim, "limit": int(limit)}
+        conditions, _ = self._filter_conditions(filters, params)
+        where_sql = " AND ".join(conditions)
+
+        if mode == "pgvector":
+            table = self._table or f"{self._prefix}_{dim}"
+            params["q"] = _vector_literal(query_vector)
+            sql = f"""
+                SELECT c.id AS chunk_id,
+                       1 - (v.embedding <=> CAST(:q AS vector)) AS score
+                FROM {table} v
+                JOIN document_chunks c ON c.id = v.chunk_id
+                JOIN files f ON f.id = c.file_id
+                JOIN projects p ON p.id = c.project_id
+                WHERE v.model = :model AND {where_sql}
+                ORDER BY v.embedding <=> CAST(:q AS vector)
+                LIMIT :limit
+            """
+            rows = (await session.execute(text(sql), params)).all()
+            return [(str(row.chunk_id), float(row.score)) for row in rows]
+
+        # 回退模式：取候选后在应用层计算余弦相似度
+        params["candidate_limit"] = int(settings.vector_fallback_candidate_limit)
+        sql = f"""
+            SELECT c.id AS chunk_id, e.embedding AS embedding
+            FROM chunk_embeddings e
+            JOIN document_chunks c ON c.id = e.chunk_id
+            JOIN files f ON f.id = c.file_id
+            JOIN projects p ON p.id = c.project_id
+            WHERE e.model = :model AND e.dim = :dim AND e.embedding IS NOT NULL
+              AND {where_sql}
+            LIMIT :candidate_limit
+        """
+        rows = (await session.execute(text(sql), params)).all()
+        if not rows:
+            return []
+        q = np.asarray(query_vector, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q)) or 1.0
+        scored: list[tuple[str, float]] = []
+        for row in rows:
+            vec = row.embedding or []
+            if not vec:
+                continue
+            arr = np.asarray(vec, dtype=np.float32)
+            if arr.shape[0] != q.shape[0]:
+                continue
+            denom = (float(np.linalg.norm(arr)) or 1.0) * q_norm
+            sim = float(np.dot(arr, q) / denom)
+            if sim > 0:
+                scored.append((str(row.chunk_id), sim))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return scored[:limit]
+
+    # ------------------------------------------------------------------
+    # 状态与重嵌入
+    # ------------------------------------------------------------------
+    async def health(self, session: AsyncSession | None = None) -> dict[str, Any]:
+        """返回向量库状态，供仪表盘/管理页展示。"""
+        mode = await self.ensure(session)
+        return {
+            "backend": self.backend,
+            "mode": mode,
+            "table": self._table,
+            "model": settings.embedding_model_key,
+            "dim": settings.ai_embed_dim,
+        }
+
+    async def stale_chunk_count(self, session: AsyncSession) -> int:
+        """统计还没有当前模型向量的分块数量。"""
+        model = settings.embedding_model_key
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM document_chunks c
+                    LEFT JOIN chunk_embeddings e
+                      ON e.chunk_id = c.id AND e.model = :model
+                    WHERE e.chunk_id IS NULL
+                    """
+                ),
+                {"model": model},
+            )
+        ).first()
+        return int(row.cnt) if row else 0
+
+
+# 全局单例
+vector_store = VectorStore()

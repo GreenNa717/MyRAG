@@ -25,6 +25,7 @@ from app.api.deps import get_current_user
 from app.core.ai_client import ai_client, join_documents
 from app.core.db import AsyncSessionLocal
 from app.models.entities import ChatMessage, ChatSession, User
+from app.services.permissions import allowed_source_ids
 from app.services.retrieval import SearchFilters, hybrid_retrieve
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -42,6 +43,7 @@ class ChatFilters(BaseModel):
     year: int | None = None
     project_ids: list[str] = Field(default_factory=list)
     doc_types: list[str] = Field(default_factory=list)
+    source_ids: list[str] | None = None
 
 
 class ChatRequest(BaseModel):
@@ -77,12 +79,20 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                 )
                 await session.commit()
 
-                # 3) 检索
+                # 3) 检索（按当前用户可见的数据源过滤）
                 yield _sse("status", {"step": "retrieving", "message": "正在检索文档与源码…"})
+                allowed = await allowed_source_ids(session, user)
+                requested = body.filters.source_ids if body.filters else None
+                if requested is not None:
+                    if allowed is None:
+                        allowed = requested
+                    else:
+                        allowed = [sid for sid in requested if sid in allowed]
                 filters = SearchFilters(
                     year=body.filters.year if body.filters else None,
                     project_ids=body.filters.project_ids if body.filters else [],
                     doc_types=body.filters.doc_types if body.filters else [],
+                    source_ids=allowed,
                 )
                 hits = await hybrid_retrieve(session, body.query, filters)
                 citations = [hit.to_citation(i) for i, hit in enumerate(hits, start=1)]

@@ -231,6 +231,15 @@ export default function ProjectDetailPage() {
                       </div>
                       <div className="mt-0.5 truncate font-mono text-[10px] text-ink3">
                         {file.relative_path} · {formatBytes(file.file_size)}
+                        {file.pages_total || file.pages_done ? (
+                          <>
+                            {" "}· 页/单元 {file.pages_done ?? 0}/{file.pages_total ?? 0}
+                          </>
+                        ) : null}
+                        {file.chunks_count ? <> · 分块 {file.chunks_count}</> : null}
+                        {file.parse_engine ? <> · {file.parse_engine}</> : null}
+                        {file.job_status === "running" ? <> · 索引中…</> : null}
+                        {file.ocr_needed ? <> · 疑似扫描页 {file.ocr_needed}</> : null}
                       </div>
                       {file.error_msg ? (
                         <div className="mt-1 text-[11px] leading-relaxed text-danger">{file.error_msg}</div>
@@ -251,7 +260,7 @@ export default function ProjectDetailPage() {
       </Card>
 
       <p className="mt-6 text-center text-[11.5px] leading-relaxed text-ink3">
-        档案馆对 NAS 只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。
+        档案馆对所有数据源只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。
       </p>
 
       {/* 归档确认 */}

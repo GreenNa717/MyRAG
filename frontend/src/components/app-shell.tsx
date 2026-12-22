@@ -22,6 +22,7 @@ import {
   IconDashboard,
   IconLogout,
   IconReview,
+  IconServer,
   IconUsers,
 } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
@@ -41,6 +42,7 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/chat", label: "对话", en: "CHAT", icon: IconChat },
   { href: "/dashboard", label: "仪表盘", en: "DASHBOARD", icon: IconDashboard },
   { href: "/review", label: "审核台", en: "REVIEW", icon: IconReview, adminOnly: true },
+  { href: "/sources", label: "数据源", en: "SOURCES", icon: IconServer },
   { href: "/archive", label: "档案馆", en: "ARCHIVE", icon: IconArchive },
   { href: "/compare", label: "项目对比", en: "COMPARE", icon: IconCompare },
   { href: "/strategy", label: "备赛军师", en: "STRATEGY", icon: IconCompass },

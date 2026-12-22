@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -93,7 +94,8 @@ class UploadBatch(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
     submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     user_note: Mapped[str | None] = mapped_column(Text)
-    source_type: Mapped[str] = mapped_column(String(16), nullable=False, server_default="web_upload")
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False, server_default="web_upload")
+    source_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("data_sources.id", ondelete="SET NULL"))
     origin_path: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
     file_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
@@ -109,7 +111,9 @@ class FileAsset(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
     batch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("upload_batches.id", ondelete="SET NULL"))
     project_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"))
-    source_type: Mapped[str] = mapped_column(String(16), nullable=False, server_default="web_upload")
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False, server_default="web_upload")
+    source_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("data_sources.id", ondelete="SET NULL"))
+    locator: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
     relative_path: Mapped[str] = mapped_column(Text, nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_ext: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -125,6 +129,11 @@ class FileAsset(Base):
     error_msg: Mapped[str | None] = mapped_column(Text)
     content_metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
     origin_archive: Mapped[str | None] = mapped_column(Text)
+    pages_total: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    pages_done: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    chunks_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    ocr_needed: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    parse_engine: Mapped[str | None] = mapped_column(String(32))
     is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -167,6 +176,12 @@ class DocumentChunk(Base):
     start_line: Mapped[int | None] = mapped_column(Integer)
     end_line: Mapped[int | None] = mapped_column(Integer)
     page_num: Mapped[int | None] = mapped_column(Integer)
+    page_start: Mapped[int | None] = mapped_column(Integer)
+    page_end: Mapped[int | None] = mapped_column(Integer)
+    section_path: Mapped[str | None] = mapped_column(Text)
+    chunk_level: Mapped[str] = mapped_column(String(16), nullable=False, server_default="page")
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float]] = mapped_column(ARRAY(Float), nullable=False, server_default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -202,4 +217,116 @@ class ChatMessage(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer)
     prompt_tokens: Mapped[int | None] = mapped_column(Integer)
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class DataSource(Base):
+    """数据源：NAS 只是其中一种，也可以是本地目录、U 盘、S3、外部数据库。"""
+
+    __tablename__ = "data_sources"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    config: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    visibility: Mapped[str] = mapped_column(String(16), nullable=False, server_default="public")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+    builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    group_strategy: Mapped[str] = mapped_column(String(24), nullable=False, server_default="top_dir")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ready")
+    last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class DataSourceAcl(Base):
+    """受限数据源的访问控制表。public 数据源无需在此登记。"""
+
+    __tablename__ = "data_source_acl"
+
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("data_sources.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    can_scan: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    can_manage: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class DocumentPage(Base):
+    """文档解析单元：支撑大文档断点续跑与增量重索引。"""
+
+    __tablename__ = "document_pages"
+    __table_args__ = (CheckConstraint("status IN ('OK','EMPTY','OCR_NEEDED','FAILED')", name="ck_pages_status"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), nullable=False
+    )
+    unit_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    page_no: Mapped[int | None] = mapped_column(Integer)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="OK")
+    error_msg: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ChunkEmbedding(Base):
+    """分块向量元数据；pgvector 模式下向量本体存于动态表。"""
+
+    __tablename__ = "chunk_embeddings"
+
+    chunk_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("document_chunks.id", ondelete="CASCADE"), primary_key=True
+    )
+    model: Mapped[str] = mapped_column(String(160), primary_key=True)
+    dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(ARRAY(Float))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class IndexJob(Base):
+    """持久化索引任务：进程重启后可按游标续跑，多 worker 用 SKIP LOCKED 抢占。"""
+
+    __tablename__ = "index_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ingest")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
+    cursor: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    progress: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="3")
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ToolAuditLog(Base):
+    """工具调用审计日志。"""
+
+    __tablename__ = "tool_audit_logs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    tool_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    args: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+    error: Mapped[str | None] = mapped_column(Text)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

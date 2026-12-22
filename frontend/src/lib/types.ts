@@ -39,6 +39,10 @@ export interface ChunkPreview {
   start_line: number | null;
   end_line: number | null;
   page_num: number | null;
+  page_start?: number | null;
+  page_end?: number | null;
+  section_path?: string | null;
+  chunk_level?: string | null;
   content: string;
 }
 
@@ -125,6 +129,15 @@ export interface ProjectFile {
   error_msg: string | null;
   content_metrics: Record<string, number | string>;
   version_no: number;
+  source_id?: string | null;
+  pages_total?: number;
+  pages_done?: number;
+  chunks_count?: number;
+  ocr_needed?: number;
+  parse_engine?: string | null;
+  job_status?: string | null;
+  job_progress?: Record<string, number> | null;
+  job_error?: string | null;
 }
 
 /** 项目详情 = 卡片信息 + 文件清单。 */
@@ -137,7 +150,7 @@ export interface ReviewSummary {
   id: string;
   batch_id: string;
   status: "pending" | "approved" | "rejected";
-  source_type: "web_upload" | "nas_scan";
+  source_type: "web_upload" | "nas_scan" | "local_scan" | "s3_scan" | "db_scan";
   origin_path: string | null;
   user_note: string | null;
   file_count: number;
@@ -241,6 +254,74 @@ export interface ApproveResult {
   project_name: string;
   approved_count: number;
   skipped_count: number;
+  queued?: number;
+}
+
+/* ------------------------------ 数据源与系统状态 ------------------------------ */
+
+/** 数据源类型：NAS 只是本地目录的一种挂载方式。 */
+export type SourceKind = "upload" | "local" | "s3" | "database";
+
+/** 一个数据源。config 中的敏感字段已由后端脱敏。 */
+export interface DataSource {
+  id: string;
+  name: string;
+  kind: SourceKind;
+  config: Record<string, unknown>;
+  visibility: "public" | "restricted";
+  enabled: boolean;
+  builtin: boolean;
+  group_strategy: "top_dir" | "single";
+  status: string;
+  last_scan_at: string | null;
+  last_error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 数据源扫描结果。 */
+export interface SourceScanResult {
+  created: Array<{
+    batch_id: string;
+    origin_path: string;
+    file_count: number;
+    issue_count: number;
+  }>;
+  message: string;
+}
+
+/** 数据源连通性测试结果。 */
+export interface SourceTestResult {
+  ok: boolean;
+  message: string;
+  detail?: Record<string, unknown>;
+}
+
+/** 系统状态：模型、向量库、任务队列。 */
+export interface SystemStatus {
+  ai: {
+    embed: { provider: string; model: string; dim: number; model_key: string };
+    chat: { provider: string; model: string };
+    rerank: { provider: string; model: string };
+    fallback_to_mock: boolean;
+  };
+  vector: {
+    backend: string;
+    mode: "pgvector" | "fallback";
+    table: string | null;
+    model: string;
+    dim: number;
+  };
+  index_jobs: { pending: number; running: number; done: number; failed: number };
+  sources: number;
+}
+
+/** 工具注册表条目。 */
+export interface ToolInfo {
+  name: string;
+  description: string;
+  admin_only: boolean;
+  allowed: boolean;
 }
 
 /* ------------------------------ 多项目对比 ------------------------------ */

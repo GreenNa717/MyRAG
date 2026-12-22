@@ -1,27 +1,36 @@
-"""文档解析：把 PDF / Word / PPT 转成带页码与章节的结构化文本块。
+"""流式文档解析：把 PDF / Word / PPT / 文本按「解析单元」逐个产出。
 
-为什么单独成模块：
-  * 上层 ingest 只关心「给我一串带位置信息的文本块」，不关心原始格式；
-  * 三种格式的差异（页、幻灯片、标题样式）全部收敛在这里；
-  * 新增格式（如 .xlsx、.md）只需写一个 `_parse_xxx` 并注册到 PARSERS。
+为什么改成流式：
+  * 用户可能投递几十万页的投标书、财务报告，一次性读入内存会直接 OOM；
+  * 每个单元（一页 / 一张幻灯片 / 一段章节）独立产出，配合页级检查点即可断点续跑；
+  * 单页解析失败只影响该页，不会让整份大文档前功尽弃。
 
 输出约定：
-  * `ParsedBlock.page_num` 仅 PDF / PPT 有值，Word 没有物理页码，保持 None；
-  * `ParsedBlock.section` 取最近的标题（Word 标题样式 / 幻灯片标题 / PDF 无）；
-  * 解析失败抛 `DocumentParseError`，其文案会直接展示在项目详情的失败原因里。
+  * PDF：一个解析单元 = 一页，page_no 为真实页码；
+  * PPTX：一个解析单元 = 一张幻灯片，page_no 为幻灯片序号；
+  * DOCX / Markdown / 纯文本：按章节与长度切单元，page_no 为 None，
+    定位依靠 line_start / line_end 与 section；
+  * 源码：仍走 tree-sitter 按函数切分，但只在单文件内使用（源码体积有限）。
 """
 
 from __future__ import annotations
 
 import io
-from collections.abc import Callable
+import re
+import zipfile
+import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-# 单个解析块的目标字符上限，超过就把一页/一节再按段落拆开
-MAX_BLOCK_CHARS = 1200
+from app.core.config import settings
+from app.services.classify import decode_text
 
-# 这些格式有专门的解析器；不在表内的走纯文本解码
+# 每个解析单元的目标字符数，超过后由切块阶段再按长度切
+UNIT_TARGET_CHARS = 2000
+
+# 这些格式有专门的解析器；不在表内的走纯文本流
 SUPPORTED_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"})
 
 # 旧版 Office 二进制格式，python 生态没有可靠纯 Python 解析器
@@ -30,10 +39,28 @@ LEGACY_OFFICE_EXTS: dict[str, str] = {
     ".ppt": "旧版 PowerPoint（.ppt）无法解析，请另存为 .pptx 后重新投递",
 }
 
+# 中文常见章节标题：第三章 / 3.2 模型 / 一、背景
+_CN_HEADING_RE = re.compile(r"^(第[一二三四五六七八九十百千0-9]+[章节部分篇]|[一二三四五六七八九十]+、|\d+(?:\.\d+){0,3}\s+\S)")
+
+
+@dataclass(slots=True)
+class DocumentUnit:
+    """一个解析单元：一段正文 + 位置信息 + 状态。"""
+
+    index: int                          # 顺序单元号，从 1 开始，断点续跑靠它
+    page_no: int | None = None          # PDF/PPT 的真实页码
+    text: str = ""
+    section: str | None = None          # 章节/幻灯片标题
+    line_start: int | None = None
+    line_end: int | None = None
+    status: str = "OK"                  # OK | EMPTY | OCR_NEEDED | FAILED
+    error: str | None = None
+    chunk_level: str = "page"           # page | slide | section | text | function
+
 
 @dataclass(slots=True)
 class ParsedBlock:
-    """解析结果的最小单元：一段可独立切片的正文 + 位置信息。"""
+    """兼容旧接口的解析结果块（供备赛军师上传赛题文件使用）。"""
 
     text: str
     page_num: int | None = None
@@ -44,203 +71,538 @@ class DocumentParseError(Exception):
     """解析失败。message 面向用户，直接写进 files.error_msg。"""
 
 
-def parse_document(file_name: str, raw: bytes) -> list[ParsedBlock] | None:
-    """按扩展名解析文档。
+def _as_source(source: Any) -> tuple[Any, bool]:
+    """把 Path / bytes 统一成可打开的对象。返回 (对象, 是否路径)。"""
+    if isinstance(source, (str, Path)):
+        return Path(source), True
+    return io.BytesIO(source), False
 
-    返回 None 表示「不需要专门解析」，调用方回退到纯文本解码（.md / .txt / .tex 等）。
-    解析失败抛 DocumentParseError，绝不返回空列表冒充成功。
+
+def _is_path(source: Any) -> bool:
+    return isinstance(source, (str, Path))
+
+
+# ---------------------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------------------
+
+def _iter_pdf(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """PDF 逐页解析。优先使用 PyMuPDF（快），没有则退回 pypdf（纯 Python）。"""
+    try:
+        import fitz  # type: ignore
+
+        return _iter_pdf_fitz(fitz, source, start_index, max_units)
+    except ImportError:
+        return _iter_pdf_pypdf(source, start_index, max_units)
+
+
+def _iter_pdf_fitz(fitz: Any, source: Any, start_index: int, max_units: int) -> Iterator[DocumentUnit]:
+    """PyMuPDF 实现：按页随机访问，适合几十万页大文档。"""
+    if _is_path(source):
+        doc = fitz.open(str(source))
+    else:
+        doc = fitz.open(stream=source.getvalue(), filetype="pdf")
+    try:
+        if getattr(doc, "needs_pass", False):
+            raise DocumentParseError("PDF 已加密，无法提取文字")
+        total = doc.page_count
+        if max_units:
+            total = min(total, max_units)
+        for page_no in range(start_index, total + 1):
+            try:
+                page = doc.load_page(page_no - 1)
+                text = page.get_text("text") or ""
+                has_images = bool(page.get_images())
+                if text.strip():
+                    yield DocumentUnit(index=page_no, page_no=page_no, text=text, chunk_level="page")
+                else:
+                    status = "OCR_NEEDED" if has_images else "EMPTY"
+                    yield DocumentUnit(
+                        index=page_no, page_no=page_no, status=status, chunk_level="page"
+                    )
+            except Exception as exc:  # 单页失败不影响其余页
+                yield DocumentUnit(
+                    index=page_no,
+                    page_no=page_no,
+                    status="FAILED",
+                    error=str(exc)[:300],
+                    chunk_level="page",
+                )
+    finally:
+        doc.close()
+
+
+def _iter_pdf_pypdf(source: Any, start_index: int, max_units: int) -> Iterator[DocumentUnit]:
+    """pypdf 实现：纯 Python，按页懒加载，内存占用可控。"""
+    from pypdf import PdfReader
+
+    reader = PdfReader(source)
+    if reader.is_encrypted:
+        raise DocumentParseError("PDF 已加密，无法提取文字")
+    total = len(reader.pages)
+    if max_units:
+        total = min(total, max_units)
+    for page_no in range(start_index, total + 1):
+        try:
+            page = reader.pages[page_no - 1]
+            text = page.extract_text() or ""
+            has_images = False
+            try:
+                has_images = bool(page.images)
+            except Exception:
+                has_images = False
+            if text.strip():
+                yield DocumentUnit(index=page_no, page_no=page_no, text=text, chunk_level="page")
+            else:
+                yield DocumentUnit(
+                    index=page_no,
+                    page_no=page_no,
+                    status="OCR_NEEDED" if has_images else "EMPTY",
+                    chunk_level="page",
+                )
+        except Exception as exc:
+            yield DocumentUnit(
+                index=page_no,
+                page_no=page_no,
+                status="FAILED",
+                error=str(exc)[:300],
+                chunk_level="page",
+            )
+
+
+# ---------------------------------------------------------------------------
+# DOCX（流式 XML 解析，不加载整份文档到 python-docx）
+# ---------------------------------------------------------------------------
+
+def _local_name(tag: str) -> str:
+    """去掉 XML 命名空间前缀，只留本地标签名。"""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _docx_paragraph_text(element: ET.Element) -> str:
+    """提取一个 w:p 里的全部文本（含 w:t）。"""
+    parts: list[str] = []
+    for node in element.iter():
+        if _local_name(node.tag) == "t" and node.text:
+            parts.append(node.text)
+    return "".join(parts).strip()
+
+
+def _docx_heading_level(element: ET.Element) -> int:
+    """识别 Word 标题样式，返回标题级别；非标题返回 0。"""
+    for node in element.iter():
+        if _local_name(node.tag) == "pStyle":
+            val = next((v for k, v in node.attrib.items() if _local_name(k) == "val"), "")
+            match = re.match(r"(?:Heading|标题)\s*(\d+)", val or "", re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+            if val and val.lower() in {"title", "subtitle"}:
+                return 1
+    return 0
+
+
+def _docx_table_text(element: ET.Element) -> str:
+    """把 w:tbl 转成按行拼接的纯文本。"""
+    rows: list[str] = []
+    for row in element.iter():
+        if _local_name(row.tag) != "tr":
+            continue
+        cells: list[str] = []
+        for cell in row:
+            if _local_name(cell.tag) != "tc":
+                continue
+            texts = [n.text for n in cell.iter() if _local_name(n.tag) == "t" and n.text]
+            cells.append("".join(texts).strip().replace("\n", " "))
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return "\n".join(rows)
+
+
+def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """流式解析 DOCX：按章节与长度产出单元。"""
+    file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+    with zipfile.ZipFile(file_obj) as zf:
+        try:
+            xml_stream = zf.open("word/document.xml")
+        except KeyError as exc:
+            raise DocumentParseError("DOCX 文件结构损坏：缺少 word/document.xml") from exc
+
+        stack: list[str] = []
+        buffer: list[str] = []
+        buffer_size = 0
+        buffer_start_line = 1
+        line_counter = 0
+        section: str | None = None
+        unit_index = 0
+
+        def flush(end_line: int) -> DocumentUnit | None:
+            nonlocal buffer, buffer_size, buffer_start_line, unit_index
+            text = "\n".join(buffer).strip()
+            if not text:
+                buffer = []
+                buffer_size = 0
+                return None
+            unit_index += 1
+            unit = DocumentUnit(
+                index=unit_index,
+                page_no=None,
+                text=text,
+                section=section,
+                line_start=buffer_start_line,
+                line_end=end_line,
+                chunk_level="section",
+            )
+            buffer = []
+            buffer_size = 0
+            return unit
+
+        with xml_stream:
+            for event, element in ET.iterparse(xml_stream, events=("start", "end")):
+                tag = _local_name(element.tag)
+                if event == "start":
+                    stack.append(tag)
+                    continue
+
+                # 结束事件
+                if stack:
+                    stack.pop()
+                in_table = "tbl" in stack
+
+                if tag == "p" and not in_table:
+                    # 先取样式与文本，再 clear，避免清空后丢失标题信息
+                    level = _docx_heading_level(element)
+                    text = _docx_paragraph_text(element)
+                    element.clear()
+                    if not text:
+                        continue
+                    line_counter += 1
+                    if level:
+                        pending = flush(line_counter - 1)
+                        if pending and pending.index >= start_index:
+                            yield pending
+                        section = text
+                        buffer_start_line = line_counter
+                        buffer = [text]
+                        buffer_size = len(text)
+                        continue
+                    if not buffer:
+                        buffer_start_line = line_counter
+                    buffer.append(text)
+                    buffer_size += len(text) + 1
+                    if buffer_size >= UNIT_TARGET_CHARS:
+                        unit = flush(line_counter)
+                        if unit and unit.index >= start_index:
+                            yield unit
+                        if max_units and unit_index >= max_units:
+                            return
+
+                elif tag == "tbl" and not in_table:
+                    text = _docx_table_text(element)
+                    element.clear()
+                    if text:
+                        line_counter += 1
+                        if not buffer:
+                            buffer_start_line = line_counter
+                        buffer.append(text)
+                        buffer_size += len(text) + 1
+                        if buffer_size >= UNIT_TARGET_CHARS:
+                            unit = flush(line_counter)
+                            if unit and unit.index >= start_index:
+                                yield unit
+                            if max_units and unit_index >= max_units:
+                                return
+
+        final = flush(line_counter)
+        if final and final.index >= start_index:
+            yield final
+
+
+# ---------------------------------------------------------------------------
+# PPTX（按幻灯片 XML 流式解析）
+# ---------------------------------------------------------------------------
+
+def _slide_sort_key(name: str) -> int:
+    match = re.search(r"(\d+)", name)
+    return int(match.group(1)) if match else 0
+
+
+def _pptx_slide_text(xml_bytes: bytes) -> tuple[str, str | None]:
+    """从单张幻灯片 XML 提取文本，并取第一行作为标题。"""
+    root = ET.fromstring(xml_bytes)
+    lines: list[str] = []
+    for node in root.iter():
+        if _local_name(node.tag) == "t" and node.text and node.text.strip():
+            lines.append(node.text.strip())
+    if not lines:
+        return "", None
+    title = lines[0][:120]
+    return "\n".join(lines), title
+
+
+def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """流式解析 PPTX：一个单元 = 一张幻灯片。"""
+    file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+    with zipfile.ZipFile(file_obj) as zf:
+        names = zf.namelist()
+        slide_names = sorted(
+            (n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)),
+            key=_slide_sort_key,
+        )
+        total = len(slide_names)
+        if max_units:
+            total = min(total, max_units)
+        for page_no in range(start_index, total + 1):
+            name = slide_names[page_no - 1]
+            try:
+                text, title = _pptx_slide_text(zf.read(name))
+                # 演讲者备注经常写着思路与数据来源，对检索很有价值
+                notes_name = f"ppt/notesSlides/notesSlide{page_no}.xml"
+                if notes_name in names:
+                    notes, _ = _pptx_slide_text(zf.read(notes_name))
+                    if notes:
+                        text = f"{text}\n[备注] {notes}" if text else f"[备注] {notes}"
+                if text.strip():
+                    yield DocumentUnit(
+                        index=page_no,
+                        page_no=page_no,
+                        text=text,
+                        section=title,
+                        chunk_level="slide",
+                    )
+                else:
+                    yield DocumentUnit(
+                        index=page_no,
+                        page_no=page_no,
+                        status="EMPTY",
+                        chunk_level="slide",
+                    )
+            except Exception as exc:
+                yield DocumentUnit(
+                    index=page_no,
+                    page_no=page_no,
+                    status="FAILED",
+                    error=str(exc)[:300],
+                    chunk_level="slide",
+                )
+
+
+# ---------------------------------------------------------------------------
+# 纯文本 / Markdown（按行流式）
+# ---------------------------------------------------------------------------
+
+def _detect_encoding(head: bytes) -> str:
+    """根据文件头部猜测编码：UTF-8 优先，其次 GB18030。"""
+    try:
+        head.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        return "gb18030"
+
+
+def _open_text_stream(source: Any):
+    """打开文本流，自动处理编码。"""
+    if _is_path(source):
+        path = Path(source)
+        with path.open("rb") as fh:
+            head = fh.read(64 * 1024)
+        encoding = _detect_encoding(head)
+        return path.open("r", encoding=encoding, errors="replace")
+    raw = source if isinstance(source, bytes) else source.getvalue()
+    encoding = _detect_encoding(raw[:65536])
+    return io.StringIO(raw.decode(encoding, errors="replace"))
+
+
+def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """纯文本/Markdown 流式按行解析，按标题与长度切单元。"""
+    buffer: list[str] = []
+    buffer_size = 0
+    buffer_start = 1
+    line_no = 0
+    unit_index = 0
+    section: str | None = None
+
+    def flush(end_line: int) -> DocumentUnit | None:
+        nonlocal buffer, buffer_size, unit_index
+        text = "\n".join(buffer).strip()
+        if not text:
+            buffer = []
+            buffer_size = 0
+            return None
+        unit_index += 1
+        unit = DocumentUnit(
+            index=unit_index,
+            page_no=None,
+            text=text,
+            section=section,
+            line_start=buffer_start,
+            line_end=end_line,
+            chunk_level="text",
+        )
+        buffer = []
+        buffer_size = 0
+        return unit
+
+    stream = _open_text_stream(source)
+    try:
+        for raw_line in stream:
+            line_no += 1
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            heading: str | None = None
+            if stripped.startswith("#"):
+                heading = stripped.lstrip("#").strip() or None
+            elif _CN_HEADING_RE.match(stripped) and len(stripped) <= 80:
+                heading = stripped
+
+            if heading and buffer_size > 0:
+                unit = flush(line_no - 1)
+                if unit and unit.index >= start_index:
+                    yield unit
+                if max_units and unit_index >= max_units:
+                    return
+                buffer_start = line_no
+
+            if heading:
+                section = heading
+            if not buffer:
+                buffer_start = line_no
+            buffer.append(line)
+            buffer_size += len(line) + 1
+            if buffer_size >= UNIT_TARGET_CHARS:
+                unit = flush(line_no)
+                if unit and unit.index >= start_index:
+                    yield unit
+                if max_units and unit_index >= max_units:
+                    return
+        final = flush(line_no)
+        if final and final.index >= start_index:
+            yield final
+    finally:
+        stream.close()
+
+
+# ---------------------------------------------------------------------------
+# 源码（tree-sitter，单文件体积有限，整文件读入）
+# ---------------------------------------------------------------------------
+
+def _iter_code(source: Any, language: str | None, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """源码按函数/类切分；文件过大时退化为文本流。"""
+    if _is_path(source):
+        path = Path(source)
+        size = path.stat().st_size
+        if size > settings.parse_max_code_bytes:
+            yield from _iter_text(source, start_index, max_units)
+            return
+        raw = path.read_bytes()
+    else:
+        raw = source if isinstance(source, bytes) else source.getvalue()
+
+    text = decode_text(raw)
+    from app.services.code_splitter import split_code
+
+    blocks = split_code(text, language)
+    for i, block in enumerate(blocks, start=1):
+        if i < start_index:
+            continue
+        if max_units and i > max_units:
+            break
+        yield DocumentUnit(
+            index=i,
+            page_no=None,
+            text=block.text,
+            section=block.symbol,
+            line_start=block.start_line,
+            line_end=block.end_line,
+            chunk_level="function",
+        )
+
+
+def iter_units(
+    file_name: str,
+    source: Any,
+    *,
+    language: str | None = None,
+    doc_type: str | None = None,
+    start_index: int = 1,
+    max_units: int = 0,
+) -> Iterator[DocumentUnit]:
+    """按文件类型产出解析单元。source 可以是本地路径、bytes 或 BytesIO。
+
+    start_index 用于断点续跑：解析器直接从指定单元开始产出（PDF/PPT 随机访问，
+    文本流会跳过前面单元），避免重启后从头再解析几十万页。
     """
     ext = Path(file_name).suffix.lower()
-
     legacy_tip = LEGACY_OFFICE_EXTS.get(ext)
     if legacy_tip:
         raise DocumentParseError(legacy_tip)
 
-    parser = PARSERS.get(ext)
-    if parser is None:
-        return None
+    if doc_type == "code" or ext in {".py", ".c", ".h", ".cpp", ".cc", ".hpp", ".java",
+                                      ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs",
+                                      ".cs", ".php", ".rb", ".sql", ".sh", ".ps1"}:
+        yield from _iter_code(source, language, start_index, max_units)
+        return
 
+    if ext == ".pdf":
+        yield from _iter_pdf(source, start_index, max_units)
+        return
+    if ext == ".docx":
+        yield from _iter_docx(source, start_index, max_units)
+        return
+    if ext == ".pptx":
+        yield from _iter_pptx(source, start_index, max_units)
+        return
+
+    # 其它文本类文件
+    yield from _iter_text(source, start_index, max_units)
+
+
+def count_units(file_name: str, source: Any) -> int:
+    """估算解析单元总数（PDF 页数 / PPT 幻灯片数），无法判断时返回 0。"""
+    ext = Path(file_name).suffix.lower()
     try:
-        blocks = parser(raw)
+        if ext == ".pdf":
+            try:
+                import fitz  # type: ignore
+
+                doc = fitz.open(str(source)) if _is_path(source) else fitz.open(stream=source, filetype="pdf")
+                try:
+                    return int(doc.page_count)
+                finally:
+                    doc.close()
+            except ImportError:
+                from pypdf import PdfReader
+
+                return len(PdfReader(source).pages)
+        if ext == ".pptx":
+            file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+            with zipfile.ZipFile(file_obj) as zf:
+                return sum(1 for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n))
+    except Exception:
+        return 0
+    return 0
+
+
+def parse_document(file_name: str, raw: bytes) -> list[ParsedBlock] | None:
+    """兼容旧接口：把结构化文档一次性解析成块列表（仅用于赛题小文件）。
+
+    返回 None 表示不需要专门解析，调用方回退到纯文本解码。
+    """
+    ext = Path(file_name).suffix.lower()
+    legacy_tip = LEGACY_OFFICE_EXTS.get(ext)
+    if legacy_tip:
+        raise DocumentParseError(legacy_tip)
+    if ext not in SUPPORTED_EXTS:
+        return None
+    try:
+        blocks = [
+            ParsedBlock(text=unit.text, page_num=unit.page_no, section=unit.section)
+            for unit in iter_units(file_name, raw)
+            if unit.status == "OK" and unit.text.strip()
+        ]
     except DocumentParseError:
         raise
-    except Exception as exc:  # 第三方库抛出的异常五花八门，统一转成可读文案
+    except Exception as exc:
         raise DocumentParseError(f"{ext} 解析失败：{exc}") from exc
-
-    # 过滤空白块：加密 PDF、纯图片页都会产出空串
-    cleaned = [block for block in blocks if block.text.strip()]
-    if not cleaned:
+    if not blocks:
         raise DocumentParseError("文档里没有可提取的文字（可能是扫描件或加密文件）")
-    return cleaned
-
-
-def _split_long_text(text: str, page_num: int | None, section: str | None) -> list[ParsedBlock]:
-    """把一个长文本按空行段落装进不超过 MAX_BLOCK_CHARS 的块。
-
-    用于 PDF 单页文字过多、或 Word 某节特别长的情况；
-    只在段落边界断开，避免一条句子被切成两半。
-    """
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-    if not paragraphs:
-        return []
-
-    blocks: list[ParsedBlock] = []
-    buffer: list[str] = []
-    size = 0
-
-    def flush() -> None:
-        nonlocal buffer, size
-        merged = "\n\n".join(buffer).strip()
-        if merged:
-            blocks.append(ParsedBlock(text=merged, page_num=page_num, section=section))
-        buffer = []
-        size = 0
-
-    for paragraph in paragraphs:
-        if size and size + len(paragraph) > MAX_BLOCK_CHARS:
-            flush()
-        buffer.append(paragraph)
-        size += len(paragraph) + 2
-
-        # 单段本身就超长（例如 PDF 没有空行），按行硬切
-        while size > MAX_BLOCK_CHARS:
-            merged = "\n".join(buffer)
-            head, tail = merged[:MAX_BLOCK_CHARS], merged[MAX_BLOCK_CHARS:]
-            blocks.append(ParsedBlock(text=head.strip(), page_num=page_num, section=section))
-            buffer = [tail] if tail.strip() else []
-            size = len(tail)
-
-    flush()
     return blocks
-
-
-def _parse_pdf(raw: bytes) -> list[ParsedBlock]:
-    """PDF：按页提取文字，页码即物理页序号（从 1 开始）。"""
-    from pypdf import PdfReader
-
-    reader = PdfReader(io.BytesIO(raw))
-    if reader.is_encrypted:
-        raise DocumentParseError("PDF 已加密，无法提取文字")
-
-    blocks: list[ParsedBlock] = []
-    for index, page in enumerate(reader.pages, start=1):
-        try:
-            text = page.extract_text() or ""
-        except Exception:
-            text = ""  # 单页失败不影响其余页
-        blocks.extend(_split_long_text(text, page_num=index, section=None))
-    return blocks
-
-
-def _parse_docx(raw: bytes) -> list[ParsedBlock]:
-    """Word：按标题样式分节，正文段落与表格按原顺序保留。
-
-    Word 没有固定分页，因此 page_num 统一为 None；
-    定位靠 section（章节标题）+ 切片正文，引用弹窗里展示章节名。
-    """
-    from docx import Document
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
-
-    document = Document(io.BytesIO(raw))
-    blocks: list[ParsedBlock] = []
-    buffer: list[str] = []
-    section: str | None = None
-
-    def flush() -> None:
-        nonlocal buffer
-        text = "\n".join(buffer).strip()
-        if text:
-            blocks.extend(_split_long_text(text, page_num=None, section=section))
-        buffer = []
-
-    def buffer_size() -> int:
-        return sum(len(line) + 1 for line in buffer)
-
-    # 按 body 的子元素顺序遍历，才能在正文里保留表格的原始位置
-    for child in document.element.body.iterchildren():
-        tag = child.tag.rsplit("}", 1)[-1]
-
-        if tag == "p":
-            paragraph = Paragraph(child, document)
-            text = paragraph.text.strip()
-            if not text:
-                continue
-
-            style_name = (paragraph.style.name or "") if paragraph.style is not None else ""
-            is_heading = style_name.startswith("Heading") or style_name.startswith("标题")
-            if is_heading:
-                flush()
-                section = text
-                buffer.append(text)
-                continue
-
-            buffer.append(text)
-            if buffer_size() >= MAX_BLOCK_CHARS:
-                flush()
-
-        elif tag == "tbl":
-            table = Table(child, document)
-            rows: list[str] = []
-            for row in table.rows:
-                cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
-                if any(cells):
-                    rows.append(" | ".join(cells))
-            if rows:
-                buffer.append("\n".join(rows))
-                if buffer_size() >= MAX_BLOCK_CHARS:
-                    flush()
-
-    flush()
-    return blocks
-
-
-def _parse_pptx(raw: bytes) -> list[ParsedBlock]:
-    """PPT：每张幻灯片一个块，页码即幻灯片序号，章节取幻灯片标题。"""
-    from pptx import Presentation
-
-    presentation = Presentation(io.BytesIO(raw))
-    blocks: list[ParsedBlock] = []
-
-    for index, slide in enumerate(presentation.slides, start=1):
-        lines: list[str] = []
-        title: str | None = None
-
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                text = "\n".join(p.text for p in shape.text_frame.paragraphs).strip()
-                if not text:
-                    continue
-                # 标题占位符：取第一行作为本节标题
-                if title is None and getattr(shape, "is_placeholder", False):
-                    title = text.splitlines()[0][:80]
-                lines.append(text)
-
-            if getattr(shape, "has_table", False):
-                for row in shape.table.rows:
-                    cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
-                    if any(cells):
-                        lines.append(" | ".join(cells))
-
-        # 演讲者备注经常写着思路与数据来源，对检索很有价值
-        try:
-            notes = slide.notes_slide.notes_text_frame.text.strip()
-        except Exception:
-            notes = ""
-        if notes:
-            lines.append(f"[备注] {notes}")
-
-        if lines:
-            blocks.extend(
-                _split_long_text("\n".join(lines), page_num=index, section=title)
-            )
-
-    return blocks
-
-
-# 扩展名 → 解析函数。新增格式在这里加一行即可
-PARSERS: dict[str, Callable[[bytes], list[ParsedBlock]]] = {
-    ".pdf": _parse_pdf,
-    ".docx": _parse_docx,
-    ".pptx": _parse_pptx,
-}

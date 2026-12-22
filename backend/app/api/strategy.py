@@ -18,6 +18,7 @@ from app.core.db import get_session
 from app.models.entities import User
 from app.services.classify import decode_text
 from app.services.parsers import DocumentParseError, parse_document
+from app.services.permissions import allowed_source_ids
 from app.services.strategy import build_strategy_plan
 
 router = APIRouter(prefix="/api/strategy", tags=["strategy"])
@@ -37,17 +38,18 @@ class StrategyRequest(BaseModel):
 @router.post("/plan")
 async def create_plan(
     body: StrategyRequest,
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """根据粘贴的赛题文字生成《备赛开局清单》。"""
-    return await build_strategy_plan(session, body.problem_text)
+    allowed = await allowed_source_ids(session, user)
+    return await build_strategy_plan(session, body.problem_text, source_ids=allowed)
 
 
 @router.post("/plan/file")
 async def create_plan_from_file(
     file: UploadFile = File(..., description="赛题文件：pdf / docx / pptx / md / txt"),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """上传赛题文件生成清单。文件只在内存里解析，不写入磁盘。"""
@@ -74,4 +76,5 @@ async def create_plan_from_file(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "没能从文件里读到足够的赛题文字"
         )
 
-    return await build_strategy_plan(session, problem_text)
+    allowed = await allowed_source_ids(session, user)
+    return await build_strategy_plan(session, problem_text, source_ids=allowed)

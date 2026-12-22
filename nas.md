@@ -439,3 +439,46 @@ competition-rag/
 - 本机开发：独立 PostgreSQL 集群（5433）+ uvicorn + `next start`；
 - 团队服务器：`docker-compose.yml` 编排 `db`（pgvector/pgvector:pg17）、`backend`、`frontend` 三个容器，NAS 以 `:ro` 只读挂载；
 - 备份：`pg_dump -Fc` 每日导出，向量可由 NAS 重扫重建，不进备份包。
+
+### 12.6 v0.3 架构升级：多数据源 + 大文档处理 + 模型/向量解耦
+
+> 背景：NAS 只是可选项，资料可能在云服务器磁盘、U 盘、S3 或数据库里；同时用户可能投递几十万页的投标书/财务报告，必须从结构上支持流式解析与断点续跑。
+
+**四层解耦**
+
+| 层 | 实现 | 说明 |
+| :--- | :--- | :--- |
+| 数据源层 | `data_sources` + `services/sources/` | `local`（云盘/U 盘/NAS 挂载）、`upload`（网页投递）、`s3`（OSS/S3/MinIO）、`database`（外部只读 SELECT）；统一接口 `check / list_groups / scan_group / read_bytes / materialize`；文件用 `source_id + locator(JSONB)` 定位 |
+| 资料与向量层 | PostgreSQL + `chunk_embeddings` | 分块文本与向量分离，向量按 `provider:model:dim` 隔离；装 pgvector 时自动建 `chunk_vectors_<dim>` 表与 HNSW 索引，未装时自动退回应用层余弦；换模型只重嵌入不重切文本 |
+| 模型层 | `ai_client.py` 三套独立配置 | `AI_EMBED_* / AI_CHAT_* / AI_RERANK_*` 各自选供应商；支持 `mock / openai-compatible / ollama`，真实调用失败可回退 mock；HTTP 仅用标准库 |
+| 权限与工具层 | `permissions.py` + `tools.py` | 数据源级可见性（public/restricted + `data_source_acl`）；工具注册表（search_chunks/get_chunk/list_projects/reindex_project）统一权限校验并写 `tool_audit_logs`；数据源凭据用 `APP_SECRET_KEY` 加密存储 |
+
+**大文档结构（几十万页）**
+
+| 表/机制 | 作用 |
+| :--- | :--- |
+| `document_pages` | 每个解析单元（PDF 页 / PPT 幻灯片 / 文本章节）一行，记录哈希与状态（OK/EMPTY/OCR_NEEDED/FAILED）；单页失败不拖垮整份文档 |
+| `index_jobs` | 持久化任务队列：`kind=ingest/embed`、`cursor`（unit_index/chunk_index）、`progress`、`attempts`、心跳；进程重启或 worker 崩溃后按游标续跑，多 worker 用 `FOR UPDATE SKIP LOCKED` 抢占 |
+| 流式解析 | PDF 逐页（优先 PyMuPDF，无则 pypdf）、DOCX 用 XML `iterparse` 流式、PPTX 逐幻灯片 XML、文本按行流式；不整份读入内存 |
+| 流式扫描 | 扫描阶段流式算 sha256、只读文件头做预览；压缩包按条目流式展开，嵌套 zip 限 2 层 |
+| 流式上传 | 网页上传流式落盘；单文件 >16MB 自动走分片上传（init → PUT chunk → complete），上限默认 2GB，可配 `UPLOAD_MAX_BYTES` |
+| 进度字段 | `files.pages_total/pages_done/chunks_count/ocr_needed/parse_engine`，项目详情与数据源页可见 |
+
+**新增/变更接口**
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| GET/POST | `/api/sources` | 数据源列表 / 新建（管理员） |
+| PATCH/DELETE | `/api/sources/{id}` | 修改 / 删除（有文件时改为停用） |
+| POST | `/api/sources/{id}/test` | 连通性测试 |
+| GET | `/api/sources/{id}/groups` | 预览扫描分组 |
+| POST | `/api/sources/{id}/scan` | 扫描并生成待审批次（替代旧 `/api/nas/scan`，旧路由保留兼容） |
+| GET/PUT | `/api/sources/{id}/acl` | 受限数据源授权（管理员） |
+| POST | `/api/files/upload/init`、`PUT .../chunk/{index}`、`POST .../complete` | 大文件分片上传 |
+| GET | `/api/system/status` | 模型配置、向量库模式、任务队列概况 |
+| POST | `/api/system/reembed` | 换 embedding 模型后批量重嵌入（管理员） |
+| GET | `/api/tools`、`POST /api/tools/{name}/run` | 工具列表与调用（权限校验 + 审计） |
+
+**新增配置分组**：`AI_EMBED_*`、`AI_CHAT_*`、`AI_RERANK_*`、`VECTOR_*`、`INDEX_*`、`UPLOAD_MAX_BYTES`、`TEMP_ROOT`、`DB_POOL_*`、`APP_SECRET_KEY`；旧 `AI_PROVIDER` 仍作为三套模型的默认回退。
+
+**迁移**：已有库执行 `db/migrations/002_architecture_upgrade.sql`（幂等），旧 `web_upload/nas_scan` 记录自动归属内置数据源并回填 `locator`。

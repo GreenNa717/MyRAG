@@ -15,13 +15,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-import numpy as np
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_client import ai_client
 from app.core.config import settings
 from app.models.entities import DocumentChunk, FileAsset, Project
+from app.services.vector_store import vector_store
 
 # 只在这些状态的项目里检索：待审核批次不参与问答
 SEARCHABLE_PROJECT_STATUS = ("draft", "archived")
@@ -37,6 +37,8 @@ class SearchFilters:
     year: int | None = None
     project_ids: list[str] = field(default_factory=list)
     doc_types: list[str] = field(default_factory=list)
+    # 当前用户可见的数据源 id 列表；None 表示不限制，空列表表示无可见数据
+    source_ids: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -97,6 +99,17 @@ def _apply_filters(stmt: Select, filters: SearchFilters) -> Select:
         stmt = stmt.where(Project.id.in_(filters.project_ids))
     if filters.doc_types:
         stmt = stmt.where(DocumentChunk.doc_type.in_(filters.doc_types))
+    if filters.source_ids is not None:
+        if not filters.source_ids:
+            stmt = stmt.where(false())
+        else:
+            # 旧数据 source_id 为空时按公开处理，迁移后会全部回填
+            stmt = stmt.where(
+                or_(
+                    FileAsset.source_id.in_([str(x) for x in filters.source_ids]),
+                    FileAsset.source_id.is_(None),
+                )
+            )
     return stmt
 
 
@@ -196,38 +209,31 @@ async def keyword_search(
 async def vector_search(
     session: AsyncSession, query: str, filters: SearchFilters, limit: int
 ) -> list[RetrievalHit]:
-    """向量通道：取候选后在本机做余弦计算。
+    """向量通道：把检索委托给 VectorStore。
 
-    本地未安装 pgvector，因此用 real[] 存储向量并在应用层计算；
-    装好 pgvector 后执行 db/migrations/001_vector_upgrade.sql，
-    即可把这里替换成数据库侧 HNSW 查询而不影响上层逻辑。
+    * pgvector 可用时：数据库侧 HNSW 近似检索，SQL 完成过滤与排序；
+    * 没有 pgvector 时：自动退回应用层余弦计算，功能可用但规模受限；
+    * 向量按模型隔离，换 embedding 模型后旧向量不会被误用。
     """
-    stmt = _base_select()
-    stmt = _apply_filters(stmt, filters).limit(VECTOR_CANDIDATE_LIMIT)
-    rows = (await session.execute(stmt)).all()
-    if not rows:
+    query_vec = (await ai_client.embed([query]))[0]
+    scored = await vector_store.search(session, query_vec, filters, limit)
+    if not scored:
         return []
 
-    query_vec = np.asarray((await ai_client.embed([query]))[0], dtype=np.float32)
-    q_norm = float(np.linalg.norm(query_vec)) or 1.0
+    # 按返回顺序回表取完整元数据
+    ids = [chunk_id for chunk_id, _ in scored]
+    stmt = _base_select().where(DocumentChunk.id.in_(ids))
+    rows = (await session.execute(stmt)).all()
+    by_id = {str(row.id): row for row in rows}
 
     hits: list[RetrievalHit] = []
-    for row in rows:
-        vec = row.embedding or []
-        if not vec:
-            continue
-        arr = np.asarray(vec, dtype=np.float32)
-        if arr.shape[0] != query_vec.shape[0]:
-            continue  # 维度不一致（换过 embedding 模型）时跳过，防止静默错配
-        denom = (float(np.linalg.norm(arr)) or 1.0) * q_norm
-        sim = float(np.dot(arr, query_vec) / denom)
-        if sim <= 0:
+    for chunk_id, score in scored:
+        row = by_id.get(chunk_id)
+        if row is None:
             continue
         hit = _row_to_hit(row)
-        hit.score = sim
+        hit.score = float(score)
         hits.append(hit)
-
-    hits.sort(key=lambda h: h.score, reverse=True)
     return hits[:limit]
 
 

@@ -11,15 +11,15 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
-from app.core.db import AsyncSessionLocal, get_session
+from app.core.db import get_session
 from app.models.entities import FileAsset, Project, ProjectMember, ReviewTask, UploadBatch, User
-from app.services.ingest import ingest_project
+from app.services.ingest import enqueue_project_ingest
 from app.services.review import summarize_suggestion
 
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
@@ -142,7 +142,6 @@ async def get_review(
 async def approve_review(
     review_id: uuid.UUID,
     body: ApproveRequest,
-    background: BackgroundTasks,
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
@@ -215,16 +214,18 @@ async def approve_review(
         batch.status = "approved"
         batch.updated_at = datetime.now(UTC)
 
+    # 4) 入队索引任务：由后台 worker 逐页流式处理，接口立即返回
+    # 先 flush，让上面设置的 project_id / index_status 对后续查询可见
+    await session.flush()
+    queued = await enqueue_project_ingest(session, project.id)
     await session.commit()
-
-    # 4) 异步切分与向量化：接口不等待，前端轮询索引状态即可
-    background.add_task(ingest_project, AsyncSessionLocal, str(project.id))
 
     return {
         "project_id": str(project.id),
         "project_name": project.name,
         "approved_count": len(approved),
         "skipped_count": len(files) - len(approved),
+        "queued": queued,
     }
 
 

@@ -17,12 +17,17 @@ import type {
   Citation,
   CompareResult,
   DashboardSummary,
+  DataSource,
   ProjectCard,
   ProjectDetail,
   ReviewDetail,
   ReviewSummary,
+  SourceScanResult,
+  SourceTestResult,
   StoredMessage,
   StrategyPlan,
+  SystemStatus,
+  ToolInfo,
   User,
 } from "./types";
 
@@ -125,6 +130,7 @@ export interface ChatFilters {
   year?: number | null;
   project_ids?: string[];
   doc_types?: string[];
+  source_ids?: string[] | null;
 }
 
 /** 问答入参。 */
@@ -364,9 +370,73 @@ export interface ScanResult {
   message: string;
 }
 
-/** 触发 NAS 增量扫描（管理员）。 */
+/** 触发 NAS 增量扫描（管理员，旧入口）。 */
 export function scanNas(): Promise<ScanResult> {
   return sendJson<ScanResult>("/api/nas/scan", "POST");
+}
+
+/* ------------------------------ 数据源管理 ------------------------------ */
+
+/** 数据源列表（管理员看全部，成员看可读源）。 */
+export function listSources(): Promise<DataSource[]> {
+  return request<DataSource[]>("/api/sources");
+}
+
+/** 新建数据源入参。 */
+export interface SourcePayload {
+  name?: string;
+  kind?: "local" | "s3" | "database";
+  config?: Record<string, unknown>;
+  visibility?: "public" | "restricted";
+  group_strategy?: "top_dir" | "single";
+  enabled?: boolean;
+}
+
+/** 新建数据源（管理员）。 */
+export function createSource(payload: SourcePayload): Promise<DataSource> {
+  return sendJson<DataSource>("/api/sources", "POST", payload);
+}
+
+/** 修改数据源。 */
+export function updateSource(sourceId: string, payload: SourcePayload): Promise<DataSource> {
+  return sendJson<DataSource>(`/api/sources/${sourceId}`, "PATCH", payload);
+}
+
+/** 删除/停用数据源。 */
+export function deleteSource(sourceId: string): Promise<{ status: string; message: string }> {
+  return sendJson(`/api/sources/${sourceId}`, "DELETE");
+}
+
+/** 测试数据源连通性。 */
+export function testSource(sourceId: string): Promise<SourceTestResult> {
+  return sendJson<SourceTestResult>(`/api/sources/${sourceId}/test`, "POST");
+}
+
+/** 列出数据源分组。 */
+export function listSourceGroups(sourceId: string): Promise<Array<{ key: string; name: string }>> {
+  return request(`/api/sources/${sourceId}/groups`);
+}
+
+/** 扫描数据源生成待审批次。 */
+export function scanSource(sourceId: string): Promise<SourceScanResult> {
+  return sendJson<SourceScanResult>(`/api/sources/${sourceId}/scan`, "POST");
+}
+
+/* ------------------------------ 系统状态与工具 ------------------------------ */
+
+/** 当前模型、向量库与任务队列概况。 */
+export function fetchSystemStatus(): Promise<SystemStatus> {
+  return request<SystemStatus>("/api/system/status");
+}
+
+/** 为缺少当前模型向量的分块重新排队嵌入（管理员）。 */
+export function reembedAll(): Promise<{ queued_files: number; model: string; message: string }> {
+  return sendJson("/api/system/reembed", "POST");
+}
+
+/** 当前用户可用工具列表。 */
+export function listTools(): Promise<ToolInfo[]> {
+  return request<ToolInfo[]>("/api/tools");
 }
 
 /* ------------------------------ 网页投递 ------------------------------ */
@@ -390,6 +460,49 @@ export function uploadFiles(files: File[], note: string): Promise<UploadResult> 
   files.forEach((file) => form.append("files", file));
   form.append("note", note);
   return request<UploadResult>("/api/files/upload", { method: "POST", body: form });
+}
+
+/**
+ * 单文件分片上传（支撑数 GB 大文档）。
+ *
+ * 流程：init 拿 upload_id → 逐片 PUT → complete 合并并生成审核单。
+ * onProgress 回调已上传字节数与总字节数，供弹窗展示进度。
+ */
+export async function uploadFileChunked(
+  file: File,
+  note: string,
+  onProgress?: (uploaded: number, total: number) => void,
+): Promise<UploadResult> {
+  const init = await sendJson<{ upload_id: string; chunk_size: number }>(
+    "/api/files/upload/init",
+    "POST",
+    { file_name: file.name, file_size: file.size, note },
+  );
+  const chunkSize = init.chunk_size;
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+  const token = getToken();
+  let uploaded = 0;
+  for (let index = 0; index < totalChunks; index += 1) {
+    const blob = file.slice(index * chunkSize, Math.min((index + 1) * chunkSize, file.size));
+    const response = await fetch(`${API_BASE}/api/files/upload/${init.upload_id}/chunk/${index}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: blob,
+    });
+    if (!response.ok) {
+      throw new ApiError(await readError(response), response.status);
+    }
+    uploaded += blob.size;
+    onProgress?.(uploaded, file.size);
+  }
+  return sendJson<UploadResult>(
+    `/api/files/upload/${init.upload_id}/complete`,
+    "POST",
+    { total_chunks: totalChunks },
+  );
 }
 
 /* ------------------------------ 成员管理 ------------------------------ */

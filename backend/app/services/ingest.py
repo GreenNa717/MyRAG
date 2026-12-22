@@ -1,40 +1,58 @@
-"""入库与向量化：把已批准的文件切成分块并写入检索表。
+"""索引任务：流式解析、页级检查点、批量向量化与可恢复 worker。
 
-双轨切分（M2）：
-  * 源码 → `code_splitter.split_code`，tree-sitter 按函数/类切，保留行号与符号名；
-  * 文档 → `parsers.parse_document`，PDF 按页、Word 按章节、PPT 按幻灯片，
-    保留页码与章节标题；
-  * 其他纯文本（.md / .txt / .tex …）→ 按 Markdown 标题与长度累积切分。
-
-所有分块都会在正文前拼接「项目 / 文件 / 符号或页码」上下文头，这是检索命中的关键；
-引用弹窗依赖 start_line / end_line / page_num 三个字段来定位原文。
+针对几十万页的大文档，核心约束：
+  * 不把整份文件读进内存：解析器逐页/逐单元产出，文件通过数据源适配器落地临时路径；
+  * 页级检查点：每处理 N 个单元提交一次游标，进程崩溃或重启后从断点继续；
+  * 单页失败不拖垮整份文档：解析单元自带状态（EMPTY / OCR_NEEDED / FAILED）；
+  * 向量化按批提交，与分块、游标在同一事务里落库，避免半成品；
+  * 向量按模型隔离，换 embedding 模型只重嵌入、不重切文本。
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
-import zipfile
+import hashlib
+import logging
+import os
+import socket
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import and_, delete, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_client import ai_client
 from app.core.config import settings
-from app.models.entities import DocumentChunk, FileAsset, Project
-from app.services.classify import decode_text
-from app.services.code_splitter import split_code
-from app.services.parsers import DocumentParseError, parse_document
+from app.core.db import AsyncSessionLocal
+from app.models.entities import (
+    ChunkEmbedding,
+    DataSource,
+    DocumentChunk,
+    DocumentPage,
+    FileAsset,
+    IndexJob,
+    Project,
+)
+from app.services.parsers import (
+    DocumentParseError,
+    DocumentUnit,
+    count_units,
+    iter_units,
+)
+from app.services.sources.registry import get_adapter
+from app.services.vector_store import vector_store
 
-# 纯文本切分的单块目标字符数与重叠字符数（与 nas.md 8.2 一致）
+logger = logging.getLogger("myrag.ingest")
+
+# 纯文本切分的单块目标字符数（与 nas.md 8.2 一致）
 CHUNK_TARGET = 700
 CHUNK_OVERLAP = 60
-# 单次送入向量化的文本条数
-EMBED_BATCH = 16
-# 纯文本切分时用于识别章节标题的正则
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+# 工作进程标识，写入 index_jobs.worker_id，便于排查任务被谁抢走
+_WORKER_ID = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
 
 @dataclass(slots=True)
@@ -45,281 +63,735 @@ class ChunkDraft:
     symbol: str | None = None
     start_line: int | None = None
     end_line: int | None = None
-    page_num: int | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    section_path: str | None = None
+    chunk_level: str = "page"
 
 
-def resolve_source_path(file: FileAsset) -> Path:
-    """按文件来源还原它在磁盘上的位置。"""
-    root = settings.nas_root_path if file.source_type == "nas_scan" else settings.upload_root_path
-    return (root / file.relative_path).resolve()
+# ---------------------------------------------------------------------------
+# 任务入队
+# ---------------------------------------------------------------------------
 
-
-async def read_file_bytes(file: FileAsset) -> bytes | None:
-    """读取文件原始字节（异步包装，避免大文件阻塞事件循环）。
-
-    三种情况：
-      1. 来自压缩包 —— 回到包内按条目名读取；
-      2. NAS 扫描 —— 从 NAS 只读目录读；
-      3. 网页投递 —— 从上传暂存区读。
-    """
-    if file.origin_archive:
-        return await asyncio.to_thread(_read_bytes_from_archive, file)
-    path = resolve_source_path(file)
-    if not path.exists():
-        return None
-    return await asyncio.to_thread(path.read_bytes)
-
-
-def _read_bytes_from_archive(file: FileAsset) -> bytes | None:
-    """从原始 zip 包中取出某个条目的字节流。"""
-    root = settings.upload_root_path if file.source_type == "web_upload" else settings.nas_root_path
-    archive_path = (root / file.origin_archive).resolve()
-    if not archive_path.exists():
-        return None
-    member = file.relative_path
-    if file.origin_archive and member.startswith(file.origin_archive + "/"):
-        member = member[len(file.origin_archive) + 1 :]
-    try:
-        with zipfile.ZipFile(archive_path) as zf:
-            with zf.open(member) as fh:
-                return fh.read()
-    except (KeyError, zipfile.BadZipFile, OSError):
-        return None
-
-
-def _build_header(
-    project: Project,
-    file: FileAsset,
-    *,
-    symbol: str | None = None,
-    start_line: int | None = None,
-    end_line: int | None = None,
-    page_num: int | None = None,
-) -> str:
-    """构造分块上下文头。检索命中后，用户第一眼看到的就是这几行。"""
-    if file.doc_type == "code":
-        loc = f"L{start_line}-L{end_line}" if start_line and end_line else "全文"
-        symbol_line = f"[符号] {symbol}" if symbol else "[符号] 文件片段"
-        return (
-            f"[项目] {project.name}\n"
-            f"[文件] {file.relative_path} ({loc})\n"
-            f"{symbol_line}\n"
-            + "-" * 40
+async def enqueue_ingest(session: AsyncSession, file: FileAsset) -> IndexJob:
+    """为一个文件创建入库任务；已有待处理/运行中任务时直接返回它。"""
+    existing = (
+        await session.execute(
+            select(IndexJob).where(
+                IndexJob.file_id == file.id,
+                IndexJob.kind == "ingest",
+                IndexJob.status.in_(("pending", "running")),
+            )
         )
-
-    page = f" (第{page_num}页)" if page_num else ""
-    section = f"[章节] {symbol}" if symbol else "[章节] 正文"
-    return (
-        f"[项目] {project.name}\n"
-        f"[文档] {file.file_name}{page}\n"
-        f"{section}\n"
-        + "-" * 40
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    job = IndexJob(
+        file_id=file.id,
+        project_id=file.project_id,
+        kind="ingest",
+        status="pending",
+        max_attempts=settings.index_job_max_attempts,
     )
+    session.add(job)
+    await session.flush()
+    return job
 
 
-def _split_plain_text(text: str) -> list[ChunkDraft]:
-    """纯文本切分：按行累积到目标长度，优先在 Markdown 标题处断开。
+async def enqueue_project_ingest(session: AsyncSession, project_id: str | uuid.UUID) -> int:
+    """把项目下 PENDING / FAILED 的文件重新排队，返回排队数量。"""
+    try:
+        pid = project_id if isinstance(project_id, uuid.UUID) else uuid.UUID(str(project_id))
+    except ValueError:
+        return 0
+    files = (
+        await session.execute(
+            select(FileAsset).where(
+                FileAsset.project_id == pid,
+                FileAsset.is_deleted.is_(False),
+                FileAsset.index_status.in_(("PENDING", "FAILED")),
+            )
+        )
+    ).scalars().all()
+    for file in files:
+        file.index_status = "PENDING"
+        file.error_msg = None
+        await enqueue_ingest(session, file)
+    return len(files)
 
-    用于 .md / .txt / .tex 这类没有分页信息、也不需要二进制解析的文档。
-    """
-    lines = text.splitlines()
+
+async def enqueue_embed(session: AsyncSession, file: FileAsset) -> IndexJob | None:
+    """为文件创建重嵌入任务；已有活跃任务时跳过。"""
+    existing = (
+        await session.execute(
+            select(IndexJob).where(
+                IndexJob.file_id == file.id,
+                IndexJob.kind == "embed",
+                IndexJob.status.in_(("pending", "running")),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    job = IndexJob(
+        file_id=file.id,
+        project_id=file.project_id,
+        kind="embed",
+        status="pending",
+        max_attempts=settings.index_job_max_attempts,
+    )
+    session.add(job)
+    await session.flush()
+    return job
+
+
+async def enqueue_reembed_all(session: AsyncSession) -> int:
+    """为所有缺少当前模型向量的文件排队重嵌入，返回涉及文件数。"""
+    model = settings.embedding_model_key
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT c.file_id
+                FROM document_chunks c
+                LEFT JOIN chunk_embeddings e
+                  ON e.chunk_id = c.id AND e.model = :model
+                WHERE e.chunk_id IS NULL
+                """
+            ),
+            {"model": model},
+        )
+    ).scalars().all()
+    count = 0
+    for file_id in rows:
+        file = await session.get(FileAsset, file_id)
+        if file is None or file.is_deleted:
+            continue
+        await enqueue_embed(session, file)
+        count += 1
+    return count
+
+
+# ---------------------------------------------------------------------------
+# 分块与上下文头
+# ---------------------------------------------------------------------------
+
+def _sha256_text(text_value: str) -> str:
+    return hashlib.sha256(text_value.encode("utf-8")).hexdigest()
+
+
+def _split_unit_drafts(unit: DocumentUnit) -> list[ChunkDraft]:
+    """把一个解析单元切成检索分块；保留页码、行号与章节信息。"""
+    if unit.chunk_level == "function":
+        return [
+            ChunkDraft(
+                text=unit.text,
+                symbol=unit.section,
+                start_line=unit.line_start,
+                end_line=unit.line_end,
+                page_start=unit.page_no,
+                page_end=unit.page_no,
+                section_path=unit.section,
+                chunk_level="function",
+            )
+        ]
+
+    lines = unit.text.splitlines()
     if not lines:
         return []
 
     drafts: list[ChunkDraft] = []
     buffer: list[str] = []
-    buffer_start = 1
     buffer_len = 0
+    start_idx = 0
 
-    def flush(end_line: int) -> None:
+    def flush(end_idx: int) -> None:
         nonlocal buffer, buffer_len
-        if not buffer:
-            return
         body = "\n".join(buffer).strip()
         if body:
+            start_line = (unit.line_start + start_idx) if unit.line_start else None
+            end_line = (unit.line_start + end_idx) if unit.line_start else None
             drafts.append(
                 ChunkDraft(
                     text=body,
-                    symbol=_detect_heading(body),
-                    start_line=buffer_start,
+                    symbol=unit.section,
+                    start_line=start_line,
                     end_line=end_line,
+                    page_start=unit.page_no,
+                    page_end=unit.page_no,
+                    section_path=unit.section,
+                    chunk_level=unit.chunk_level,
                 )
             )
-        # 保留尾部若干行做重叠
-        keep: list[str] = []
-        keep_len = 0
-        for line in reversed(buffer):
-            keep.insert(0, line)
-            keep_len += len(line) + 1
-            if keep_len >= CHUNK_OVERLAP:
-                break
-        buffer = keep
-        buffer_len = keep_len
+        buffer = []
+        buffer_len = 0
 
-    for index, line in enumerate(lines, start=1):
-        is_boundary = bool(_HEADING_RE.match(line)) and buffer_len > CHUNK_TARGET * 0.6
-        if is_boundary:
-            flush(index - 1)
-            buffer_start = index
+    for idx, line in enumerate(lines):
+        # 单行超长（例如 PDF 无换行的大段文字）：直接按字符硬切
+        if len(line) > CHUNK_TARGET * 2:
+            flush(idx - 1)
+            for pos in range(0, len(line), CHUNK_TARGET):
+                body = line[pos : pos + CHUNK_TARGET].strip()
+                if body:
+                    start_line = (unit.line_start + idx) if unit.line_start else None
+                    drafts.append(
+                        ChunkDraft(
+                            text=body,
+                            symbol=unit.section,
+                            start_line=start_line,
+                            end_line=start_line,
+                            page_start=unit.page_no,
+                            page_end=unit.page_no,
+                            section_path=unit.section,
+                            chunk_level=unit.chunk_level,
+                        )
+                    )
+            start_idx = idx + 1
+            continue
 
-        if not buffer:
-            buffer_start = index
+        if buffer_len and buffer_len + len(line) + 1 > CHUNK_TARGET:
+            flush(idx - 1)
+            start_idx = idx
         buffer.append(line)
         buffer_len += len(line) + 1
 
-        if buffer_len >= CHUNK_TARGET:
-            flush(index)
-
-    flush(len(lines))
+    flush(len(lines) - 1)
     return drafts
 
 
-def _detect_heading(text: str) -> str | None:
-    """给纯文本片段打章节标签：取片段里第一个 Markdown 标题。"""
-    for line in text.splitlines():
-        match = _HEADING_RE.match(line)
-        if match:
-            return match.group(2).strip()[:120]
-    return None
-
-
-async def _build_drafts(file: FileAsset, raw: bytes) -> list[ChunkDraft]:
-    """按文件类型选择切分策略，产出切片草稿。
-
-    源码优先走语法树，文档优先走格式解析，其余按纯文本处理。
-    解析失败抛 DocumentParseError，由调用方标记 FAILED。
-    """
+def _build_header(project: Project, file: FileAsset, draft: ChunkDraft) -> str:
+    """构造分块上下文头。检索命中后，用户第一眼看到的就是这几行。"""
     if file.doc_type == "code":
-        source = decode_text(raw)
-        blocks = await asyncio.to_thread(split_code, source, file.language)
-        return [
-            ChunkDraft(
-                text=block.text,
-                symbol=block.symbol,
-                start_line=block.start_line,
-                end_line=block.end_line,
-            )
-            for block in blocks
-        ]
+        loc = (
+            f"L{draft.start_line}-L{draft.end_line}"
+            if draft.start_line and draft.end_line
+            else "全文"
+        )
+        symbol = draft.symbol or "文件片段"
+        return (
+            f"[项目] {project.name}\n"
+            f"[文件] {file.relative_path} ({loc})\n"
+            f"[符号] {symbol}\n"
+            + "-" * 40
+        )
 
-    # 文档类：先尝试结构化解析（PDF / docx / pptx）
-    parsed = await asyncio.to_thread(parse_document, file.file_name, raw)
-    if parsed is not None:
-        return [
-            ChunkDraft(text=block.text, symbol=block.section, page_num=block.page_num)
-            for block in parsed
-        ]
+    page = ""
+    if draft.page_start:
+        if draft.page_end and draft.page_end != draft.page_start:
+            page = f" (第{draft.page_start}-{draft.page_end}页)"
+        else:
+            page = f" (第{draft.page_start}页)"
+    section = draft.section_path or draft.symbol
+    section_line = f"[章节] {section}" if section else "[章节] 正文"
+    return (
+        f"[项目] {project.name}\n"
+        f"[文档] {file.file_name}{page}\n"
+        f"{section_line}\n"
+        + "-" * 40
+    )
 
-    # 纯文本：解码后按标题与长度切
-    return await asyncio.to_thread(_split_plain_text, decode_text(raw))
+
+# ---------------------------------------------------------------------------
+# 数据源定位与文件落地
+# ---------------------------------------------------------------------------
+
+async def _adapter_for_file(session: AsyncSession, file: FileAsset):
+    """取文件所属数据源的适配器；兼容没有 source_id 的旧记录。"""
+    if file.source_id:
+        source = await session.get(DataSource, file.source_id)
+        if source is None:
+            raise RuntimeError("文件所属数据源不存在")
+        return await get_adapter(source)
+    # 兼容旧数据：按 source_type 构造临时本地适配器
+    from app.services.sources.local import LocalAdapter, UploadAdapter
+
+    if file.source_type == "web_upload":
+        return UploadAdapter({"root": str(settings.upload_root_path)})
+    return LocalAdapter({"root": str(settings.nas_root)})
 
 
-async def ingest_file(session: AsyncSession, file: FileAsset, project: Project) -> int:
-    """对单个文件做切分 + 向量化 + 入库，返回写入的分块数。
+def _locator_for_file(file: FileAsset) -> dict[str, Any]:
+    """取文件定位；旧记录用 relative_path 回退。"""
+    locator = file.locator or {}
+    if locator:
+        return locator
+    return {"path": file.relative_path}
 
-    失败时把文件标为 FAILED 并记录原因，不抛异常，避免拖垮整批任务。
-    """
-    raw = await read_file_bytes(file)
-    if raw is None:
-        file.index_status = "FAILED"
-        file.error_msg = "无法读取文件内容（路径不存在或压缩包条目缺失）"
-        return 0
-    if not raw:
-        file.index_status = "FAILED"
-        file.error_msg = "文件为空"
-        return 0
 
-    try:
-        drafts = await _build_drafts(file, raw)
-    except DocumentParseError as exc:
-        file.index_status = "FAILED"
-        file.error_msg = str(exc)[:500]
-        return 0
+# ---------------------------------------------------------------------------
+# 入库任务执行
+# ---------------------------------------------------------------------------
 
-    if not drafts:
-        file.index_status = "FAILED"
-        file.error_msg = "文件里没有可切分的内容"
-        return 0
+async def _delete_file_chunks(session: AsyncSession, file_id: uuid.UUID, min_index: int | None = None) -> None:
+    """删除文件的分块（级联删除向量与页记录）。"""
+    stmt = delete(DocumentChunk).where(DocumentChunk.file_id == file_id)
+    if min_index is not None:
+        stmt = stmt.where(DocumentChunk.chunk_index >= min_index)
+    await session.execute(stmt)
 
-    payloads = [
-        _build_header(
-            project,
-            file,
-            symbol=draft.symbol,
+
+async def _flush_chunks(
+    session: AsyncSession,
+    file: FileAsset,
+    project: Project,
+    pending: list[tuple[ChunkDraft, str, str]],
+    next_chunk_index: int,
+) -> int:
+    """把一批分块送去向量化并写入数据库，返回新的 chunk_index。"""
+    if not pending:
+        return next_chunk_index
+    payloads = [item[1] for item in pending]
+    vectors = await ai_client.embed(payloads)
+
+    chunks: list[DocumentChunk] = []
+    for offset, (draft, payload, content_hash) in enumerate(pending):
+        chunk = DocumentChunk(
+            id=uuid.uuid4(),
+            project_id=project.id,
+            file_id=file.id,
+            chunk_index=next_chunk_index + offset,
+            doc_type=file.doc_type,
+            language=file.language,
+            symbol_name=draft.symbol,
             start_line=draft.start_line,
             end_line=draft.end_line,
-            page_num=draft.page_num,
+            page_num=draft.page_start,
+            page_start=draft.page_start,
+            page_end=draft.page_end,
+            section_path=draft.section_path,
+            chunk_level=draft.chunk_level,
+            content_hash=content_hash,
+            char_count=len(payload),
+            content=payload,
+            embedding=[],
         )
-        + "\n"
-        + draft.text
-        for draft in drafts
-    ]
+        chunks.append(chunk)
+    session.add_all(chunks)
+    await session.flush()
 
-    # 重新入库前先清掉旧分块，保证同一文件不会留下重复结果
-    await session.execute(delete(DocumentChunk).where(DocumentChunk.file_id == file.id))
+    await vector_store.upsert(
+        session,
+        [{"chunk_id": chunk.id, "vector": vector} for chunk, vector in zip(chunks, vectors, strict=False)],
+    )
+    return next_chunk_index + len(chunks)
 
-    vectors: list[list[float]] = []
-    for i in range(0, len(payloads), EMBED_BATCH):
-        vectors.extend(await ai_client.embed(payloads[i : i + EMBED_BATCH]))
 
-    for idx, (draft, content, vector) in enumerate(
-        zip(drafts, payloads, vectors, strict=False)
-    ):
-        session.add(
-            DocumentChunk(
-                project_id=project.id,
-                file_id=file.id,
-                chunk_index=idx,
-                doc_type=file.doc_type,
-                language=file.language,
-                symbol_name=draft.symbol,
-                start_line=draft.start_line,
-                end_line=draft.end_line,
-                page_num=draft.page_num,
-                content=content,
-                embedding=vector,
+async def _checkpoint(
+    session: AsyncSession,
+    job: IndexJob,
+    file: FileAsset,
+    cursor: dict[str, Any],
+    progress: dict[str, Any],
+) -> None:
+    """提交检查点：游标、进度、文件计数在同一事务里落库。"""
+    now = datetime.now(UTC)
+    job.cursor = cursor
+    job.progress = progress
+    job.heartbeat_at = now
+    job.updated_at = now
+    file.pages_done = int(progress.get("units_done") or 0)
+    file.chunks_count = int(cursor.get("chunk_index") or 0)
+    await session.commit()
+
+
+async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
+    """执行一个入库任务，支持断点续跑。"""
+    file = await session.get(FileAsset, job.file_id)
+    if file is None or file.is_deleted:
+        job.status = "canceled"
+        job.finished_at = datetime.now(UTC)
+        await session.commit()
+        return
+    project = await session.get(Project, file.project_id or job.project_id)
+    if project is None:
+        raise RuntimeError("文件所属项目不存在")
+
+    cursor = dict(job.cursor or {})
+    progress = dict(job.progress or {})
+    unit_cursor = int(cursor.get("unit_index") or 1)
+    chunk_cursor = int(cursor.get("chunk_index") or 0)
+    resuming = bool(cursor)
+
+    # 1) 初始化或回滚未提交的半成品
+    if not resuming:
+        await _delete_file_chunks(session, file.id)
+        await session.execute(delete(DocumentPage).where(DocumentPage.file_id == file.id))
+        file.pages_done = 0
+        file.chunks_count = 0
+        file.ocr_needed = 0
+        progress = {"units_done": 0, "units_total": 0, "failed_units": 0, "ocr_units": 0}
+    else:
+        # 从检查点重做：删除游标之后的分块与页记录，保证幂等
+        await _delete_file_chunks(session, file.id, min_index=chunk_cursor)
+        await session.execute(
+            delete(DocumentPage).where(
+                DocumentPage.file_id == file.id, DocumentPage.unit_no >= unit_cursor
             )
         )
+        file.pages_done = max(0, unit_cursor - 1)
+        file.chunks_count = chunk_cursor
+        progress["units_done"] = max(0, unit_cursor - 1)
 
-    file.index_status = "READY"
+    file.index_status = "PARSING"
     file.error_msg = None
-    file.content_metrics = {
-        **(file.content_metrics or {}),
-        "bytes": len(raw),
-        "chunks": len(payloads),
-    }
-    return len(payloads)
+    job.worker_id = _WORKER_ID
+    job.heartbeat_at = datetime.now(UTC)
+    await session.commit()
 
+    # 2) 把文件落地到本地临时路径（S3/数据库会下载或导出，本地直接返回路径）
+    adapter = await _adapter_for_file(session, file)
+    materialized = None
+    try:
+        materialized = await adapter.materialize(_locator_for_file(file))
+        path: Path = materialized.path
 
-async def ingest_project(session_factory: async_sessionmaker[AsyncSession], project_id: str) -> int:
-    """对某个项目下所有待处理文件执行入库。
+        total_units = await asyncio.to_thread(count_units, file.file_name, path)
+        if total_units:
+            file.pages_total = total_units
+            progress["units_total"] = total_units
+            await session.commit()
 
-    用独立会话运行，供 FastAPI BackgroundTasks 调用，互不干扰请求事务。
-    """
-    total = 0
-    async with session_factory() as session:
-        project = await session.get(Project, project_id)
-        if project is None:
-            return 0
+        iterator = iter_units(
+            file.file_name,
+            path,
+            language=file.language,
+            doc_type=file.doc_type,
+            start_index=unit_cursor,
+            max_units=settings.index_max_units_per_file or 0,
+        )
 
-        rows = (
-            await session.execute(
-                select(FileAsset).where(
-                    FileAsset.project_id == project.id,
-                    FileAsset.is_deleted.is_(False),
-                    FileAsset.index_status.in_(("PENDING", "FAILED")),
+        pending: list[tuple[ChunkDraft, str, str]] = []
+        next_chunk_index = chunk_cursor
+        processed_units = max(0, unit_cursor - 1)
+        failed_units = int(progress.get("failed_units") or 0)
+        ocr_units = int(progress.get("ocr_units") or 0)
+        last_unit_index = processed_units
+        batch_counter = 0
+
+        try:
+            while True:
+                unit = await asyncio.to_thread(next, iterator, None)
+                if unit is None:
+                    break
+
+                last_unit_index = unit.index
+                processed_units = unit.index
+                page_status = unit.status if unit.status != "OK" else "OK"
+                page_row = DocumentPage(
+                    file_id=file.id,
+                    unit_no=unit.index,
+                    page_no=unit.page_no,
+                    char_count=len(unit.text or ""),
+                    content_hash=_sha256_text(unit.text or "") if unit.text else None,
+                    status=page_status,
+                    error_msg=unit.error,
                 )
-            )
-        ).scalars().all()
+                session.add(page_row)
 
-        for file in rows:
-            file.index_status = "PARSING"
-            await session.commit()
+                if unit.status != "OK" or not (unit.text or "").strip():
+                    if unit.status == "OCR_NEEDED":
+                        ocr_units += 1
+                    elif unit.status == "FAILED":
+                        failed_units += 1
+                else:
+                    drafts = _split_unit_drafts(unit)
+                    for draft in drafts:
+                        header = _build_header(project, file, draft)
+                        payload = f"{header}\n{draft.text}"
+                        pending.append((draft, payload, _sha256_text(payload)))
+                    if len(pending) >= settings.index_embed_batch:
+                        next_chunk_index = await _flush_chunks(
+                            session, file, project, pending, next_chunk_index
+                        )
+                        pending = []
+
+                batch_counter += 1
+                if batch_counter >= max(1, settings.index_page_batch):
+                    next_chunk_index = await _flush_chunks(
+                        session, file, project, pending, next_chunk_index
+                    )
+                    pending = []
+                    progress.update(
+                        {
+                            "units_done": processed_units,
+                            "failed_units": failed_units,
+                            "ocr_units": ocr_units,
+                        }
+                    )
+                    await _checkpoint(
+                        session,
+                        job,
+                        file,
+                        {"unit_index": unit.index + 1, "chunk_index": next_chunk_index},
+                        progress,
+                    )
+                    batch_counter = 0
+        finally:
             try:
-                total += await ingest_file(session, file, project)
-            except Exception as exc:  # 单文件失败不影响其余文件
-                file.index_status = "FAILED"
-                file.error_msg = f"入库失败：{exc}"[:500]
-            await session.commit()
+                iterator.close()
+            except Exception:
+                pass
 
-    return total
+        # 3) 收尾：刷出剩余分块，更新最终状态
+        next_chunk_index = await _flush_chunks(
+            session, file, project, pending, next_chunk_index
+        )
+        file.pages_total = file.pages_total or last_unit_index
+        file.pages_done = last_unit_index
+        file.chunks_count = next_chunk_index
+        file.ocr_needed = ocr_units
+        file.parse_engine = _engine_name(file)
+
+        if next_chunk_index == 0:
+            file.index_status = "FAILED"
+            file.error_msg = "没有可索引的文字（可能是扫描件或空文档）"
+            job.status = "failed"
+            job.error = file.error_msg
+        else:
+            file.index_status = "READY"
+            warnings = []
+            if failed_units:
+                warnings.append(f"{failed_units} 个解析单元失败")
+            if ocr_units:
+                warnings.append(f"{ocr_units} 页疑似扫描件未提取文字")
+            file.error_msg = "；".join(warnings)[:500] if warnings else None
+            job.status = "done"
+
+        job.finished_at = datetime.now(UTC)
+        progress.update(
+            {
+                "units_done": last_unit_index,
+                "failed_units": failed_units,
+                "ocr_units": ocr_units,
+                "chunks_done": next_chunk_index,
+            }
+        )
+        job.progress = progress
+        job.cursor = {"unit_index": last_unit_index + 1, "chunk_index": next_chunk_index}
+        job.updated_at = datetime.now(UTC)
+        await session.commit()
+    finally:
+        if materialized is not None and materialized.cleanup:
+            try:
+                materialized.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _engine_name(file: FileAsset) -> str:
+    """记录解析引擎，方便排查大文档性能问题。"""
+    ext = (file.file_ext or "").lower()
+    if ext == ".pdf":
+        try:
+            import fitz  # type: ignore  # noqa: F401
+
+            return "pymupdf"
+        except ImportError:
+            return "pypdf"
+    if ext == ".docx":
+        return "docx-stream"
+    if ext == ".pptx":
+        return "pptx-stream"
+    if file.doc_type == "code":
+        return "tree-sitter"
+    return "text-stream"
+
+
+async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
+    """重嵌入任务：只为缺少当前模型向量的分块补向量，不重切文本。"""
+    file = await session.get(FileAsset, job.file_id)
+    if file is None or file.is_deleted:
+        job.status = "canceled"
+        job.finished_at = datetime.now(UTC)
+        await session.commit()
+        return
+
+    model = settings.embedding_model_key
+    cursor = dict(job.cursor or {})
+    last_index = int(cursor.get("last_chunk_index") or -1)
+    total_done = int((job.progress or {}).get("embeddings_done") or 0)
+    batch_size = max(1, settings.index_embed_batch)
+
+    while True:
+        stmt = (
+            select(DocumentChunk)
+            .outerjoin(
+                ChunkEmbedding,
+                and_(
+                    ChunkEmbedding.chunk_id == DocumentChunk.id,
+                    ChunkEmbedding.model == model,
+                ),
+            )
+            .where(
+                DocumentChunk.file_id == file.id,
+                ChunkEmbedding.chunk_id.is_(None),
+                DocumentChunk.chunk_index > last_index,
+            )
+            .order_by(DocumentChunk.chunk_index)
+            .limit(batch_size)
+        )
+        chunks = (await session.execute(stmt)).scalars().all()
+        if not chunks:
+            break
+        vectors = await ai_client.embed([chunk.content for chunk in chunks])
+        await vector_store.upsert(
+            session,
+            [
+                {"chunk_id": chunk.id, "vector": vector}
+                for chunk, vector in zip(chunks, vectors, strict=False)
+            ],
+            model=model,
+            dim=settings.ai_embed_dim,
+        )
+        last_index = chunks[-1].chunk_index
+        total_done += len(chunks)
+        job.cursor = {"last_chunk_index": last_index}
+        job.progress = {"embeddings_done": total_done}
+        job.heartbeat_at = datetime.now(UTC)
+        job.updated_at = datetime.now(UTC)
+        await session.commit()
+
+    job.status = "done"
+    job.finished_at = datetime.now(UTC)
+    job.updated_at = datetime.now(UTC)
+    await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# 任务失败处理与 worker 循环
+# ---------------------------------------------------------------------------
+
+async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: bool) -> None:
+    """任务失败：未超过重试次数则回到 pending 并保留游标，否则标记 failed。"""
+    job.error = error[:1000]
+    job.updated_at = datetime.now(UTC)
+    can_retry = retry and job.attempts < job.max_attempts
+    if can_retry:
+        job.status = "pending"
+        job.worker_id = None
+        job.heartbeat_at = None
+        file = await session.get(FileAsset, job.file_id)
+        if file is not None:
+            file.index_status = "PENDING"
+    else:
+        job.status = "failed"
+        job.finished_at = datetime.now(UTC)
+        file = await session.get(FileAsset, job.file_id)
+        if file is not None:
+            file.index_status = "FAILED"
+            file.error_msg = error[:500]
+    await session.commit()
+
+
+async def claim_job(session: AsyncSession) -> uuid.UUID | None:
+    """抢占一个待处理任务；同时回收心跳超时的僵尸任务。"""
+    cutoff = datetime.now(UTC) - timedelta(
+        seconds=max(settings.index_heartbeat_seconds * 2, 30)
+    )
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE index_jobs
+                SET status = 'running',
+                    worker_id = :worker,
+                    heartbeat_at = NOW(),
+                    started_at = COALESCE(started_at, NOW()),
+                    attempts = attempts + 1,
+                    updated_at = NOW(),
+                    error = NULL
+                WHERE id = (
+                    SELECT id FROM index_jobs
+                    WHERE status = 'pending'
+                       OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < :cutoff))
+                    ORDER BY created_at
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                RETURNING id
+                """
+            ),
+            {"worker": _WORKER_ID, "cutoff": cutoff},
+        )
+    ).first()
+    await session.commit()
+    return row.id if row else None
+
+
+async def run_job(job_id: uuid.UUID) -> None:
+    """执行单个任务并处理异常与重试。"""
+    async with AsyncSessionLocal() as session:
+        job = await session.get(IndexJob, job_id)
+        if job is None:
+            return
+        try:
+            if job.kind == "embed":
+                await _run_embed_job(session, job)
+            else:
+                await _run_ingest_job(session, job)
+        except DocumentParseError as exc:
+            await _fail_job(session, job, str(exc), retry=False)
+        except Exception as exc:
+            logger.exception("索引任务 %s 失败", job_id)
+            await _fail_job(session, job, f"索引失败：{exc}", retry=True)
+
+
+_worker_tasks: list[asyncio.Task] = []
+_stop_event: asyncio.Event | None = None
+
+
+async def _worker_loop(stop_event: asyncio.Event) -> None:
+    """后台 worker 主循环：抢任务、执行、空闲轮询。"""
+    while not stop_event.is_set():
+        try:
+            async with AsyncSessionLocal() as session:
+                job_id = await claim_job(session)
+            if job_id is not None:
+                await run_job(job_id)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("worker 循环异常")
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(), timeout=max(0.2, settings.index_worker_poll_seconds)
+            )
+        except asyncio.TimeoutError:
+            pass
+
+
+async def start_workers() -> None:
+    """启动后台索引 worker（随应用生命周期）。"""
+    global _stop_event
+    if not settings.index_worker_enabled or _worker_tasks:
+        return
+    _stop_event = asyncio.Event()
+    for _ in range(max(1, settings.index_worker_concurrency)):
+        _worker_tasks.append(asyncio.create_task(_worker_loop(_stop_event)))
+
+
+async def stop_workers() -> None:
+    """停止后台 worker，等待正在执行的任务安全退出。"""
+    global _stop_event
+    if _stop_event is not None:
+        _stop_event.set()
+    for task in _worker_tasks:
+        task.cancel()
+    if _worker_tasks:
+        await asyncio.gather(*_worker_tasks, return_exceptions=True)
+    _worker_tasks.clear()
+    _stop_event = None
+
+
+async def process_pending_jobs(max_jobs: int = 10) -> int:
+    """测试/脚本用：同步消费当前待处理任务，返回处理数量。"""
+    processed = 0
+    while processed < max_jobs:
+        async with AsyncSessionLocal() as session:
+            job_id = await claim_job(session)
+        if job_id is None:
+            break
+        await run_job(job_id)
+        processed += 1
+    return processed

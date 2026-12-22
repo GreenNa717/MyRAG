@@ -1,31 +1,46 @@
 """AI 能力统一出入口。
 
 设计原则（对应「禁止硬编码模型」铁律）：
-  * 业务层只依赖本模块暴露的 `ai_client`，不关心背后是 mock 还是云端 API。
-  * 供应商以注册表形式挂在 PROVIDERS 上，接入新模型只需新增一个实现类并注册，
-    不改动任何业务代码。
+  * 业务层只依赖本模块暴露的 `ai_client`，不关心背后是 mock、云端 API 还是本地 Ollama。
+  * embed / chat / rerank 三套配置完全独立，可以混搭（例如向量用本地 Ollama，
+    对话用云端 DeepSeek，重排不配置走轻量词面打分）。
+  * 供应商以注册表形式挂在 PROVIDERS 上，接入新模型只需新增一个实现类并注册。
 
-当前实现：`MockAIClient`
-  * embed   —— 字符级特征哈希向量。相同文本必然得到相同向量，且有字面重叠的
-                文本余弦相似度天然更高，因此混合检索在 mock 阶段也能跑出可解释的结果。
-  * rerank  —— 查询词与文档的加权词面重合度，输出 0~1 分数。
-  * chat    —— 模板化中文回答，引用传入的上下文片段，按字符流式产出。
-  * ocr     —— M1 未使用，返回空串占位。
+当前实现：
+  * MockAIClient           —— 零依赖确定性实现，离线可跑通全链路；
+  * OpenAICompatibleClient —— 标准 /v1/embeddings、/v1/chat/completions、/v1/rerank，
+                              覆盖 OpenAI、DeepSeek、通义、vLLM、TEI、Ollama 等；
+  * OllamaClient           —— 复用 OpenAI 兼容协议，默认指向本机 11434。
+
+HTTP 调用只使用标准库（urllib + 线程 + 队列），不额外引入网络依赖。
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import math
 import re
+import threading
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator, Iterable, Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.core.config import settings
 
+logger = logging.getLogger("myrag.ai")
+
 # 中文按字、英文按词切分，用于 mock 的词面重合度计算
 _TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*|\d+|[\u4e00-\u9fff]")
+# 流式响应结束哨兵
+_SENTINEL = object()
+
+
+class AIError(RuntimeError):
+    """AI 调用失败。message 面向日志与运维，不直接暴露密钥。"""
 
 
 class AIClient(Protocol):
@@ -44,7 +59,7 @@ class AIClient(Protocol):
         ...
 
     async def ocr(self, path: str) -> str:
-        """对图片或扫描件做文字识别，M1 阶段不启用。"""
+        """对图片或扫描件做文字识别，未配置时返回空串。"""
         ...
 
 
@@ -64,7 +79,6 @@ def _feature_hash_vector(text: str, dim: int) -> list[float]:
     vec = [0.0] * dim
     tokens = _tokenize(text)
     if not tokens:
-        # 空文本给一个稳定的非零向量，避免全零向量在余弦计算里除零
         vec[0] = 1.0
         return vec
 
@@ -91,6 +105,24 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=False))
 
 
+def _lexical_rerank(query: str, documents: Sequence[str]) -> list[float]:
+    """轻量词面重排：查询词覆盖率 + 精确子串奖励。"""
+    q_tokens = set(_tokenize(query))
+    if not q_tokens:
+        return [0.0 for _ in documents]
+
+    scores: list[float] = []
+    for doc in documents:
+        d_tokens = set(_tokenize(doc))
+        if not d_tokens:
+            scores.append(0.0)
+            continue
+        hit = len(q_tokens & d_tokens) / len(q_tokens)
+        bonus = 0.15 if query.strip() and query.strip() in doc else 0.0
+        scores.append(min(1.0, hit + bonus))
+    return scores
+
+
 class MockAIClient:
     """零依赖的确定性实现，用于本地开发与演示。"""
 
@@ -104,25 +136,7 @@ class MockAIClient:
         )
 
     async def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
-        return await asyncio.to_thread(self._rerank_sync, query, documents)
-
-    def _rerank_sync(self, query: str, documents: Sequence[str]) -> list[float]:
-        """按「查询词在文档中的覆盖率」打分，长文档不做长度惩罚。"""
-        q_tokens = set(_tokenize(query))
-        if not q_tokens:
-            return [0.0 for _ in documents]
-
-        scores: list[float] = []
-        for doc in documents:
-            d_tokens = set(_tokenize(doc))
-            if not d_tokens:
-                scores.append(0.0)
-                continue
-            hit = len(q_tokens & d_tokens) / len(q_tokens)
-            # 额外奖励连续词组的出现，让函数名/章节名这类精确命中排在前面
-            bonus = 0.15 if query.strip() and query.strip() in doc else 0.0
-            scores.append(min(1.0, hit + bonus))
-        return scores
+        return await asyncio.to_thread(_lexical_rerank, query, documents)
 
     async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
         answer = self._compose_answer(messages)
@@ -141,8 +155,6 @@ class MockAIClient:
 
         question = _extract_section(user_text, "【用户问题】") or user_text.strip()
         context = _extract_section(user_text, "【检索资料】")
-        # 上下文由 join_documents 按「[n] 片段」逐行编号；
-        # 只数行首编号，避免片段正文里的方括号被误当成引用条目。
         citation_count = len(re.findall(r"(?m)^\[\d+\] ", context)) if context else 0
 
         if not question:
@@ -175,25 +187,373 @@ def _extract_section(text: str, marker: str) -> str:
     return rest.strip()
 
 
-# 供应商注册表：键为 settings.ai_provider 的取值，值为工厂函数。
-# 接入真实模型时在这里加一行，业务层无需改动。
+class OpenAICompatibleClient:
+    """OpenAI 兼容协议客户端。
+
+    base_url 应包含版本前缀，例如：
+      * OpenAI / DeepSeek / 通义：https://api.xxx.com/v1
+      * Ollama：http://127.0.0.1:11434/v1
+      * TEI：http://127.0.0.1:8080/v1
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        model: str = "",
+        timeout: int = 120,
+        dim: int = 1024,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        provider_name: str = "openai-compatible",
+    ) -> None:
+        self.base_url = (base_url or "").rstrip("/")
+        self.api_key = api_key or ""
+        self.model = model or ""
+        self.timeout = timeout or 120
+        self.dim = dim or 1024
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.provider_name = provider_name
+
+    def _headers(self) -> dict[str, str]:
+        """构造请求头；未配置 Key 时仍允许本地服务（如 Ollama）调用。"""
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _url(self, path: str) -> str:
+        if not self.base_url:
+            raise AIError(f"{self.provider_name} 未配置 base_url")
+        return f"{self.base_url}/{path.lstrip('/')}"
+
+    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """同步 POST JSON，放到线程里调用。"""
+        url = self._url(path)
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:500]
+            raise AIError(f"{self.provider_name} HTTP {exc.code}: {detail}") from exc
+        except Exception as exc:
+            raise AIError(f"{self.provider_name} 请求失败：{exc}") from exc
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        payload = {"model": self.model, "input": list(texts)}
+        data = await asyncio.to_thread(self._post_json, "embeddings", payload)
+        items = data.get("data") or []
+        if not items:
+            raise AIError(f"{self.provider_name} embedding 返回为空")
+        # 按 index 排序，保证与输入顺序一致
+        items = sorted(items, key=lambda item: item.get("index", 0))
+        vectors = [list(map(float, item.get("embedding") or [])) for item in items]
+        if len(vectors) != len(texts):
+            raise AIError(
+                f"{self.provider_name} embedding 返回数量不匹配：期望 {len(texts)}，实际 {len(vectors)}"
+            )
+        for vector in vectors:
+            if len(vector) != self.dim:
+                raise AIError(
+                    f"{self.provider_name} embedding 维度不匹配：配置 {self.dim}，实际 {len(vector)}"
+                )
+        return vectors
+
+    async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
+        """流式对话：标准库线程读取 SSE 行，通过队列转成异步迭代器。"""
+        payload = {
+            "model": self.model,
+            "messages": list(messages),
+            "stream": True,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        url = self._url("chat/completions")
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def worker() -> None:
+            try:
+                request = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=self._headers(),
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    for raw_line in response:
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = (choices[0].get("delta") or {}).get("content")
+                        if delta:
+                            loop.call_soon_threadsafe(queue.put_nowait, delta)
+            except Exception as exc:  # 把异常交回事件循环
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, _SENTINEL)
+
+        threading.Thread(target=worker, daemon=True).start()
+        while True:
+            item = await queue.get()
+            if item is _SENTINEL:
+                break
+            if isinstance(item, Exception):
+                raise AIError(f"{self.provider_name} 对话失败：{item}")
+            yield item
+
+    async def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
+        """调用 /rerank；服务不支持时退回轻量词面打分。"""
+        if not documents:
+            return []
+        if not self.model:
+            return await asyncio.to_thread(_lexical_rerank, query, documents)
+        payload = {"model": self.model, "query": query, "documents": list(documents)}
+        try:
+            data = await asyncio.to_thread(self._post_json, "rerank", payload)
+            results = data.get("results") or data.get("data") or []
+            if not results:
+                return await asyncio.to_thread(_lexical_rerank, query, documents)
+            scores = [0.0] * len(documents)
+            for item in results:
+                index = int(item.get("index", 0))
+                if 0 <= index < len(scores):
+                    scores[index] = float(
+                        item.get("relevance_score", item.get("score", 0.0))
+                    )
+            return scores
+        except AIError:
+            return await asyncio.to_thread(_lexical_rerank, query, documents)
+
+    async def ocr(self, path: str) -> str:
+        return ""
+
+
+class OllamaClient(OpenAICompatibleClient):
+    """Ollama 客户端：复用 OpenAI 兼容端点，默认指向本机 11434。"""
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("base_url", "http://127.0.0.1:11434/v1")
+        kwargs.setdefault("provider_name", "ollama")
+        super().__init__(**kwargs)
+
+
+class AIService:
+    """把三套模型能力组合成一个门面，供业务层调用。
+
+    * 每个能力独立选供应商；
+    * 任一真实模型调用失败时，若开启 fallback，则退回 mock，保证链路不中断；
+    * describe() 给管理页展示当前配置，不包含密钥。
+    """
+
+    def __init__(
+        self,
+        *,
+        embed_client: AIClient,
+        chat_client: AIClient,
+        rerank_client: AIClient,
+        fallback_client: AIClient,
+        fallback_enabled: bool,
+    ) -> None:
+        self._embed_client = embed_client
+        self._chat_client = chat_client
+        self._rerank_client = rerank_client
+        self._fallback_client = fallback_client
+        self._fallback_enabled = fallback_enabled
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        try:
+            return await self._embed_client.embed(texts)
+        except Exception as exc:
+            if not self._fallback_enabled:
+                raise
+            logger.warning("embedding 调用失败，已回退 mock：%s", exc)
+            return await self._fallback_client.embed(texts)
+
+    async def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
+        try:
+            return await self._rerank_client.rerank(query, documents)
+        except Exception as exc:
+            if not self._fallback_enabled:
+                raise
+            logger.warning("rerank 调用失败，已回退词面打分：%s", exc)
+            return await self._fallback_client.rerank(query, documents)
+
+    async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
+        """流式对话；若真实模型在首个 token 前失败，可退回 mock 完整回答。"""
+        try:
+            stream = self._chat_client.chat(messages)
+            try:
+                first = await stream.__anext__()
+            except StopAsyncIteration:
+                return
+            yield first
+            async for chunk in stream:
+                yield chunk
+        except Exception as exc:
+            if not self._fallback_enabled:
+                raise
+            logger.warning("对话模型调用失败，已回退 mock：%s", exc)
+            async for chunk in self._fallback_client.chat(messages):
+                yield chunk
+
+    async def ocr(self, path: str) -> str:
+        try:
+            return await self._embed_client.ocr(path)
+        except Exception:
+            return ""
+
+    def describe(self) -> dict[str, Any]:
+        """当前生效的模型配置摘要（不含密钥），供管理页与健康检查展示。"""
+        return {
+            "embed": {
+                "provider": settings.ai_embed_provider_resolved,
+                "model": settings.ai_embed_model
+                or ("mock-hash" if settings.ai_embed_provider_resolved == "mock" else ""),
+                "dim": settings.ai_embed_dim,
+                "model_key": settings.embedding_model_key,
+            },
+            "chat": {
+                "provider": settings.ai_chat_provider_resolved,
+                "model": settings.ai_chat_model or "",
+            },
+            "rerank": {
+                "provider": settings.ai_rerank_provider_resolved,
+                "model": settings.ai_rerank_model or "",
+            },
+            "fallback_to_mock": self._fallback_enabled,
+        }
+
+
+def _build_client(
+    *,
+    purpose: str,
+    provider: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout: int,
+    dim: int = 1024,
+    temperature: float = 0.2,
+    max_tokens: int = 2048,
+) -> AIClient:
+    """按供应商名构造单个能力的客户端。"""
+    name = (provider or "mock").strip()
+    if name == "mock":
+        return MockAIClient(dim=dim)
+    if name in {"openai-compatible", "openai", "ollama"}:
+        if not base_url and name == "ollama":
+            base_url = "http://127.0.0.1:11434/v1"
+        if not base_url:
+            raise RuntimeError(f"{purpose} 模型配置了 {name} 但缺少 BASE_URL")
+        cls = OllamaClient if name == "ollama" else OpenAICompatibleClient
+        return cls(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            timeout=timeout,
+            dim=dim,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            provider_name=name,
+        )
+    raise RuntimeError(
+        f"未注册的 AI 供应商：{name}（{purpose}）。当前可用：mock / openai-compatible / ollama"
+    )
+
+
+def build_ai_service() -> AIService:
+    """按配置组装三套能力；配置不完整时直接报错，避免静默退化。"""
+    embed_provider = settings.ai_embed_provider_resolved
+    chat_provider = settings.ai_chat_provider_resolved
+    rerank_provider = settings.ai_rerank_provider_resolved
+
+    embed_client = _build_client(
+        purpose="embedding",
+        provider=embed_provider,
+        base_url=settings.ai_embed_base_url,
+        api_key=settings.ai_embed_api_key,
+        model=settings.ai_embed_model,
+        timeout=settings.ai_embed_timeout,
+        dim=settings.ai_embed_dim,
+    )
+    chat_client = _build_client(
+        purpose="chat",
+        provider=chat_provider,
+        base_url=settings.ai_chat_base_url,
+        api_key=settings.ai_chat_api_key,
+        model=settings.ai_chat_model,
+        timeout=settings.ai_chat_timeout,
+        temperature=settings.ai_chat_temperature,
+        max_tokens=settings.ai_chat_max_tokens,
+    )
+    rerank_client = _build_client(
+        purpose="rerank",
+        provider=rerank_provider,
+        base_url=settings.ai_rerank_base_url,
+        api_key=settings.ai_rerank_api_key,
+        model=settings.ai_rerank_model,
+        timeout=settings.ai_rerank_timeout,
+    )
+    fallback = MockAIClient(dim=settings.ai_embed_dim)
+    return AIService(
+        embed_client=embed_client,
+        chat_client=chat_client,
+        rerank_client=rerank_client,
+        fallback_client=fallback,
+        fallback_enabled=settings.ai_fallback_to_mock,
+    )
+
+
+# 供应商注册表：保留给外部扩展与测试使用
 PROVIDERS: dict[str, object] = {
     "mock": MockAIClient,
+    "openai-compatible": OpenAICompatibleClient,
+    "openai": OpenAICompatibleClient,
+    "ollama": OllamaClient,
 }
 
 
 def build_client(provider: str | None = None) -> AIClient:
-    """按配置构造 AI 客户端；未注册的供应商名直接报错，避免静默退化成 mock。"""
+    """兼容旧调用：按单一供应商名构造客户端（仅支持 mock / OpenAI 兼容）。"""
     name = (provider or settings.ai_provider).strip()
-    factory = PROVIDERS.get(name)
-    if factory is None:
-        raise RuntimeError(
-            f"未注册的 AI 供应商：{name}。当前可用：{', '.join(PROVIDERS)}"
+    if name == "mock":
+        return MockAIClient()
+    if name in {"openai-compatible", "openai", "ollama"}:
+        return _build_client(
+            purpose="legacy",
+            provider=name,
+            base_url=settings.ai_chat_base_url,
+            api_key=settings.ai_chat_api_key,
+            model=settings.ai_chat_model,
+            timeout=settings.ai_chat_timeout,
         )
-    return factory()  # type: ignore[operator]
+    raise RuntimeError(
+        f"未注册的 AI 供应商：{name}。当前可用：{', '.join(PROVIDERS)}"
+    )
 
 
-ai_client: AIClient = build_client()
+ai_client: AIService = build_ai_service()
 
 
 def join_documents(docs: Iterable[str]) -> str:
