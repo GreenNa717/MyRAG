@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user, require_admin
 from app.core.ai_client import ai_client
 from app.core.db import get_session
-from app.models.entities import DataSource, IndexJob, User
+from app.models.entities import DataSource, IndexJob, ScanJob, User
 from app.services.ingest import enqueue_reembed_all
 from app.services.tools import list_tools, run_tool
 from app.services.vector_store import vector_store
@@ -36,6 +36,12 @@ async def system_status(
         )
     ).all()
     job_counts = {status_name: int(count) for status_name, count in job_rows}
+    scan_rows = (
+        await session.execute(
+            select(ScanJob.status, func.count(ScanJob.id)).group_by(ScanJob.status)
+        )
+    ).all()
+    scan_counts = {status_name: int(count) for status_name, count in scan_rows}
     source_count = (
         await session.execute(select(func.count(DataSource.id)))
     ).scalar_one()
@@ -47,6 +53,12 @@ async def system_status(
             "running": job_counts.get("running", 0),
             "done": job_counts.get("done", 0),
             "failed": job_counts.get("failed", 0),
+        },
+        "scan_jobs": {
+            "pending": scan_counts.get("pending", 0),
+            "running": scan_counts.get("running", 0),
+            "done": scan_counts.get("done", 0),
+            "failed": scan_counts.get("failed", 0),
         },
         "sources": int(source_count),
     }

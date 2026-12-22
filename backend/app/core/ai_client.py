@@ -24,6 +24,7 @@ import logging
 import math
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Iterable, Sequence
@@ -37,6 +38,15 @@ logger = logging.getLogger("myrag.ai")
 _TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*|\d+|[\u4e00-\u9fff]")
 # 流式响应结束哨兵
 _SENTINEL = object()
+# 可重试的 HTTP 状态码：限流、超时与网关类瞬时错误
+_RETRYABLE_HTTP_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+def _retry_delay(attempt: int) -> float:
+    """指数退避秒数：base * 2^attempt，并受 ai_retry_max_seconds 封顶。"""
+    base = max(0.1, float(settings.ai_retry_base_seconds))
+    cap = max(base, float(settings.ai_retry_max_seconds))
+    return min(base * (2**attempt), cap)
 
 
 class AIError(RuntimeError):
@@ -230,22 +240,62 @@ class OpenAICompatibleClient:
         return f"{self.base_url}/{path.lstrip('/')}"
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """同步 POST JSON，放到线程里调用。"""
+        """同步 POST JSON，放到线程里调用；429/5xx 与网络错误按指数退避重试。"""
         url = self._url(path)
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")[:500]
-            raise AIError(f"{self.provider_name} HTTP {exc.code}: {detail}") from exc
-        except Exception as exc:
-            raise AIError(f"{self.provider_name} 请求失败：{exc}") from exc
+        body = json.dumps(payload).encode("utf-8")
+        max_retries = max(0, int(settings.ai_max_retries))
+        last_error: AIError | None = None
+
+        for attempt in range(max_retries + 1):
+            request = urllib.request.Request(
+                url,
+                data=body,
+                headers=self._headers(),
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")[:500]
+                last_error = AIError(f"{self.provider_name} HTTP {exc.code}: {detail}")
+                if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= max_retries:
+                    raise last_error from exc
+                delay = _retry_delay(attempt)
+                # 服务端给了 Retry-After 时优先尊重，但不低于本次退避时长
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if retry_after and str(retry_after).isdigit():
+                    delay = min(
+                        max(delay, float(retry_after)),
+                        max(delay, float(settings.ai_retry_max_seconds)),
+                    )
+                logger.warning(
+                    "%s HTTP %s，%.1fs 后重试（%s/%s）",
+                    self.provider_name,
+                    exc.code,
+                    delay,
+                    attempt + 1,
+                    max_retries,
+                )
+                time.sleep(delay)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = AIError(f"{self.provider_name} 请求失败：{exc}")
+                if attempt >= max_retries:
+                    raise last_error from exc
+                delay = _retry_delay(attempt)
+                logger.warning(
+                    "%s 网络异常，%.1fs 后重试（%s/%s）：%s",
+                    self.provider_name,
+                    delay,
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                )
+                time.sleep(delay)
+            except Exception as exc:
+                raise AIError(f"{self.provider_name} 请求失败：{exc}") from exc
+
+        raise last_error or AIError(f"{self.provider_name} 请求失败")
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
@@ -284,13 +334,52 @@ class OpenAICompatibleClient:
 
         def worker() -> None:
             try:
-                request = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=self._headers(),
-                    method="POST",
-                )
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.dumps(payload).encode("utf-8")
+                max_retries = max(0, int(settings.ai_max_retries))
+                response = None
+                # 首字节前允许重试；一旦开始流式输出就不再重连，避免重复回答
+                for attempt in range(max_retries + 1):
+                    request = urllib.request.Request(
+                        url,
+                        data=body,
+                        headers=self._headers(),
+                        method="POST",
+                    )
+                    try:
+                        response = urllib.request.urlopen(request, timeout=self.timeout)
+                        break
+                    except urllib.error.HTTPError as exc:
+                        detail = exc.read().decode("utf-8", errors="ignore")[:500]
+                        error = AIError(f"{self.provider_name} HTTP {exc.code}: {detail}")
+                        if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= max_retries:
+                            raise error from exc
+                        delay = _retry_delay(attempt)
+                        logger.warning(
+                            "%s 对话 HTTP %s，%.1fs 后重试（%s/%s）",
+                            self.provider_name,
+                            exc.code,
+                            delay,
+                            attempt + 1,
+                            max_retries,
+                        )
+                        time.sleep(delay)
+                    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                        if attempt >= max_retries:
+                            raise AIError(f"{self.provider_name} 对话失败：{exc}") from exc
+                        delay = _retry_delay(attempt)
+                        logger.warning(
+                            "%s 对话网络异常，%.1fs 后重试（%s/%s）：%s",
+                            self.provider_name,
+                            delay,
+                            attempt + 1,
+                            max_retries,
+                            exc,
+                        )
+                        time.sleep(delay)
+                if response is None:
+                    raise AIError(f"{self.provider_name} 对话失败：无响应")
+
+                with response:
                     for raw_line in response:
                         line = raw_line.decode("utf-8", errors="ignore").strip()
                         if not line or not line.startswith("data:"):
@@ -400,18 +489,14 @@ class AIService:
             return await self._fallback_client.rerank(query, documents)
 
     async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
-        """流式对话；若真实模型在首个 token 前失败，可退回 mock 完整回答。"""
+        """流式对话；仅在尚未产出任何内容时失败才退回 mock，避免拼接出重复回答。"""
+        emitted = False
         try:
-            stream = self._chat_client.chat(messages)
-            try:
-                first = await stream.__anext__()
-            except StopAsyncIteration:
-                return
-            yield first
-            async for chunk in stream:
+            async for chunk in self._chat_client.chat(messages):
+                emitted = True
                 yield chunk
         except Exception as exc:
-            if not self._fallback_enabled:
+            if emitted or not self._fallback_enabled:
                 raise
             logger.warning("对话模型调用失败，已回退 mock：%s", exc)
             async for chunk in self._fallback_client.chat(messages):

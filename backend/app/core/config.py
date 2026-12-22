@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     ai_chat_max_tokens: int = 2048
     ai_chat_timeout: int = 120
 
+    # 真实模型 HTTP 调用的重试策略：只对 429/5xx 与网络错误生效，指数退避
+    ai_max_retries: int = 3
+    ai_retry_base_seconds: float = 1.0
+    ai_retry_max_seconds: float = 30.0
+
     # 向量模型（embedding）
     ai_embed_provider: str = ""
     ai_embed_base_url: str = ""
@@ -113,6 +118,13 @@ class Settings(BaseSettings):
     index_page_batch: int = 16
     # 单次送入向量模型的文本条数
     index_embed_batch: int = 32
+    # 单次抢占最多处理的解析单元数：处理完主动让出队列并保留游标，
+    # 避免几十万页的大文档长期霸占 worker、饿死其他文件；0 表示不限制
+    index_units_per_claim: int = 200
+    # 重嵌入任务单次抢占最多处理的分块数，同样用于公平调度
+    index_embed_chunks_per_claim: int = 512
+    # 数据源扫描 worker 并发数（与索引 worker 共用 INDEX_WORKER_ENABLED 总开关）
+    scan_worker_concurrency: int = 1
     # 单文件最多处理多少个单元，0 表示不限制
     index_max_units_per_file: int = 0
     # 扫描件是否启用 OCR（关闭时仅标记 OCR_NEEDED）

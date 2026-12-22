@@ -9,21 +9,19 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
-from app.core.config import settings
 from app.core.db import get_session
 from app.core.secrets import encrypt_config, mask_config
 from app.models.entities import (
     DataSource,
     DataSourceAcl,
     FileAsset,
-    ReviewTask,
-    UploadBatch,
+    ScanJob,
     User,
 )
 from app.services.permissions import (
@@ -31,12 +29,15 @@ from app.services.permissions import (
     can_manage_source,
     can_scan_source,
 )
-from app.services.review import build_suggestion
+from app.services.scan_queue import (
+    enqueue_scan_job,
+    execute_scan,
+    scan_job_public,
+)
 from app.services.sources.base import SourceError
 from app.services.sources.registry import (
     get_adapter,
     get_source,
-    scan_source_type,
 )
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
@@ -110,7 +111,23 @@ async def list_sources(
             return []
         stmt = stmt.where(DataSource.id.in_([uuid.UUID(x) for x in allowed]))
     rows = (await session.execute(stmt)).scalars().all()
-    return [source_public(row) for row in rows]
+    # 附带每个数据源当前的活跃扫描任务，页面刷新后可继续显示进度
+    active_jobs: dict[str, dict] = {}
+    source_ids = [row.id for row in rows]
+    if source_ids:
+        job_rows = (
+            await session.execute(
+                select(ScanJob).where(
+                    ScanJob.source_id.in_(source_ids),
+                    ScanJob.status.in_(("pending", "running")),
+                )
+            )
+        ).scalars().all()
+        active_jobs = {str(job.source_id): scan_job_public(job) for job in job_rows}
+    return [
+        {**source_public(row), "active_scan_job": active_jobs.get(str(row.id))}
+        for row in rows
+    ]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -251,121 +268,25 @@ async def list_source_groups(
 async def scan_source_impl(
     session: AsyncSession, user: User, source: DataSource
 ) -> dict:
-    """执行数据源扫描：生成批次与审核单（幂等：同分组有待审单则跳过）。"""
-    adapter = await get_adapter(source)
+    """同步执行数据源扫描（旧接口/脚本兼容）；后台化走 enqueue_scan_job。"""
     try:
-        groups = await adapter.list_groups()
+        return await execute_scan(session, source, user.id)
     except SourceError as exc:
-        source.status = "error"
-        source.last_error = str(exc)[:500]
-        source.updated_at = datetime.now(UTC)
-        await session.commit()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-
-    if not groups:
-        source.last_scan_at = datetime.now(UTC)
-        source.status = "ready"
-        await session.commit()
-        return {"created": [], "message": "该数据源下没有可扫描的分组"}
-
-    pending_paths = set(
-        (
-            await session.execute(
-                select(UploadBatch.origin_path).where(
-                    UploadBatch.source_id == source.id,
-                    UploadBatch.status.in_(("pending", "reviewing")),
-                )
-            )
-        ).scalars().all()
-    )
-
-    created: list[dict] = []
-    source_type = scan_source_type(source.kind)
-    for group in groups:
-        origin = group.key or group.name
-        if origin in pending_paths:
-            continue
-        try:
-            files, issues = await adapter.scan_group(group)
-        except SourceError as exc:
-            source.status = "error"
-            source.last_error = str(exc)[:500]
-            await session.commit()
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-        if not files:
-            continue
-
-        batch = UploadBatch(
-            submitted_by=user.id,
-            source_type=source_type,
-            source_id=source.id,
-            origin_path=origin,
-            status="reviewing",
-            file_count=len(files),
-        )
-        session.add(batch)
-        await session.flush()
-
-        for item in files:
-            session.add(
-                FileAsset(
-                    batch_id=batch.id,
-                    source_type=source_type,
-                    source_id=source.id,
-                    locator=item.locator,
-                    relative_path=item.relative_path,
-                    file_name=item.file_name,
-                    file_ext=item.file_ext,
-                    doc_type=item.doc_type,
-                    language=item.language,
-                    sha256_hash=item.sha256,
-                    file_size=item.file_size,
-                    mtime=item.mtime,
-                    uploaded_by=user.id,
-                    index_status="PENDING",
-                    content_metrics=item.metrics,
-                    origin_archive=item.origin_archive,
-                )
-            )
-
-        suggestion = await build_suggestion(
-            session, scan_group=origin, files=files, issues=issues
-        )
-        review = ReviewTask(
-            batch_id=batch.id,
-            submitted_by=user.id,
-            ai_suggestion=suggestion,
-            status="pending",
-        )
-        session.add(review)
-        batch.status = "pending"
-        created.append(
-            {
-                "batch_id": str(batch.id),
-                "origin_path": origin,
-                "file_count": len(files),
-                "issue_count": len(issues),
-            }
-        )
-
-    source.last_scan_at = datetime.now(UTC)
-    source.status = "ready"
-    source.last_error = None
-    source.updated_at = datetime.now(UTC)
-    await session.commit()
-    return {
-        "created": created,
-        "message": f"生成 {len(created)} 条待审批次" if created else "没有新增待审批次",
-    }
 
 
 @router.post("/{source_id}/scan")
 async def scan_source(
     source_id: uuid.UUID,
+    async_mode: bool = Query(default=True, alias="async"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """触发数据源扫描。"""
+    """触发数据源扫描。
+
+    默认异步入队，HTTP 立即返回 job_id，由 worker 后台扫描并写进度；
+    传 ?async=false 可走同步模式（脚本或小目录调试用）。
+    """
     source = await get_source(session, source_id)
     if source is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "数据源不存在")
@@ -373,7 +294,65 @@ async def scan_source(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "数据源已停用")
     if not await can_scan_source(session, user, source):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权扫描该数据源")
-    return await scan_source_impl(session, user, source)
+
+    if not async_mode:
+        return await scan_source_impl(session, user, source)
+
+    job, created = await enqueue_scan_job(session, source, user.id)
+    return {
+        "job_id": str(job.id),
+        "status": job.status,
+        "progress": job.progress or {},
+        "created": [],
+        "message": "扫描任务已提交，后台处理中" if created else "该数据源已有扫描任务在进行",
+    }
+
+
+@router.get("/{source_id}/scan-jobs")
+async def list_source_scan_jobs(
+    source_id: uuid.UUID,
+    limit: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[dict]:
+    """查看某个数据源最近的扫描任务（含进度与结果）。"""
+    source = await get_source(session, source_id)
+    if source is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "数据源不存在")
+    if not (
+        await can_scan_source(session, user, source)
+        or await can_manage_source(session, user, source)
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该数据源的扫描任务")
+    rows = (
+        await session.execute(
+            select(ScanJob)
+            .where(ScanJob.source_id == source_id)
+            .order_by(ScanJob.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return [scan_job_public(job) for job in rows]
+
+
+@router.get("/scan-jobs/{job_id}")
+async def get_scan_job(
+    job_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """查询单个扫描任务状态，供前端轮询进度。"""
+    job = await session.get(ScanJob, job_id)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "扫描任务不存在")
+    if user.role != "admin" and job.created_by != user.id:
+        source = await session.get(DataSource, job.source_id)
+        if source is None or not (
+            await can_scan_source(session, user, source)
+            or await can_manage_source(session, user, source)
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该扫描任务")
+    return scan_job_public(job)
 
 
 @router.get("/{source_id}/acl")

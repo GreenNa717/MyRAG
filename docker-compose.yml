@@ -1,12 +1,45 @@
-# 竞赛团队 NAS 智能档案馆 —— 一键部署编排
+# 竞赛团队智能档案馆 —— 一键部署编排
 #
-# 三个容器：db（PostgreSQL + pgvector）、backend（FastAPI）、frontend（Next.js）。
-# NAS 以只读方式挂载进后端容器，业务代码只读不写，杜绝误删原始资料。
+# 四个容器：db（PostgreSQL + pgvector）、backend（FastAPI API）、worker（索引消费者）、
+# frontend（Next.js）。索引/解析/向量化放到独立 worker，几十万页大文档不会拖慢问答接口。
+# NAS 只是本地目录数据源的一种来源，不再强制挂载；需要时用 NAS_HOST_PATH 指定宿主机目录（只读）。
 #
 # 首次启动：
-#   1. 复制 .env.example 为 .env.docker 并修改密码与 NAS 路径
+#   1. 复制 .env.example 为 .env.docker 并修改密码（可选设置 NAS_HOST_PATH）
 #   2. docker compose up -d --build
 #   3. 浏览器打开 http://<宿主机IP>:3000
+
+# 后端与 worker 共享的环境变量，避免两处重复维护
+x-backend-env: &backend-env
+  # 容器内通过服务名访问数据库
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-myrag}:${POSTGRES_PASSWORD:-myrag_change_me}@db:5432/${POSTGRES_DB:-myrag}
+  JWT_SECRET: ${JWT_SECRET:-please-change-this-secret}
+  APP_SECRET_KEY: ${APP_SECRET_KEY:-please-change-this-app-secret}
+  # 本地归档根目录（可只读挂载云盘/U盘/NAS）与网页投递目录
+  NAS_ROOT: /data/nas_archive
+  UPLOAD_ROOT: /data/uploads
+  TEMP_ROOT: /data/tmp
+  AI_PROVIDER: ${AI_PROVIDER:-mock}
+  AI_CHAT_PROVIDER: ${AI_CHAT_PROVIDER:-}
+  AI_CHAT_BASE_URL: ${AI_CHAT_BASE_URL:-}
+  AI_CHAT_API_KEY: ${AI_CHAT_API_KEY:-}
+  AI_CHAT_MODEL: ${AI_CHAT_MODEL:-}
+  AI_EMBED_PROVIDER: ${AI_EMBED_PROVIDER:-}
+  AI_EMBED_BASE_URL: ${AI_EMBED_BASE_URL:-}
+  AI_EMBED_API_KEY: ${AI_EMBED_API_KEY:-}
+  AI_EMBED_MODEL: ${AI_EMBED_MODEL:-}
+  AI_EMBED_DIM: ${AI_EMBED_DIM:-1024}
+  AI_RERANK_PROVIDER: ${AI_RERANK_PROVIDER:-}
+  AI_RERANK_BASE_URL: ${AI_RERANK_BASE_URL:-}
+  AI_RERANK_API_KEY: ${AI_RERANK_API_KEY:-}
+  AI_RERANK_MODEL: ${AI_RERANK_MODEL:-}
+  VECTOR_BACKEND: ${VECTOR_BACKEND:-pg}
+  INDEX_PAGE_BATCH: ${INDEX_PAGE_BATCH:-16}
+  INDEX_EMBED_BATCH: ${INDEX_EMBED_BATCH:-32}
+  INDEX_UNITS_PER_CLAIM: ${INDEX_UNITS_PER_CLAIM:-200}
+  INDEX_EMBED_CHUNKS_PER_CLAIM: ${INDEX_EMBED_CHUNKS_PER_CLAIM:-512}
+  BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+  BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-admin123}
 
 services:
   db:
@@ -35,29 +68,38 @@ services:
       db:
         condition: service_healthy
     environment:
-      # 容器内通过服务名访问数据库
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-myrag}:${POSTGRES_PASSWORD:-myrag_change_me}@db:5432/${POSTGRES_DB:-myrag}
-      JWT_SECRET: ${JWT_SECRET:-please-change-this-secret}
-      # NAS 只读挂载点与网页投递目录
-      NAS_ROOT: /data/nas_archive
-      UPLOAD_ROOT: /data/uploads
-      AI_PROVIDER: ${AI_PROVIDER:-mock}
-      AI_CHAT_BASE_URL: ${AI_CHAT_BASE_URL:-}
-      AI_CHAT_API_KEY: ${AI_CHAT_API_KEY:-}
-      AI_CHAT_MODEL: ${AI_CHAT_MODEL:-}
-      AI_EMBED_BASE_URL: ${AI_EMBED_BASE_URL:-}
-      AI_EMBED_API_KEY: ${AI_EMBED_API_KEY:-}
-      AI_EMBED_MODEL: ${AI_EMBED_MODEL:-}
-      AI_EMBED_DIM: ${AI_EMBED_DIM:-1024}
-      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
-      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-admin123}
+      <<: *backend-env
+      # API 进程默认不消费索引队列，由独立 worker 服务负责；
+      # 单容器小部署可设 API_INDEX_WORKER_ENABLED=true 让 API 内嵌 worker。
+      INDEX_WORKER_ENABLED: ${API_INDEX_WORKER_ENABLED:-false}
     volumes:
-      # 宿主机上的 NAS 挂载点（只读）。Linux 上先 mount 到 /mnt/nas/competitions
+      # 宿主机上的归档目录（只读）。不挂 NAS 时用默认 ./mock_nas 即可
       - ${NAS_HOST_PATH:-./mock_nas}:/data/nas_archive:ro
-      # 网页投递暂存区，持久化保存
+      # 网页投递暂存区与临时目录，持久化保存并与 worker 共享
       - uploads_data:/data/uploads
+      - temp_data:/data/tmp
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *backend-env
+      INDEX_WORKER_ENABLED: "true"
+      INDEX_WORKER_CONCURRENCY: ${INDEX_WORKER_CONCURRENCY:-2}
+      INDEX_WORKER_POLL_SECONDS: ${INDEX_WORKER_POLL_SECONDS:-2}
+      SCAN_WORKER_CONCURRENCY: ${SCAN_WORKER_CONCURRENCY:-1}
+    command: ["python", "-m", "app.worker"]
+    volumes:
+      - ${NAS_HOST_PATH:-./mock_nas}:/data/nas_archive:ro
+      - uploads_data:/data/uploads
+      - temp_data:/data/tmp
 
   frontend:
     build:
@@ -75,3 +117,4 @@ services:
 volumes:
   db_data:
   uploads_data:
+  temp_data:

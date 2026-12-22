@@ -341,3 +341,31 @@ CREATE TABLE IF NOT EXISTS tool_audit_logs (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_tool_logs_user ON tool_audit_logs (user_id, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- 14. 数据源扫描任务队列
+--     大目录扫描改为后台执行：HTTP 入队即返回，worker 逐分组扫描并写进度；
+--     同一数据源同时只允许一个活跃扫描任务（部分唯一索引保证幂等）。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS scan_jobs (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id       UUID NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
+    created_by      UUID REFERENCES users(id) ON DELETE SET NULL,
+    status          VARCHAR(16) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','running','done','failed','canceled')),
+    progress        JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 已处理分组数/已扫文件数
+    result          JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 生成的待审批次摘要
+    attempts        INT   NOT NULL DEFAULT 0,
+    max_attempts    INT   NOT NULL DEFAULT 2,
+    worker_id       VARCHAR(64),
+    heartbeat_at    TIMESTAMPTZ,
+    error           TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at      TIMESTAMPTZ,
+    finished_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue  ON scan_jobs (status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_scan_jobs_source ON scan_jobs (source_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_jobs_active
+    ON scan_jobs (source_id) WHERE status IN ('pending','running');

@@ -32,6 +32,7 @@ from app.core.db import AsyncSessionLocal
 from app.core.security import hash_password
 from app.models.entities import User
 from app.services.ingest import start_workers, stop_workers
+from app.services.scan_queue import start_scan_workers, stop_scan_workers
 from app.services.sources.registry import dispose_all, ensure_builtin_sources
 from app.services.vector_store import vector_store
 
@@ -78,10 +79,12 @@ async def lifespan(_: FastAPI):
     """应用生命周期钩子。"""
     await _bootstrap()
     await start_workers()
+    await start_scan_workers()
     try:
         yield
     finally:
         await stop_workers()
+        await stop_scan_workers()
         await dispose_all()
 
 

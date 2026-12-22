@@ -394,6 +394,33 @@ async def _checkpoint(
     await session.commit()
 
 
+async def _yield_ingest_job(
+    session: AsyncSession,
+    job: IndexJob,
+    file: FileAsset,
+    cursor: dict[str, Any],
+    progress: dict[str, Any],
+) -> None:
+    """主动让出任务：保留断点与进度，归还本次抢占计数，等下一轮继续。
+
+    与失败重试的区别：不写 error、不算 attempts，只是把任务放回队列尾部，
+    让其他文件有机会被处理。claim_job 按 updated_at 排序实现轮转公平。
+    """
+    now = datetime.now(UTC)
+    job.cursor = cursor
+    job.progress = progress
+    job.status = "pending"
+    job.worker_id = None
+    job.heartbeat_at = None
+    # claim_job 抢任务时 attempts+1；主动让出不是失败，要把计数还回去
+    job.attempts = max(0, job.attempts - 1)
+    job.updated_at = now
+    file.pages_done = int(progress.get("units_done") or 0)
+    file.chunks_count = int(cursor.get("chunk_index") or 0)
+    file.index_status = "PENDING"
+    await session.commit()
+
+
 async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
     """执行一个入库任务，支持断点续跑。"""
     file = await session.get(FileAsset, job.file_id)
@@ -445,7 +472,10 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         materialized = await adapter.materialize(_locator_for_file(file))
         path: Path = materialized.path
 
-        total_units = await asyncio.to_thread(count_units, file.file_name, path)
+        # 断点续跑时复用已记录的总数，避免大文档每次让出后都重新统计
+        total_units = int(progress.get("units_total") or 0)
+        if not total_units:
+            total_units = await asyncio.to_thread(count_units, file.file_name, path)
         if total_units:
             file.pages_total = total_units
             progress["units_total"] = total_units
@@ -467,6 +497,9 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         ocr_units = int(progress.get("ocr_units") or 0)
         last_unit_index = processed_units
         batch_counter = 0
+        # 单次抢占处理的单元计数，达到上限后主动让出，避免大文档饿死其他文件
+        slice_units = 0
+        units_per_claim = max(0, int(settings.index_units_per_claim))
 
         try:
             while True:
@@ -476,6 +509,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
 
                 last_unit_index = unit.index
                 processed_units = unit.index
+                slice_units += 1
                 page_status = unit.status if unit.status != "OK" else "OK"
                 page_row = DocumentPage(
                     file_id=file.id,
@@ -526,6 +560,28 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                         progress,
                     )
                     batch_counter = 0
+
+                # 公平调度：达到单次上限后刷出剩余分块、落检查点并让出
+                if units_per_claim and slice_units >= units_per_claim:
+                    next_chunk_index = await _flush_chunks(
+                        session, file, project, pending, next_chunk_index
+                    )
+                    pending = []
+                    progress.update(
+                        {
+                            "units_done": processed_units,
+                            "failed_units": failed_units,
+                            "ocr_units": ocr_units,
+                        }
+                    )
+                    await _yield_ingest_job(
+                        session,
+                        job,
+                        file,
+                        {"unit_index": unit.index + 1, "chunk_index": next_chunk_index},
+                        progress,
+                    )
+                    return
         finally:
             try:
                 iterator.close()
@@ -611,6 +667,9 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     last_index = int(cursor.get("last_chunk_index") or -1)
     total_done = int((job.progress or {}).get("embeddings_done") or 0)
     batch_size = max(1, settings.index_embed_batch)
+    # 单次抢占最多处理的分块数，达到后主动让出，保证多文件轮转公平
+    chunks_per_claim = max(0, int(settings.index_embed_chunks_per_claim))
+    processed_in_claim = 0
 
     while True:
         stmt = (
@@ -645,11 +704,26 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
         )
         last_index = chunks[-1].chunk_index
         total_done += len(chunks)
+        processed_in_claim += len(chunks)
         job.cursor = {"last_chunk_index": last_index}
         job.progress = {"embeddings_done": total_done}
         job.heartbeat_at = datetime.now(UTC)
         job.updated_at = datetime.now(UTC)
         await session.commit()
+
+        if chunks_per_claim and processed_in_claim >= chunks_per_claim:
+            # 还有待嵌入分块时主动让出；没有剩余则直接走收尾
+            has_more = (
+                await session.execute(stmt.limit(1))
+            ).scalars().first()
+            if has_more is not None:
+                job.status = "pending"
+                job.worker_id = None
+                job.heartbeat_at = None
+                job.attempts = max(0, job.attempts - 1)
+                job.updated_at = datetime.now(UTC)
+                await session.commit()
+                return
 
     job.status = "done"
     job.finished_at = datetime.now(UTC)
@@ -705,7 +779,8 @@ async def claim_job(session: AsyncSession) -> uuid.UUID | None:
                     SELECT id FROM index_jobs
                     WHERE status = 'pending'
                        OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < :cutoff))
-                    ORDER BY created_at
+                    -- 按 updated_at 轮转：刚让出的任务排到队尾，保证多文件公平推进
+                    ORDER BY COALESCE(updated_at, created_at) ASC, created_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                 )

@@ -9,8 +9,10 @@
 
 | 场景 | 数据库 | 后端 | 前端 | 适用 |
 | :--- | :--- | :--- | :--- | :--- |
-| 本机开发 | 项目内独立 PostgreSQL 集群（端口 5433） | uvicorn 直跑 | `next start`（端口 3000） | 单人开发、演示 |
-| 团队服务器 | `pgvector/pgvector:pg17` 容器 | FastAPI 容器（8000） | Next.js 容器（3000） | 局域网长期使用 |
+| 本机开发 | 项目内独立 PostgreSQL 集群（端口 5433） | uvicorn 直跑（内嵌 worker） | `next start`（端口 3000） | 单人开发、演示 |
+| 团队服务器 | `pgvector/pgvector:pg17` 容器 | FastAPI 容器（8000）+ 独立 worker 容器 | Next.js 容器（3000） | 局域网长期使用 |
+
+后台任务（文档解析/向量化/数据源扫描）由持久化队列驱动：API 进程与独立 worker 进程通过 PostgreSQL `FOR UPDATE SKIP LOCKED` 安全抢占任务；同一份代码既可在本机由 API 内嵌运行（`INDEX_WORKER_ENABLED=true`），也可在容器里拆成独立 worker 服务（API 设 `INDEX_WORKER_ENABLED=false`）。
 
 默认 AI 供应商是 `mock`：不填任何 API Key 也能跑通扫描、解析、检索、流式问答全链路。
 接入真实模型按需配置 `AI_EMBED_*`、`AI_CHAT_*`、`AI_RERANK_*` 三组变量（各自可选 `mock / openai-compatible / ollama`），无需改代码；未单独配置时回退到 `AI_PROVIDER`。
@@ -63,9 +65,11 @@ npm start            # 生产模式，端口 3000
 
 ## 3. 团队服务器部署（Docker Compose）
 
-### 3.1 准备 NAS 挂载
+### 3.1 准备资料目录（NAS 可选）
 
-业务代码不实现 SMB/NFS 客户端，一律由宿主机把 NAS 挂成本地目录，再只读映射进容器：
+业务代码不实现 SMB/NFS 客户端，NAS 只是本地目录数据源的一种来源；也可以完全不用 NAS，直接使用服务器磁盘、U 盘挂载点、S3 或外部数据库。
+
+如果确实要挂 NAS，由宿主机把共享挂成本地目录，再只读映射进容器（不配置 `NAS_HOST_PATH` 时使用仓库内 `./mock_nas`）：
 
 ```bash
 # Debian / Ubuntu 示例：把 NAS 共享挂到 /mnt/nas/competitions
@@ -83,6 +87,8 @@ sudo mount -t cifs //192.168.1.10/competitions /mnt/nas/competitions \
 ```dotenv
 POSTGRES_PASSWORD=换成强密码
 JWT_SECRET=用 python -c "import secrets;print(secrets.token_urlsafe(48))" 生成
+APP_SECRET_KEY=用同样方法生成（数据源凭据加密密钥）
+# 可选：只有需要挂载 NAS 时才填写
 NAS_HOST_PATH=/mnt/nas/competitions
 NEXT_PUBLIC_API_BASE=http://192.168.1.100:8000
 BOOTSTRAP_ADMIN_PASSWORD=首次登录密码
@@ -96,8 +102,13 @@ BOOTSTRAP_ADMIN_PASSWORD=首次登录密码
 ```bash
 docker compose --env-file .env.docker up -d --build
 docker compose ps
-docker compose logs -f backend
+docker compose logs -f backend worker
 ```
+
+容器角色：
+- `backend`：只处理 HTTP/SSE 请求，默认 `INDEX_WORKER_ENABLED=false`；
+- `worker`：执行 `python -m app.worker`，消费索引任务与数据源扫描任务，可用 `INDEX_WORKER_CONCURRENCY`（索引并发）与 `SCAN_WORKER_CONCURRENCY`（扫描并发）调节；
+- `uploads_data` / `temp_data` 两个卷在后端与 worker 之间共享，保证上传暂存、S3 大文件落地与分片合并路径一致。
 
 首次启动时 `db` 容器会自动执行 `db/schema.sql` 建表；数据目录已存在时不会重复执行。
 浏览器访问 `http://<服务器IP>:3000`。
@@ -144,14 +155,16 @@ docker run --rm -v myrag_uploads_data:/data -v /backup:/backup alpine \
 
 ## 5. 架构升级迁移与 pgvector
 
-已有数据库先执行幂等迁移（新增数据源、页记录、向量隔离、索引任务等表，并回填旧数据）：
+已有数据库先执行幂等迁移（新增数据源、页记录、向量隔离、索引任务、扫描任务等表，并回填旧数据）：
 
 ```bash
 # 本机
 psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/002_architecture_upgrade.sql
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -f db/migrations/003_worker_and_scan_jobs.sql
 
 # 容器
 docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/002_architecture_upgrade.sql
+docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/003_worker_and_scan_jobs.sql
 ```
 
 向量库默认 `VECTOR_BACKEND=pg`：后端启动时自动探测 pgvector，可用则创建 `chunk_vectors_<dim>` 表与 HNSW 索引，SQL 侧完成向量检索；未安装时自动退回应用层余弦计算，功能可用但大库性能受限。**几十万页大文档场景请使用 `pgvector/pgvector:pg17` 镜像。**
@@ -162,9 +175,15 @@ docker compose exec -T db psql -U myrag -d myrag -f - < db/migrations/002_archit
 curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Bearer <admin-token>"
 ```
 
-索引任务由后端内置 worker 消费（`INDEX_WORKER_ENABLED=true`），进度与失败原因可在数据源页/项目详情查看；任务持久化在 `index_jobs`，重启后按游标续跑。
+后台任务消费有两种形态：
+- 本机开发：API 进程内嵌 worker（`INDEX_WORKER_ENABLED=true`），启动即消费；
+- 容器/多进程：API 设 `INDEX_WORKER_ENABLED=false`，单独运行 `python -m app.worker`（compose 已提供 `worker` 服务；`--once` 可用于定时任务或调试）。
 
-**大文档相关配置**：`UPLOAD_MAX_BYTES`（默认 2GB）、`UPLOAD_CHUNK_SIZE`（默认 8MB）、`INDEX_PAGE_BATCH`（检查点间隔，默认 16 个解析单元）、`INDEX_EMBED_BATCH`（默认 32 条）、`TEMP_ROOT`（S3 落地与压缩包成员抽取临时目录）、`APP_SECRET_KEY`（数据源凭据加密密钥，生产务必更换）。
+任务持久化在 `index_jobs` 与 `scan_jobs`，重启后按游标/分组续跑。为避免几十万页大文档长期霸占 worker，索引任务按 `INDEX_UNITS_PER_CLAIM`（默认 200 个解析单元）与 `INDEX_EMBED_CHUNKS_PER_CLAIM`（默认 512 个分块）分片执行，达到阈值就保留游标主动让出到队尾，多文件轮转推进。数据源扫描默认异步入队（`POST /api/sources/{id}/scan` 返回 `job_id`，用 `GET /api/sources/scan-jobs/{job_id}` 查询进度；`?async=false` 可走同步模式），同数据源同时只允许一个活跃扫描任务。
+
+真实模型调用失败时会按 `AI_MAX_RETRIES`（默认 3）与 `AI_RETRY_BASE_SECONDS` / `AI_RETRY_MAX_SECONDS` 对 429/5xx 与网络错误做指数退避重试，仍失败且开启 `AI_FALLBACK_TO_MOCK` 时退回 mock。
+
+**大文档相关配置**：`UPLOAD_MAX_BYTES`（默认 2GB）、`UPLOAD_CHUNK_SIZE`（默认 8MB）、`INDEX_PAGE_BATCH`（检查点间隔，默认 16 个解析单元）、`INDEX_EMBED_BATCH`（默认 32 条）、`INDEX_UNITS_PER_CLAIM`（单次让出阈值）、`TEMP_ROOT`（S3 落地与压缩包成员抽取临时目录）、`APP_SECRET_KEY`（数据源凭据加密密钥，生产务必更换）。
 
 ---
 
