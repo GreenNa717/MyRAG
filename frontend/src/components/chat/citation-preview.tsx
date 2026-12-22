@@ -73,7 +73,16 @@ export function CitationPreview({
                 L{data.start_line}-L{data.end_line ?? data.start_line}
               </Badge>
             ) : null}
-            {data.page_num ? <Badge>第 {data.page_num} 页</Badge> : null}
+            {data.page_start ? (
+              <Badge>
+                {data.page_end && data.page_end !== data.page_start
+                  ? `第 ${data.page_start}-${data.page_end} 页`
+                  : `第 ${data.page_start} 页`}
+              </Badge>
+            ) : data.page_num ? (
+              <Badge>第 {data.page_num} 页</Badge>
+            ) : null}
+            {data.section_path ? <Badge tone="info">{data.section_path}</Badge> : null}
             {data.symbol_name ? <Badge tone="violet">{data.symbol_name}</Badge> : null}
           </div>
 

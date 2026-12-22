@@ -104,6 +104,13 @@ export function MessageBubble({
             >
               <span className="font-mono text-[10px] text-accent">[{citation.index}]</span>
               <span className="truncate text-[11.5px] text-ink2">{citation.path}</span>
+              {citation.page_start ? (
+                <span className="shrink-0 font-mono text-[10px] text-ink3">
+                  {citation.page_end && citation.page_end !== citation.page_start
+                    ? `P${citation.page_start}-${citation.page_end}`
+                    : `P${citation.page_start}`}
+                </span>
+              ) : null}
               <span className="font-mono text-[10px] text-ink3">{citation.score.toFixed(2)}</span>
             </button>
           ))}

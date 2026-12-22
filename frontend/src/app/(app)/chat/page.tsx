@@ -18,11 +18,11 @@ import { MessageBubble } from "@/components/chat/message-bubble";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/card";
 import { Alert, Spinner } from "@/components/ui/feedback";
-import { Textarea } from "@/components/ui/form";
+import { Select, Textarea } from "@/components/ui/form";
 import { IconHistory, IconPlus, IconSend, IconStop } from "@/components/ui/icons";
-import { listChatMessages, streamChat } from "@/lib/api";
+import { listChatMessages, listSources, streamChat } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import type { ChatMessage, ChatSessionSummary, Citation } from "@/lib/types";
+import type { ChatMessage, ChatSessionSummary, Citation, DataSource } from "@/lib/types";
 
 /** 空状态展示的示例问题，点一下即可填入输入框。 */
 const EXAMPLES: string[] = [
@@ -50,6 +50,15 @@ export default function ChatPage() {
   const [previewChunkId, setPreviewChunkId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
+  // 数据源过滤：只检索某个数据源下的资料，空串表示全部可见数据源
+  const [sources, setSources] = useState<DataSource[]>([]);
+  const [sourceFilter, setSourceFilter] = useState("");
+
+  useEffect(() => {
+    listSources()
+      .then(setSources)
+      .catch(() => setSources([]));
+  }, []);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -116,7 +125,12 @@ export default function ChatPage() {
 
       try {
         await streamChat(
-          { query, session_id: sessionId, mode: "qa" },
+          {
+            query,
+            session_id: sessionId,
+            mode: "qa",
+            filters: sourceFilter ? { source_ids: [sourceFilter] } : undefined,
+          },
           {
             onSession: (sid) => setSessionId(sid),
             onStatus: (payload) => {
@@ -162,7 +176,7 @@ export default function ChatPage() {
         abortRef.current = null;
       }
     },
-    [appendDelta, patchMessage, sessionId, streaming],
+    [appendDelta, patchMessage, sessionId, sourceFilter, streaming],
   );
 
   /** 点击示例问题：填入输入框并聚焦，不直接发送。 */
@@ -235,6 +249,21 @@ export default function ChatPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div className="w-[150px]">
+              <Select
+                value={sourceFilter}
+                onChange={(event) => setSourceFilter(event.target.value)}
+                disabled={streaming}
+                aria-label="限定数据源"
+              >
+                <option value="">全部数据源</option>
+                {sources.map((source) => (
+                  <option key={source.id} value={source.id}>
+                    {source.name}
+                  </option>
+                ))}
+              </Select>
+            </div>
             <Button variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>
               <IconHistory size={15} />
               历史

@@ -7,7 +7,7 @@
  * S3 兼容对象存储、外部数据库表都可以登记为数据源，扫描后同样生成待审批次。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useCurrentUser } from "@/components/session-provider";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +21,7 @@ import {
   createSource,
   deleteSource,
   fetchSystemStatus,
+  getScanJob,
   listSources,
   scanSource,
   testSource,
@@ -28,7 +29,7 @@ import {
   type SourcePayload,
 } from "@/lib/api";
 import { formatRelative } from "@/lib/format";
-import type { DataSource, SourceKind, SystemStatus } from "@/lib/types";
+import type { DataSource, ScanJobInfo, SourceKind, SystemStatus } from "@/lib/types";
 
 const KIND_LABEL: Record<SourceKind, string> = {
   upload: "网页投递",
@@ -178,6 +179,9 @@ export default function SourcesPage() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "danger" | "info"; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // 每个数据源当前的后台扫描任务，用于卡片上展示进度
+  const [scanJobs, setScanJobs] = useState<Record<string, ScanJobInfo>>({});
+  const pollingRef = useRef<Set<string>>(new Set());
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<DataSource | null>(null);
@@ -203,9 +207,74 @@ export default function SourcesPage() {
     }
   }, []);
 
+  /** 轮询后台扫描任务，直到完成/失败后刷新数据源列表。 */
+  const pollScanJob = useCallback(
+    async (sourceId: string, jobId: string) => {
+      if (pollingRef.current.has(jobId)) return;
+      pollingRef.current.add(jobId);
+      const clearJob = () =>
+        setScanJobs((prev) => {
+          const next = { ...prev };
+          delete next[sourceId];
+          return next;
+        });
+      try {
+        for (let i = 0; i < 2400; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          try {
+            const job = await getScanJob(jobId);
+            setScanJobs((prev) => ({ ...prev, [sourceId]: job }));
+            if (job.status === "done") {
+              setMessage({
+                tone: "ok",
+                text: `扫描完成：${job.result?.message ?? "已生成待审批次"}`,
+              });
+              clearJob();
+              await load();
+              return;
+            }
+            if (job.status === "failed" || job.status === "canceled") {
+              setMessage({
+                tone: "danger",
+                text: `扫描失败：${job.error ?? "任务已取消"}`,
+              });
+              clearJob();
+              await load();
+              return;
+            }
+          } catch (err) {
+            setMessage({
+              tone: "danger",
+              text: err instanceof Error ? err.message : "扫描状态查询失败",
+            });
+            clearJob();
+            return;
+          }
+        }
+        setMessage({ tone: "danger", text: "扫描任务仍在后台执行，请稍后刷新查看结果" });
+      } finally {
+        pollingRef.current.delete(jobId);
+      }
+    },
+    [load],
+  );
+
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 刷新页面后若数据源仍有活跃扫描任务，自动恢复进度轮询
+  useEffect(() => {
+    for (const source of sources) {
+      const job = source.active_scan_job;
+      if (job && (job.status === "pending" || job.status === "running")) {
+        setScanJobs((prev) =>
+          prev[source.id]?.id === job.id ? prev : { ...prev, [source.id]: job },
+        );
+        void pollScanJob(source.id, job.id);
+      }
+    }
+  }, [pollScanJob, sources]);
 
   /** 打开新建弹窗。 */
   function openCreate() {
@@ -267,14 +336,31 @@ export default function SourcesPage() {
     }
   }
 
-  /** 触发扫描。 */
+  /** 触发扫描：默认异步入队，随后轮询进度。 */
   async function handleScan(source: DataSource) {
     setBusyId(source.id);
     setMessage(null);
     try {
       const result = await scanSource(source.id);
       setMessage({ tone: "info", text: `${source.name}：${result.message}` });
-      await load();
+      if (result.job_id) {
+        const status = (result.status ?? "pending") as ScanJobInfo["status"];
+        setScanJobs((prev) => ({
+          ...prev,
+          [source.id]: {
+            id: result.job_id as string,
+            source_id: source.id,
+            status,
+            progress: result.progress ?? {},
+            error: null,
+            attempts: 0,
+            created_at: null,
+            started_at: null,
+            finished_at: null,
+          },
+        }));
+        void pollScanJob(source.id, result.job_id);
+      }
     } catch (err) {
       setMessage({ tone: "danger", text: err instanceof Error ? err.message : "扫描失败" });
     } finally {
@@ -361,6 +447,11 @@ export default function SourcesPage() {
               <div className="mt-0.5 text-[11px] text-ink3">
                 完成 {status.index_jobs.done} · 失败 {status.index_jobs.failed}
               </div>
+              {status.scan_jobs ? (
+                <div className="mt-0.5 text-[11px] text-ink3">
+                  扫描待 {status.scan_jobs.pending} · 跑 {status.scan_jobs.running}
+                </div>
+              ) : null}
             </div>
           </div>
         </Card>
@@ -415,6 +506,21 @@ export default function SourcesPage() {
                     <span className="text-danger">· {source.last_error}</span>
                   ) : null}
                 </div>
+                {(() => {
+                  const job = scanJobs[source.id];
+                  if (!job || (job.status !== "pending" && job.status !== "running")) {
+                    return null;
+                  }
+                  const total = Number(job.progress.groups_total ?? 0);
+                  const done = Number(job.progress.groups_done ?? 0);
+                  const files = Number(job.progress.files_scanned ?? 0);
+                  return (
+                    <div className="mt-1 font-mono text-[10.5px] text-accent">
+                      扫描任务{job.status === "pending" ? "排队中" : "进行中"}
+                      {total > 0 ? ` · 分组 ${done}/${total}` : ""} · 已扫描 {files} 个文件
+                    </div>
+                  );
+                })()}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button variant="outline" size="sm" onClick={() => void handleTest(source)} disabled={busy}>

@@ -22,6 +22,7 @@ import type {
   ProjectDetail,
   ReviewDetail,
   ReviewSummary,
+  ScanJobInfo,
   SourceScanResult,
   SourceTestResult,
   StoredMessage,
@@ -417,9 +418,19 @@ export function listSourceGroups(sourceId: string): Promise<Array<{ key: string;
   return request(`/api/sources/${sourceId}/groups`);
 }
 
-/** 扫描数据源生成待审批次。 */
+/** 触发扫描（默认异步入队，返回 job_id；由 worker 后台扫描）。 */
 export function scanSource(sourceId: string): Promise<SourceScanResult> {
   return sendJson<SourceScanResult>(`/api/sources/${sourceId}/scan`, "POST");
+}
+
+/** 查询后台扫描任务进度。 */
+export function getScanJob(jobId: string): Promise<ScanJobInfo> {
+  return request<ScanJobInfo>(`/api/sources/scan-jobs/${jobId}`);
+}
+
+/** 查看某个数据源最近的扫描任务。 */
+export function listSourceScanJobs(sourceId: string, limit = 10): Promise<ScanJobInfo[]> {
+  return request<ScanJobInfo[]>(`/api/sources/${sourceId}/scan-jobs?limit=${limit}`);
 }
 
 /* ------------------------------ 系统状态与工具 ------------------------------ */

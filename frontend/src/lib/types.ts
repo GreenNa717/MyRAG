@@ -24,6 +24,11 @@ export interface Citation {
   path: string;
   line_range: string | null;
   page_num: number | null;
+  /** 大文档页码区间、章节路径与切片层级（后端新增字段，旧会话可能缺省）。 */
+  page_start?: number | null;
+  page_end?: number | null;
+  section_path?: string | null;
+  chunk_level?: string | null;
   snippet: string;
   score: number;
 }
@@ -277,10 +282,37 @@ export interface DataSource {
   last_error: string | null;
   created_at: string | null;
   updated_at: string | null;
+  /** 当前活跃扫描任务（列表接口附带，便于刷新后恢复进度显示）。 */
+  active_scan_job?: ScanJobInfo | null;
 }
 
-/** 数据源扫描结果。 */
+/** 后台扫描任务状态。 */
+export interface ScanJobInfo {
+  id: string;
+  source_id: string;
+  status: "pending" | "running" | "done" | "failed" | "canceled";
+  progress: Record<string, number | string>;
+  result?: {
+    created?: Array<{
+      batch_id: string;
+      origin_path: string;
+      file_count: number;
+      issue_count: number;
+    }>;
+    message?: string;
+  };
+  error: string | null;
+  attempts: number;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+/** 数据源扫描结果（异步模式带 job_id，同步模式带 created）。 */
 export interface SourceScanResult {
+  job_id?: string;
+  status?: string;
+  progress?: Record<string, number | string>;
   created: Array<{
     batch_id: string;
     origin_path: string;
@@ -313,6 +345,7 @@ export interface SystemStatus {
     dim: number;
   };
   index_jobs: { pending: number; running: number; done: number; failed: number };
+  scan_jobs?: { pending: number; running: number; done: number; failed: number };
   sources: number;
 }
 
