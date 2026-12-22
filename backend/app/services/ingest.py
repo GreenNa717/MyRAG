@@ -685,8 +685,9 @@ async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: 
 
 async def claim_job(session: AsyncSession) -> uuid.UUID | None:
     """抢占一个待处理任务；同时回收心跳超时的僵尸任务。"""
+    # 心跳超时阈值放宽到 4 个心跳周期且不少于 120 秒，避免长批次向量化时被误判为僵尸任务
     cutoff = datetime.now(UTC) - timedelta(
-        seconds=max(settings.index_heartbeat_seconds * 2, 30)
+        seconds=max(settings.index_heartbeat_seconds * 4, 120)
     )
     row = (
         await session.execute(
@@ -730,10 +731,17 @@ async def run_job(job_id: uuid.UUID) -> None:
             else:
                 await _run_ingest_job(session, job)
         except DocumentParseError as exc:
-            await _fail_job(session, job, str(exc), retry=False)
+            # 解析错误属于确定性失败，不重试；先回滚当前事务再落失败状态
+            await session.rollback()
+            job = await session.get(IndexJob, job_id)
+            if job is not None:
+                await _fail_job(session, job, str(exc), retry=False)
         except Exception as exc:
             logger.exception("索引任务 %s 失败", job_id)
-            await _fail_job(session, job, f"索引失败：{exc}", retry=True)
+            await session.rollback()
+            job = await session.get(IndexJob, job_id)
+            if job is not None:
+                await _fail_job(session, job, f"索引失败：{exc}", retry=True)
 
 
 _worker_tasks: list[asyncio.Task] = []

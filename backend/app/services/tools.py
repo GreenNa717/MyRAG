@@ -76,7 +76,7 @@ async def _tool_get_chunk(session: AsyncSession, user: User, args: dict[str, Any
         "symbol_name": chunk.symbol_name,
         "start_line": chunk.start_line,
         "end_line": chunk.end_line,
-        "page_num": chunk.page_no if hasattr(chunk, "page_no") else chunk.page_num,
+        "page_num": chunk.page_num,
         "content": body,
     }
 
