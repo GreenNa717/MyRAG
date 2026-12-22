@@ -11,6 +11,8 @@ python-multipart>=0.0.9
 sse-starlette>=2.1
 numpy>=1.26
 # ---- M2 双轨解析 ----
+# 大文档 PDF 优先使用 PyMuPDF 按页随机访问（快）；未安装时自动退回 pypdf
+pymupdf>=1.24
 pypdf>=5.0
 python-docx>=1.1
 python-pptx>=1.0
