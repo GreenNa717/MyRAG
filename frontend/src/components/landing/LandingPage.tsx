@@ -36,21 +36,21 @@ export default function LandingPage() {
       <div className="cursor-layer" id="cursor-layer" aria-hidden="true" />
 
       <header className="topbar">
-        <a className="brand" href="/" aria-label="析源首页">
+        <a className="brand" data-draw="ingest" href="/" aria-label="析源首页">
           <b>析源</b>
           <span>NAS ARCHIVE · 0.1</span>
         </a>
         <div className="top-actions">
-          <nav className="top-links" aria-label="页面导航">
+          <nav className="top-links" data-draw="chunk" aria-label="页面导航">
             <a href="#metrics">实测</a>
             <a href="#capabilities">能力</a>
             <a href="#pipeline">链路</a>
             <a href="#themes">主题</a>
           </nav>
-          <button className="tbtn" id="btn-theme" type="button">
+          <button className="tbtn" id="btn-theme" data-draw="verify" type="button">
             <span>◐ 宣纸</span>
           </button>
-          <a className="tbtn tbtn-primary" href="/login">
+          <a className="tbtn tbtn-primary" data-draw="cite" href="/login">
             进入档案馆 →
           </a>
         </div>
@@ -61,24 +61,24 @@ export default function LandingPage() {
         <section className="hero" id="sec-hero">
           <div className="wrap hero-grid">
             <div className="hero-copy">
-              <div className="kicker eyebrow" id="build-eyebrow">
+              <div className="kicker eyebrow" id="build-eyebrow" data-draw="ingest">
                 RAG · 可溯源问答
               </div>
-              <h1 id="build-title">每句回答，都有出处</h1>
-              <p className="sub" id="build-sub">
+              <h1 id="build-title" data-draw="rerank" data-speed="26">每句回答，都有出处</h1>
+              <p className="sub" id="build-sub" data-draw="chunk">
                 把 NAS、云盘和数据库里的资料，变成可检索、可引用的回答。
               </p>
               <div className="cta">
-                <a className="btn btn-solid" id="build-primary" href="/login">
+                <a className="btn btn-solid" id="build-primary" data-draw="verify" href="/login">
                   进入档案馆 →
                 </a>
-                <a className="btn btn-line" id="build-secondary" href="#metrics">
+                <a className="btn btn-line" id="build-secondary" data-draw="cite" href="#metrics">
                   查看实测 ↓
                 </a>
               </div>
             </div>
 
-            <figure className="preview" id="build-window">
+            <figure className="preview" id="build-window" data-draw="embed">
               <div className="preview-bar">
                 <span className="dots" aria-hidden="true">
                   <i />
@@ -103,7 +103,7 @@ export default function LandingPage() {
               </div>
 
               <div className="mock-body">
-                <aside className="mock-side" aria-label="数据源">
+                <aside className="mock-side" data-draw="ingest" aria-label="数据源">
                   <div className="side-item active">NAS 归档</div>
                   <div className="side-item">2024省赛B题</div>
                   <div className="side-item">技术报告.md</div>
@@ -114,7 +114,7 @@ export default function LandingPage() {
                   <div className="pane-head">
                     <h3>回答 · DRAFT</h3>
                   </div>
-                  <div className="draft" id="preview-draft">
+                  <div className="draft" id="preview-draft" data-draw="bm25">
                     平均规划耗时 12 ms
                     <span className="cite" data-cite="1" role="button" tabIndex={0}>
                       1
@@ -125,7 +125,7 @@ export default function LandingPage() {
                     </span>
                     。
                   </div>
-                  <div className="checklist" id="preview-checks">
+                  <div className="checklist" id="preview-checks" data-draw="verify">
                     <div className="check">
                       <span className="verdict v-ok">✓ 支持</span>
                       <span>算法与耗时 — §3.2</span>
@@ -140,7 +140,7 @@ export default function LandingPage() {
                     <h3>证据 · SOURCES</h3>
                   </div>
                   <div id="preview-evidence">
-                    <article className="evidence" data-evidence="1">
+                    <article className="evidence" data-evidence="1" data-draw="rerank">
                       <div className="meta">
                         <span>设计说明.md · p.3</span>
                         <span className="score">0.94</span>
@@ -149,7 +149,7 @@ export default function LandingPage() {
                         混合寻路：<mark>A* 静态地图，Dijkstra 动态障碍</mark>，平均 12 ms。
                       </p>
                     </article>
-                    <article className="evidence" data-evidence="2">
+                    <article className="evidence" data-evidence="2" data-draw="cite">
                       <div className="meta">
                         <span>技术报告.md · p.12</span>
                         <span className="score">0.88</span>
@@ -175,7 +175,7 @@ export default function LandingPage() {
         {/* 实测数据 */}
         <section id="metrics">
           <div className="wrap">
-            <div className="sec-head">
+            <div className="sec-head" data-draw="rerank">
               <div className="kicker tw" data-speed="10">
                 实测 · Measured
               </div>
@@ -187,11 +187,12 @@ export default function LandingPage() {
               </p>
             </div>
 
-            <div className="mode-switch reveal-box" role="tablist" aria-label="检索模式">
+            <div className="mode-switch" role="group" aria-label="检索模式">
               <button
                 className="mode-btn tw"
                 data-speed="9"
                 type="button"
+                data-draw="embed"
                 data-metric-mode="hybrid"
                 aria-pressed="true"
               >
@@ -201,6 +202,7 @@ export default function LandingPage() {
                 className="mode-btn tw"
                 data-speed="9"
                 type="button"
+                data-draw="chunk"
                 data-metric-mode="keyword"
                 aria-pressed="false"
               >
@@ -208,8 +210,8 @@ export default function LandingPage() {
               </button>
             </div>
 
-            <div className="metrics-grid reveal-box" id="metrics-grid">
-              <div className="metric">
+            <div className="metrics-grid" id="metrics-grid">
+              <div className="metric" data-draw="bm25">
                 <div className="no tw" data-speed="10">
                   01 · 检索耗时
                 </div>
@@ -223,7 +225,7 @@ export default function LandingPage() {
                   <div className="fill" data-fill="latency" />
                 </div>
               </div>
-              <div className="metric">
+              <div className="metric" data-draw="verify">
                 <div className="no tw" data-speed="10">
                   02 · HIT@3
                 </div>
@@ -237,7 +239,7 @@ export default function LandingPage() {
                   <div className="fill" data-fill="hit" />
                 </div>
               </div>
-              <div className="metric">
+              <div className="metric" data-draw="cite">
                 <div className="no tw" data-speed="10">
                   03 · 引用准确率
                 </div>
@@ -251,7 +253,7 @@ export default function LandingPage() {
                   <div className="fill" data-fill="cite" />
                 </div>
               </div>
-              <div className="metric">
+              <div className="metric" data-draw="ingest">
                 <div className="no tw" data-speed="10">
                   04 · 越界拒答
                 </div>
@@ -267,7 +269,7 @@ export default function LandingPage() {
               </div>
             </div>
 
-            <p className="metric-note tw" data-speed="6">
+            <p className="metric-note tw" data-draw="rerank" data-speed="6">
               τ = 0.35 · RRF k = 60 · 示例口径
             </p>
           </div>
@@ -279,7 +281,7 @@ export default function LandingPage() {
         <section id="capabilities">
           <div className="wrap">
             <div className="sec-head sec-head-split">
-              <div>
+              <div data-draw="ingest">
                 <div className="kicker tw" data-speed="10">
                   能力 · Capabilities
                 </div>
@@ -287,13 +289,13 @@ export default function LandingPage() {
                   好用，藏在细节里
                 </h2>
               </div>
-              <p className="tw" data-speed="7">
+              <p className="tw" data-draw="cite" data-speed="7">
                 可查、可审、可控：资料只读，引用可点，越界拒答，模型可换。
               </p>
             </div>
 
-            <div className="bento reveal-box">
-              <article className="bcard w7">
+            <div className="bento">
+              <article className="bcard w7" data-draw="embed">
                 <h3 className="tw" data-speed="14">
                   多源只读接入
                 </h3>
@@ -319,7 +321,7 @@ export default function LandingPage() {
                 </div>
               </article>
 
-              <article className="bcard w5">
+              <article className="bcard w5" data-draw="chunk">
                 <h3 className="tw" data-speed="14">
                   大文档流式处理
                 </h3>
@@ -351,7 +353,7 @@ export default function LandingPage() {
                 </div>
               </article>
 
-              <article className="bcard w5">
+              <article className="bcard w5" data-draw="bm25">
                 <h3 className="tw" data-speed="14">
                   混合检索与重排
                 </h3>
@@ -383,7 +385,7 @@ export default function LandingPage() {
                 </div>
               </article>
 
-              <article className="bcard w7">
+              <article className="bcard w7" data-draw="rerank">
                 <h3 className="tw" data-speed="14">
                   逐句溯源
                 </h3>
@@ -401,7 +403,7 @@ export default function LandingPage() {
                 </div>
               </article>
 
-              <article className="bcard w7">
+              <article className="bcard w7" data-draw="verify">
                 <h3 className="tw" data-speed="14">
                   审核台与权限
                 </h3>
@@ -427,7 +429,7 @@ export default function LandingPage() {
                 </div>
               </article>
 
-              <article className="bcard w5">
+              <article className="bcard w5" data-draw="cite">
                 <h3 className="tw" data-speed="14">
                   向量模型热切换
                 </h3>
@@ -461,7 +463,7 @@ export default function LandingPage() {
         {/* 七步链路 */}
         <section id="pipeline">
           <div className="wrap">
-            <div className="sec-head">
+            <div className="sec-head" data-draw="rerank">
               <div className="kicker tw" data-speed="10">
                 链路 · Pipeline
               </div>
@@ -471,7 +473,7 @@ export default function LandingPage() {
               <p className="tw" data-speed="7">
                 从接入到引用，每一步都能单独检查。
               </p>
-              <div className="sec-tools">
+              <div className="sec-tools" data-draw="verify">
                 <button className="tbtn tw" data-speed="8" id="btn-sim" type="button">
                   ▶ 模拟运行
                 </button>
@@ -486,8 +488,8 @@ export default function LandingPage() {
               </div>
             </div>
 
-            <div className="flow reveal-box" id="flow">
-              <button className="node" type="button" data-index="0" style={nodeStyle("#b9a8f4")}>
+            <div className="flow" id="flow">
+              <button className="node" type="button" data-index="0" data-draw="ingest" style={nodeStyle("#b9a8f4")}>
                 <span className="idx tw" data-speed="10">
                   01 · INGEST
                 </span>
@@ -498,7 +500,7 @@ export default function LandingPage() {
                   扫描 NAS / 跳过依赖
                 </span>
               </button>
-              <button className="node" type="button" data-index="1" style={nodeStyle("#5eead4")}>
+              <button className="node" type="button" data-index="1" data-draw="chunk" style={nodeStyle("#5eead4")}>
                 <span className="idx tw" data-speed="10">
                   02 · CHUNK
                 </span>
@@ -509,7 +511,7 @@ export default function LandingPage() {
                   按章节切，保留行号
                 </span>
               </button>
-              <button className="node" type="button" data-index="2" style={nodeStyle("#6ee7a8")}>
+              <button className="node" type="button" data-index="2" data-draw="embed" style={nodeStyle("#6ee7a8")}>
                 <span className="idx tw" data-speed="10">
                   03 · EMBED
                 </span>
@@ -520,7 +522,7 @@ export default function LandingPage() {
                   词法 + 向量同写入库
                 </span>
               </button>
-              <button className="node" type="button" data-index="3" style={nodeStyle("#fdba74")}>
+              <button className="node" type="button" data-index="3" data-draw="bm25" style={nodeStyle("#fdba74")}>
                 <span className="idx tw" data-speed="10">
                   04 · BM25
                 </span>
@@ -531,7 +533,7 @@ export default function LandingPage() {
                   术语与函数名匹配
                 </span>
               </button>
-              <button className="node" type="button" data-index="4" style={nodeStyle("#5aa9ff")}>
+              <button className="node" type="button" data-index="4" data-draw="rerank" style={nodeStyle("#5aa9ff")}>
                 <span className="idx tw" data-speed="10">
                   05 · RERANK
                 </span>
@@ -542,7 +544,7 @@ export default function LandingPage() {
                   两路候选按排名融合
                 </span>
               </button>
-              <button className="node" type="button" data-index="5" style={nodeStyle("#f9a8d4")}>
+              <button className="node" type="button" data-index="5" data-draw="verify" style={nodeStyle("#f9a8d4")}>
                 <span className="idx tw" data-speed="10">
                   06 · VERIFY
                 </span>
@@ -553,7 +555,7 @@ export default function LandingPage() {
                   低于阈值直接拒答
                 </span>
               </button>
-              <button className="node" type="button" data-index="6" style={nodeStyle("#f0dc8a")}>
+              <button className="node" type="button" data-index="6" data-draw="cite" style={nodeStyle("#f0dc8a")}>
                 <span className="idx tw" data-speed="10">
                   07 · CITE
                 </span>
@@ -570,7 +572,7 @@ export default function LandingPage() {
               <div className="bar" id="progress-bar" />
             </div>
 
-            <div className="inspector reveal-box">
+            <div className="inspector" data-draw="embed">
               <div className="cell">
                 <h4 className="tw" data-speed="8">
                   当前阶段
@@ -598,7 +600,7 @@ export default function LandingPage() {
         {/* 主题 */}
         <section id="themes">
           <div className="wrap">
-            <div className="sec-head">
+            <div className="sec-head" data-draw="rerank">
               <div className="kicker tw" data-speed="10">
                 主题 · Themes
               </div>
@@ -610,10 +612,11 @@ export default function LandingPage() {
               </p>
             </div>
 
-            <div className="theme-layout reveal-box">
+            <div className="theme-layout">
               <div className="theme-list">
                 <button
                   className="theme-option tw active"
+                  data-draw="chunk"
                   data-speed="8"
                   data-theme-option="night"
                   aria-pressed="true"
@@ -630,6 +633,7 @@ export default function LandingPage() {
                 </button>
                 <button
                   className="theme-option tw"
+                  data-draw="verify"
                   data-speed="8"
                   data-theme-option="paper"
                   aria-pressed="false"
@@ -646,7 +650,7 @@ export default function LandingPage() {
                 </button>
               </div>
 
-              <div className="theme-preview">
+              <div className="theme-preview" data-draw="cite">
                 <div className="preview-bar">
                   <span className="dots" aria-hidden="true">
                     <i />
@@ -687,7 +691,7 @@ export default function LandingPage() {
         {/* 转化区 */}
         <section id="start" className="start">
           <div className="wrap">
-            <div className="cta-card reveal-box">
+            <div className="cta-card" data-draw="embed">
               <div className="cta-head">
                 <div className="kicker tw" data-speed="10">
                   开始使用 · 析源 0.1
@@ -700,7 +704,7 @@ export default function LandingPage() {
                 </p>
               </div>
               <div className="start-steps">
-                <div className="step">
+                <div className="step" data-draw="ingest">
                   <span className="step-no tw" data-speed="12">
                     01
                   </span>
@@ -711,7 +715,7 @@ export default function LandingPage() {
                     NAS / 云盘 / 数据库 / 上传
                   </p>
                 </div>
-                <div className="step">
+                <div className="step" data-draw="verify">
                   <span className="step-no tw" data-speed="12">
                     02
                   </span>
@@ -722,7 +726,7 @@ export default function LandingPage() {
                     批次审批、解析、向量化
                   </p>
                 </div>
-                <div className="step">
+                <div className="step" data-draw="cite">
                   <span className="step-no tw" data-speed="12">
                     03
                   </span>
@@ -735,10 +739,10 @@ export default function LandingPage() {
                 </div>
               </div>
               <div className="cta-actions">
-                <a className="btn btn-light tw" data-speed="8" href="/login">
+                <a className="btn btn-light tw" data-draw="bm25" data-speed="8" href="/login">
                   进入档案馆 →
                 </a>
-                <a className="btn btn-ghost tw" data-speed="8" href="/sources">
+                <a className="btn btn-ghost tw" data-draw="chunk" data-speed="8" href="/sources">
                   管理数据源
                 </a>
               </div>
@@ -748,8 +752,8 @@ export default function LandingPage() {
       </main>
 
       <footer>
-        <div className="wrap reveal-box footer-grid">
-          <div className="footer-brand">
+        <div className="wrap footer-grid">
+          <div className="footer-brand" data-draw="ingest">
             <b className="tw" data-speed="10">
               析源
             </b>
@@ -757,7 +761,7 @@ export default function LandingPage() {
               资料只读 · 引用可查
             </span>
           </div>
-          <div className="footer-links">
+          <div className="footer-links" data-draw="chunk">
             <a className="tw" data-speed="7" href="#metrics">
               实测
             </a>
@@ -771,7 +775,7 @@ export default function LandingPage() {
               进入档案馆
             </a>
           </div>
-          <div className="footer-copy tw" data-speed="6">
+          <div className="footer-copy tw" data-draw="cite" data-speed="6">
             FASTAPI · POSTGRESQL · NEXT.JS
           </div>
         </div>
