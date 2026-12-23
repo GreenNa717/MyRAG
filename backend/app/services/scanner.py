@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from app.core.config import settings
 from app.services.classify import (
+    IMAGE_EXTS,
     decode_text,
     detect_doc_type,
     detect_language,
@@ -78,11 +80,12 @@ def _sha256(data: bytes) -> str:
 def _stream_hash_head(fileobj, head_limit: int) -> tuple[str, bytes, int]:
     """流式计算 sha256、读取头部字节并统计换行数。
 
-    返回 (sha256, head_bytes, newline_count)。文件指针从头开始读，读完不重置。
+    返回 (sha256, head_bytes, line_count)。最后一行没有换行符时也算一行。
     """
     digest = hashlib.sha256()
     head = bytearray()
     newlines = 0
+    last = b""
     chunk_size = max(64 * 1024, settings.scan_hash_chunk_bytes)
     while True:
         chunk = fileobj.read(chunk_size)
@@ -92,15 +95,18 @@ def _stream_hash_head(fileobj, head_limit: int) -> tuple[str, bytes, int]:
         if len(head) < head_limit:
             head.extend(chunk[: head_limit - len(head)])
         newlines += chunk.count(b"\n")
-    return digest.hexdigest(), bytes(head), newlines
+        last = chunk[-1:]
+    return digest.hexdigest(), bytes(head), newlines + int(last not in (b"", b"\n"))
 
 
-def _preview_of(head: bytes, ext: str, file_size: int) -> tuple[str, dict]:
+def preview_of(head: bytes, ext: str, file_size: int, lines: int) -> tuple[str, dict]:
     """从头部字节生成预览与基础度量；二进制文件不尝试解码。"""
+    if ext in IMAGE_EXTS:
+        return "", {"bytes": file_size}
     if ext not in TEXT_EXTS:
         return "", {"bytes": file_size}
     text = decode_text(head)[:PREVIEW_LIMIT]
-    return text, {"bytes": file_size, "head_lines": text.count("\n") + (1 if text else 0)}
+    return text, {"bytes": file_size, "lines": lines, "head_lines": len(text.splitlines())}
 
 
 def _scan_zip_stream(
@@ -147,7 +153,7 @@ def _scan_zip_stream(
                 if should_skip_file(Path(inner_name), info.file_size):
                     continue
 
-                sha, head, _ = _stream_hash_head(fh, settings.scan_head_bytes)
+                sha, head, lines = _stream_hash_head(fh, settings.scan_head_bytes)
         except RuntimeError:
             issues.append(ScanIssue(inner_rel, "文件已加密，无法解压"))
             continue
@@ -155,7 +161,7 @@ def _scan_zip_stream(
             issues.append(ScanIssue(inner_rel, f"读取压缩包条目失败：{exc}"))
             continue
 
-        preview, metrics = _preview_of(head, inner_ext, info.file_size)
+        preview, metrics = preview_of(head, inner_ext, info.file_size, lines)
         out.append(
             ScannedFile(
                 relative_path=inner_rel,
@@ -227,6 +233,14 @@ def scan_zip_file(path: Path, archive_rel: str) -> tuple[list[ScannedFile], list
     return files, issues
 
 
+def _walk_files(directory: Path):
+    """只在单层内排序，直接剪掉依赖目录，不为整个目录树分配路径列表。"""
+    for folder, dirs, names in os.walk(directory):
+        dirs[:] = sorted(name for name in dirs if not is_ignored_dir(name))
+        for name in sorted(names):
+            yield Path(folder) / name
+
+
 def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list[ScanIssue]]:
     """扫描 group_dir 并返回候选文件列表与问题清单。
 
@@ -236,9 +250,7 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
     files: list[ScannedFile] = []
     issues: list[ScanIssue] = []
 
-    for path in sorted(group_dir.rglob("*")):
-        if path.is_dir():
-            continue
+    for path in _walk_files(group_dir):
         if any(is_ignored_dir(part) for part in path.relative_to(root).parts[:-1]):
             continue
 
@@ -265,12 +277,12 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
 
         try:
             with path.open("rb") as fh:
-                sha, head, _ = _stream_hash_head(fh, settings.scan_head_bytes)
+                sha, head, lines = _stream_hash_head(fh, settings.scan_head_bytes)
         except OSError as exc:
             issues.append(ScanIssue(rel, f"读取失败：{exc}"))
             continue
 
-        preview, metrics = _preview_of(head, ext, stat.st_size)
+        preview, metrics = preview_of(head, ext, stat.st_size, lines)
         files.append(
             ScannedFile(
                 relative_path=rel,

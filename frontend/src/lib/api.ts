@@ -21,8 +21,10 @@ import type {
   EmbeddingProfileInfo,
   EmbeddingProfilePayload,
   EmbeddingSwitchResult,
+  FileVersion,
   ProjectCard,
   ProjectDetail,
+  RelatedFile,
   ReviewDetail,
   ReviewSummary,
   ScanJobInfo,
@@ -319,6 +321,15 @@ export function listProjects(query: ProjectQuery = {}): Promise<ProjectCard[]> {
 /** 项目详情（含文件清单）。 */
 export function getProject(projectId: string): Promise<ProjectDetail> {
   return request<ProjectDetail>(`/api/projects/${projectId}`);
+}
+
+/** 获取同一来源路径的版本链。 */
+export function listFileVersions(fileId: string): Promise<{ file_id: string; active_id: string | null; versions: FileVersion[] }> {
+  return request(`/api/files/${fileId}/versions`);
+}
+
+export function listFileLinks(fileId: string): Promise<{ file_id: string; links: RelatedFile[] }> {
+  return request(`/api/files/${fileId}/links`);
 }
 
 /** 归档锁死项目（管理员）。 */

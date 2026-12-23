@@ -16,6 +16,7 @@ import logging
 import os
 import socket
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +37,9 @@ from app.models.entities import (
     IndexJob,
     Project,
 )
+from app.services.classify import IMAGE_EXTS
+from app.services.file_links import REPORT_TYPES, refresh_project_links
+from app.services.file_versions import latest_version
 from app.services.embedding_profiles import (
     embed_texts,
     enqueue_reembed_active,
@@ -109,21 +113,29 @@ async def enqueue_ingest(session: AsyncSession, file: FileAsset) -> IndexJob:
 
 
 async def enqueue_project_ingest(session: AsyncSession, project_id: str | uuid.UUID) -> int:
-    """把项目下 PENDING / FAILED 的文件重新排队，返回排队数量。"""
+    """只重试最新版本。混合文档只补缺页，保留已发布的原文和引用 id。"""
     try:
         pid = project_id if isinstance(project_id, uuid.UUID) else uuid.UUID(str(project_id))
     except ValueError:
         return 0
+    eligible = FileAsset.index_status.in_(("PENDING", "FAILED"))
+    if settings.ocr_enabled:
+        eligible |= (FileAsset.index_status == "READY") & (FileAsset.ocr_needed > 0)
     files = (
         await session.execute(
             select(FileAsset).where(
                 FileAsset.project_id == pid,
-                FileAsset.is_deleted.is_(False),
-                FileAsset.index_status.in_(("PENDING", "FAILED")),
-            )
+                latest_version(), eligible,
+                ~select(IndexJob.id).where(IndexJob.file_id == FileAsset.id, IndexJob.kind == "ingest",
+                                           IndexJob.status.in_(("pending", "running"))).exists(),
+            ).with_for_update()
         )
     ).scalars().all()
     for file in files:
+        if file.index_status == "READY":
+            job = await enqueue_ingest(session, file)
+            job.cursor = {"ocr_only": True, "sha256": file.sha256_hash}
+            continue
         file.index_status = "PENDING"
         file.error_msg = None
         await enqueue_ingest(session, file)
@@ -144,32 +156,23 @@ def _sha256_text(text_value: str) -> str:
     return hashlib.sha256(text_value.encode("utf-8")).hexdigest()
 
 
-def _split_unit_drafts(unit: DocumentUnit) -> list[ChunkDraft]:
-    """把一个解析单元切成检索分块；保留页码、行号与章节信息。"""
+def _split_unit_drafts(unit: DocumentUnit) -> Iterator[ChunkDraft]:
+    """逐块交给向量批次，避免大页所有草稿和向量同时驻留内存。"""
     if unit.chunk_level == "function":
-        return [
-            ChunkDraft(
-                text=unit.text,
-                symbol=unit.section,
-                start_line=unit.line_start,
-                end_line=unit.line_end,
-                page_start=unit.page_no,
-                page_end=unit.page_no,
-                section_path=unit.section,
-                chunk_level="function",
-            )
-        ]
+        yield ChunkDraft(text=unit.text, symbol=unit.section, start_line=unit.line_start,
+                         end_line=unit.line_end, page_start=unit.page_no, page_end=unit.page_no,
+                         section_path=unit.section, chunk_level="function")
+        return
 
     lines = unit.text.splitlines()
     if not lines:
-        return []
+        return
 
-    drafts: list[ChunkDraft] = []
     buffer: list[str] = []
     buffer_len = 0
     start_idx = 0
 
-    def flush(end_idx: int) -> None:
+    def flush(end_idx: int) -> Iterator[ChunkDraft]:
         nonlocal buffer, buffer_len
         first, last = 0, len(buffer)
         while first < last and not buffer[first].strip():
@@ -180,52 +183,33 @@ def _split_unit_drafts(unit: DocumentUnit) -> list[ChunkDraft]:
             body = "\n".join(buffer[first:last])
             start_line = (unit.line_start + start_idx + first) if unit.line_start else None
             end_line = (unit.line_start + end_idx - (len(buffer) - last)) if unit.line_start else None
-            drafts.append(
-                ChunkDraft(
-                    text=body,
-                    symbol=unit.section,
-                    start_line=start_line,
-                    end_line=end_line,
-                    page_start=unit.page_no,
-                    page_end=unit.page_no,
-                    section_path=unit.section,
-                    chunk_level=unit.chunk_level,
-                )
-            )
+            yield ChunkDraft(text=body, symbol=unit.section, start_line=start_line, end_line=end_line,
+                             page_start=unit.page_no, page_end=unit.page_no, section_path=unit.section,
+                             chunk_level=unit.chunk_level)
         buffer = []
         buffer_len = 0
 
     for idx, line in enumerate(lines):
         # 单行超长（例如 PDF 无换行的大段文字）：直接按字符硬切
         if len(line) > CHUNK_TARGET * 2:
-            flush(idx - 1)
+            yield from flush(idx - 1)
             for pos in range(0, len(line), CHUNK_TARGET):
                 body = line[pos : pos + CHUNK_TARGET].strip()
                 if body:
                     start_line = (unit.line_start + idx) if unit.line_start else None
-                    drafts.append(
-                        ChunkDraft(
-                            text=body,
-                            symbol=unit.section,
-                            start_line=start_line,
-                            end_line=start_line,
-                            page_start=unit.page_no,
-                            page_end=unit.page_no,
-                            section_path=unit.section,
-                            chunk_level=unit.chunk_level,
-                        )
-                    )
+                    yield ChunkDraft(text=body, symbol=unit.section, start_line=start_line, end_line=start_line,
+                                     page_start=unit.page_no, page_end=unit.page_no, section_path=unit.section,
+                                     chunk_level=unit.chunk_level)
             start_idx = idx + 1
             continue
 
         if buffer_len and buffer_len + len(line) + 1 > CHUNK_TARGET:
-            flush(idx - 1)
+            yield from flush(idx - 1)
             start_idx = idx
         buffer.append(line)
         buffer_len += len(line) + 1
 
-    flush(len(lines) - 1)
-    return drafts
+    yield from flush(len(lines) - 1)
 
 
 def _build_header(project: Project, file: FileAsset, draft: ChunkDraft) -> str:
@@ -383,6 +367,7 @@ async def _checkpoint(
     job.cursor = cursor
     job.updated_at = now
     file.pages_done = int(progress.get("units_done") or 0)
+    file.ocr_needed = int(progress.get("ocr_units") or 0)
     file.chunks_count = int(cursor.get("chunk_index") or 0)
     # 下一批会继续修改 progress。JSONB 不跟踪原地修改，必须为本次提交保存独立快照。
     job.progress = {**progress, "chunks_done": file.chunks_count}
@@ -396,6 +381,98 @@ async def _checkpoint(
     else:
         job.heartbeat_at = now
     await session.commit()
+
+
+async def _append_unit(session, file, project, profile, pending, next_index, unit) -> int:
+    """批次上限按分块而非整页计算，单个超长页面也不能突破模型请求上限。"""
+    for draft in _split_unit_drafts(unit):
+        payload = f"{_build_header(project, file, draft)}\n{draft.text}"
+        pending.append((draft, payload, _sha256_text(payload)))
+        if len(pending) >= max(1, settings.index_embed_batch):
+            next_index = await _flush_chunks(session, file, project, pending, next_index, profile)
+            pending.clear()
+    return next_index
+
+
+async def _refresh_links(session: AsyncSession, file: FileAsset) -> None:
+    # 关联是派生数据，不占用模型发布的全局事务锁，也不能导致已发布的文件变成 FAILED。
+    if file.doc_type not in (*REPORT_TYPES, "code"):
+        return
+    try:
+        await refresh_project_links(session, file.project_id, file)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        logger.exception("生成文件互指失败，可用 file_links 模块重新生成")
+
+
+async def _retry_ocr(session, job, file, project, profile) -> None:
+    """逐批修复缺页。新分块、页状态、发布和下一页游标一次提交，失败不动旧索引。"""
+    cursor = dict(job.cursor)
+    if file.index_status != "READY" or file.sha256_hash != cursor["sha256"] or not settings.ocr_enabled:
+        raise DocumentParseError("补识别需要启用 OCR 且原版本仍处于就绪状态")
+    limit = max(1, min(settings.index_units_per_claim or 64, settings.index_page_batch))
+    pages = (await session.scalars(select(DocumentPage).where(
+        DocumentPage.file_id == file.id, DocumentPage.status == "OCR_NEEDED",
+        DocumentPage.unit_no > cursor.get("last_page", 0),
+    ).order_by(DocumentPage.unit_no).limit(limit + 1))).all()
+    adapter = await _adapter_for_file(session, file)
+    local = await adapter.materialize(_locator_for_file(file))
+    try:
+        stamp = await asyncio.to_thread(_verify_source, local.path, file.sha256_hash,
+                                        None if local.cleanup else cursor.get("source_stamp"))
+        pending = []
+        next_index = file.chunks_count
+        metrics = dict(file.content_metrics)
+        for page in pages[:limit]:
+            iterator = iter_units(file.file_name, local.path, start_index=page.unit_no, max_units=page.unit_no)
+            try:
+                unit = await asyncio.to_thread(next, iterator, None)
+            finally:
+                iterator.close()
+            cursor["last_page"] = page.unit_no
+            if not unit or unit.index != page.unit_no or not unit.text.strip():
+                page.error_msg = (unit.error if unit else None) or "OCR 未提取到文字"
+                cursor["error"] = page.error_msg
+                continue
+            next_index = await _append_unit(session, file, project, profile, pending, next_index, unit)
+            page.status, page.error_msg = "OK", None
+            page.char_count, page.content_hash = len(unit.text), _sha256_text(unit.text)
+            file.ocr_needed = max(0, file.ocr_needed - 1)
+            metrics["ocr_success_units"] = int(metrics.get("ocr_success_units", 0)) + int(unit.ocr_used)
+        next_index = await _flush_chunks(session, file, project, pending, next_index, profile)
+        if await asyncio.to_thread(_source_stamp, local.path) != stamp:
+            raise SourceChangedError("补识别期间文件有变化，请重新扫描并审核")
+        if len(pages) <= limit and not local.cleanup and cursor.get("source_stamp"):
+            await asyncio.to_thread(_verify_source, local.path, file.sha256_hash, None)
+        cursor["source_stamp"] = stamp
+        job.cursor = cursor
+        file.chunks_count = next_index
+        file.content_metrics = {**metrics, "ocr_pending_units": file.ocr_needed}
+        if metrics.get("ocr_success_units"):
+            file.parse_engine = f"{_engine_name(file)}+tesseract"
+        job.progress = {"ocr_units": file.ocr_needed, "ocr_success_units": metrics.get("ocr_success_units", 0)}
+        warnings = []
+        if metrics.get("failed_units"):
+            warnings.append(f"{metrics['failed_units']} 个解析单元失败")
+        if file.ocr_needed:
+            warnings.append(f"{file.ocr_needed} 页待识别。{cursor.get('error', '')}")
+        file.error_msg = "；".join(warnings)[:500] or None
+        file.updated_at = job.updated_at = datetime.now(UTC)
+        if len(pages) > limit:
+            job.status, job.worker_id, job.heartbeat_at = "pending", None, None
+            job.attempts = max(0, job.attempts - 1)
+        else:
+            job.status = "failed" if file.ocr_needed else "done"
+            job.error = file.error_msg if file.ocr_needed else None
+            job.finished_at = job.updated_at
+        await publish_file_embeddings(session, file.id)
+        await session.commit()
+        if job.status != "pending":
+            await _refresh_links(session, file)
+    finally:
+        if local.cleanup:
+            local.path.unlink(missing_ok=True)
 
 
 async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
@@ -415,6 +492,9 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         raise RuntimeError("文件所属项目不存在")
 
     cursor = dict(job.cursor or {})
+    if cursor.get("ocr_only"):
+        await _retry_ocr(session, job, file, project, embed_profile)
+        return
     # 旧版游标没有记录内容版本，不能确信已写入分块来自同一份资料。
     if cursor.get("sha256") != file.sha256_hash:
         cursor = {}
@@ -432,7 +512,13 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         file.pages_done = 0
         file.chunks_count = 0
         file.ocr_needed = 0
-        progress = {"units_done": 0, "units_total": 0, "failed_units": 0, "ocr_units": 0}
+        progress = {
+            "units_done": 0,
+            "units_total": 0,
+            "failed_units": 0,
+            "ocr_units": 0,
+            "ocr_success_units": 0,
+        }
     else:
         # 从检查点重做：删除游标之后的分块与页记录，保证幂等
         await _delete_file_chunks(session, file.id, min_index=chunk_cursor)
@@ -461,12 +547,14 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         previous = None if materialized.cleanup else cursor.get("source_stamp")
         stamp = await asyncio.to_thread(_verify_source, path, file.sha256_hash, previous)
 
+        text_cursor = cursor.get("text_cursor")
+
         async def next_cursor(unit_index: int, chunk_index: int) -> dict[str, Any]:
             """每次提交前确认解析期间没有改写，防止中途替换的内容成为有效检查点。"""
             if await asyncio.to_thread(_source_stamp, path) != stamp:
                 raise SourceChangedError("解析期间源文件已更改，请重新扫描并审核变更")
             return {"unit_index": unit_index, "chunk_index": chunk_index,
-                    "sha256": file.sha256_hash, "source_stamp": stamp}
+                    "sha256": file.sha256_hash, "source_stamp": stamp, "text_cursor": text_cursor}
 
         # 断点续跑时复用已记录的总数，避免大文档每次让出后都重新统计
         total_units = int(progress.get("units_total") or 0)
@@ -484,6 +572,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
             language=file.language,
             doc_type=file.doc_type,
             start_index=unit_cursor,
+            text_cursor=text_cursor,
             max_units=settings.index_max_units_per_file or 0,
         )
 
@@ -492,6 +581,9 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         processed_units = max(0, unit_cursor - 1)
         failed_units = int(progress.get("failed_units") or 0)
         ocr_units = int(progress.get("ocr_units") or 0)
+        ocr_success_units = int(progress.get("ocr_success_units") or 0)
+        symbols = int(progress.get("symbols") or 0)
+        physical_pages = int(progress.get("pages") or 0)
         last_unit_index = processed_units
         batch_counter = 0
         # 单次抢占处理的单元计数，达到上限后主动让出，避免大文档饿死其他文件
@@ -505,6 +597,11 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                     break
 
                 last_unit_index = unit.index
+                text_cursor = unit.text_cursor
+                if unit.page_no:
+                    physical_pages = unit.page_no
+                if unit.chunk_level == "function" and unit.section and (" (" not in unit.section or " (1/" in unit.section):
+                    symbols += 1
                 processed_units = unit.index
                 slice_units += 1
                 page_status = unit.status if unit.status != "OK" else "OK"
@@ -522,19 +619,16 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                 if unit.status != "OK" or not (unit.text or "").strip():
                     if unit.status == "OCR_NEEDED":
                         ocr_units += 1
+                        progress.setdefault("ocr_error", f"第 {unit.page_no} 页：{unit.error or 'OCR 未启用'}")
                     elif unit.status == "FAILED":
                         failed_units += 1
+                        progress.setdefault("parse_error", unit.error or "页面解析失败")
                 else:
-                    drafts = _split_unit_drafts(unit)
-                    for draft in drafts:
-                        header = _build_header(project, file, draft)
-                        payload = f"{header}\n{draft.text}"
-                        pending.append((draft, payload, _sha256_text(payload)))
-                    if len(pending) >= settings.index_embed_batch:
-                        next_chunk_index = await _flush_chunks(
-                            session, file, project, pending, next_chunk_index, embed_profile
-                        )
-                        pending = []
+                    if unit.ocr_used:
+                        ocr_success_units += 1
+                    next_chunk_index = await _append_unit(
+                        session, file, project, embed_profile, pending, next_chunk_index, unit
+                    )
 
                 batch_counter += 1
                 yield_to_queue = units_per_claim > 0 and slice_units >= units_per_claim
@@ -548,6 +642,8 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                             "units_done": processed_units,
                             "failed_units": failed_units,
                             "ocr_units": ocr_units,
+                            "ocr_success_units": ocr_success_units,
+                            "symbols": symbols, "pages": physical_pages,
                         }
                     )
                     await _checkpoint(
@@ -580,10 +676,20 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         file.chunks_count = next_chunk_index
         file.ocr_needed = ocr_units
         file.parse_engine = _engine_name(file)
+        file.content_metrics = {
+            **(file.content_metrics or {}),
+            **({"pages": physical_pages} if physical_pages else {}),
+            **({"functions": symbols} if file.doc_type == "code" and not text_cursor else {}),
+            "failed_units": failed_units,
+            "ocr_success_units": ocr_success_units,
+            "ocr_pending_units": ocr_units,
+        }
+        if ocr_success_units and file.parse_engine:
+            file.parse_engine = f"{file.parse_engine}+tesseract"
 
         if next_chunk_index == 0:
             file.index_status = "FAILED"
-            file.error_msg = "没有可索引的文字（可能是扫描件或空文档）"
+            file.error_msg = progress.get("ocr_error") or progress.get("parse_error") or "没有可索引的文字（可能是空文档）"
             job.status = "failed"
             job.error = file.error_msg
         else:
@@ -592,7 +698,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
             if failed_units:
                 warnings.append(f"{failed_units} 个解析单元失败")
             if ocr_units:
-                warnings.append(f"{ocr_units} 页疑似扫描件未提取文字")
+                warnings.append(f"{ocr_units} 页待识别。{progress.get('ocr_error', '')}")
             file.error_msg = "；".join(warnings)[:500] if warnings else None
             job.status = "done"
 
@@ -603,6 +709,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                 "units_total": file.pages_total,
                 "failed_units": failed_units,
                 "ocr_units": ocr_units,
+                "ocr_success_units": ocr_success_units,
                 "chunks_done": next_chunk_index,
             }
         )
@@ -614,6 +721,8 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         if next_chunk_index:
             await publish_file_embeddings(session, file.id)
         await session.commit()
+        if next_chunk_index:
+            await _refresh_links(session, file)
     finally:
         if materialized is not None and materialized.cleanup:
             try:
@@ -625,9 +734,11 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
 def _engine_name(file: FileAsset) -> str:
     """记录解析引擎，方便排查大文档性能问题。"""
     ext = (file.file_ext or "").lower()
+    if ext in IMAGE_EXTS:
+        return "image"
     if ext == ".pdf":
         try:
-            import fitz  # type: ignore  # noqa: F401
+            import pymupdf  # noqa: F401
 
             return "pymupdf"
         except ImportError:
@@ -758,7 +869,7 @@ async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: 
         if job.kind == "embed" and job.target_model:
             await mark_profile_failed_async(session, job.target_model, error)
     # 重嵌入仅改变目标模型的覆盖率，原模型的检索与文件解析状态独立。
-    if job.kind == "ingest":
+    if job.kind == "ingest" and not (job.cursor or {}).get("ocr_only"):
         file = await session.get(FileAsset, job.file_id)
         if file is not None:
             file.index_status = "PENDING" if can_retry else "FAILED"
@@ -844,7 +955,7 @@ async def run_job(job_id: uuid.UUID) -> None:
             await session.rollback()
             job = await session.get(IndexJob, job_id)
             if job is not None:
-                if isinstance(exc, SourceChangedError):
+                if isinstance(exc, SourceChangedError) and not (job.cursor or {}).get("ocr_only"):
                     # 已提交的旧检查点也一并撤销，不改原件，不用新内容替换审核指纹。
                     await _delete_file_chunks(session, job.file_id)
                     await session.execute(delete(DocumentPage).where(DocumentPage.file_id == job.file_id))

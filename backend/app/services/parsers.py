@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import codecs
 import io
+import math
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -25,13 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
-from app.services.classify import decode_text
+from app.services.classify import IMAGE_EXTS, decode_text
+from app.services.ocr import OCRUnavailable, ocr_image
 
 # 每个解析单元的目标字符数，超过后由切块阶段再按长度切
 UNIT_TARGET_CHARS = 2000
 
 # 这些格式有专门的解析器；不在表内的走纯文本流
-SUPPORTED_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"})
+SUPPORTED_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"}) | IMAGE_EXTS
 
 # 旧版 Office 二进制格式，python 生态没有可靠纯 Python 解析器
 LEGACY_OFFICE_EXTS: dict[str, str] = {
@@ -56,6 +59,8 @@ class DocumentUnit:
     status: str = "OK"                  # OK | EMPTY | OCR_NEEDED | FAILED
     error: str | None = None
     chunk_level: str = "page"           # page | slide | section | text | function
+    ocr_used: bool = False
+    text_cursor: dict | None = None     # 下一单元的流位置、章节及原始行号
 
 
 @dataclass(slots=True)
@@ -71,11 +76,11 @@ class DocumentParseError(Exception):
     """解析失败。message 面向用户，直接写进 files.error_msg。"""
 
 
-def _as_source(source: Any) -> tuple[Any, bool]:
-    """把 Path / bytes 统一成可打开的对象。返回 (对象, 是否路径)。"""
-    if isinstance(source, (str, Path)):
-        return Path(source), True
-    return io.BytesIO(source), False
+def _as_source(source: Any):
+    """路径直接交给解析库，内存输入用独立流，不移动调用方的读指针。"""
+    if _is_path(source):
+        return Path(source)
+    return io.BytesIO(source.getvalue() if isinstance(source, io.BytesIO) else source)
 
 
 def _is_path(source: Any) -> bool:
@@ -89,7 +94,7 @@ def _is_path(source: Any) -> bool:
 def _iter_pdf(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
     """PDF 逐页解析。优先使用 PyMuPDF（快），没有则退回 pypdf（纯 Python）。"""
     try:
-        import fitz  # type: ignore
+        import pymupdf as fitz
 
         return _iter_pdf_fitz(fitz, source, start_index, max_units)
     except ImportError:
@@ -101,7 +106,7 @@ def _iter_pdf_fitz(fitz: Any, source: Any, start_index: int, max_units: int) -> 
     if _is_path(source):
         doc = fitz.open(str(source))
     else:
-        doc = fitz.open(stream=source.getvalue(), filetype="pdf")
+        doc = fitz.open(stream=_as_source(source).getvalue(), filetype="pdf")
     try:
         if getattr(doc, "needs_pass", False):
             raise DocumentParseError("PDF 已加密，无法提取文字")
@@ -112,10 +117,44 @@ def _iter_pdf_fitz(fitz: Any, source: Any, start_index: int, max_units: int) -> 
             try:
                 page = doc.load_page(page_no - 1)
                 text = page.get_text("text") or ""
-                has_images = bool(page.get_images())
                 if text.strip():
                     yield DocumentUnit(index=page_no, page_no=page_no, text=text, chunk_level="page")
                 else:
+                    has_images = bool(page.get_image_info())
+                    if settings.ocr_enabled and has_images:
+                        try:
+                            # 在分配像素缓冲前缩放，灰度渲染降低扫描页峰值内存。
+                            width, height = page.rect.width, page.rect.height
+                            scale = min(settings.ocr_dpi / 72, 32000 / max(width, height),
+                                        math.sqrt(settings.ocr_max_pixels / (width * height)) * 0.995)
+                            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale),
+                                                     colorspace=fitz.csGRAY, alpha=False)
+                            try:
+                                ocr_text = ocr_image(pixmap.tobytes("png"))
+                            finally:
+                                del pixmap
+                            if ocr_text:
+                                yield DocumentUnit(
+                                    index=page_no,
+                                    page_no=page_no,
+                                    text=ocr_text,
+                                    chunk_level="page",
+                                    ocr_used=True,
+                                )
+                                continue
+                            error = "OCR 未提取到文字"
+                        except OCRUnavailable as exc:
+                            error = str(exc)
+                        except Exception as exc:
+                            error = f"OCR 页面处理失败：{exc}"[:300]
+                        yield DocumentUnit(
+                            index=page_no,
+                            page_no=page_no,
+                            status="OCR_NEEDED",
+                            error=error,
+                            chunk_level="page",
+                        )
+                        continue
                     status = "OCR_NEEDED" if has_images else "EMPTY"
                     yield DocumentUnit(
                         index=page_no, page_no=page_no, status=status, chunk_level="page"
@@ -136,7 +175,7 @@ def _iter_pdf_pypdf(source: Any, start_index: int, max_units: int) -> Iterator[D
     """pypdf 实现：纯 Python，按页懒加载，内存占用可控。"""
     from pypdf import PdfReader
 
-    reader = PdfReader(source)
+    reader = PdfReader(_as_source(source))
     if reader.is_encrypted:
         raise DocumentParseError("PDF 已加密，无法提取文字")
     total = len(reader.pages)
@@ -154,6 +193,34 @@ def _iter_pdf_pypdf(source: Any, start_index: int, max_units: int) -> Iterator[D
             if text.strip():
                 yield DocumentUnit(index=page_no, page_no=page_no, text=text, chunk_level="page")
             else:
+                if settings.ocr_enabled and has_images:
+                    try:
+                        ocr_text = "\n".join(
+                            text for image in page.images
+                            if (text := _recognize_image(image.image))
+                        )
+                        if ocr_text:
+                            yield DocumentUnit(
+                                index=page_no,
+                                page_no=page_no,
+                                text=ocr_text,
+                                chunk_level="page",
+                                ocr_used=True,
+                            )
+                            continue
+                        error = "OCR 未提取到文字"
+                    except OCRUnavailable as exc:
+                        error = str(exc)
+                    except Exception as exc:
+                        error = f"OCR 页面处理失败：{exc}"[:300]
+                    yield DocumentUnit(
+                        index=page_no,
+                        page_no=page_no,
+                        status="OCR_NEEDED",
+                        error=error,
+                        chunk_level="page",
+                    )
+                    continue
                 yield DocumentUnit(
                     index=page_no,
                     page_no=page_no,
@@ -220,14 +287,15 @@ def _docx_table_text(element: ET.Element) -> str:
 
 def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
     """流式解析 DOCX：按章节与长度产出单元。"""
-    file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+    file_obj = _as_source(source)
     with zipfile.ZipFile(file_obj) as zf:
         try:
             xml_stream = zf.open("word/document.xml")
         except KeyError as exc:
             raise DocumentParseError("DOCX 文件结构损坏：缺少 word/document.xml") from exc
 
-        stack: list[str] = []
+        stack: list[ET.Element] = []
+        table_depth = 0
         buffer: list[str] = []
         buffer_size = 0
         buffer_start_line = 1
@@ -260,19 +328,25 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
             for event, element in ET.iterparse(xml_stream, events=("start", "end")):
                 tag = _local_name(element.tag)
                 if event == "start":
-                    stack.append(tag)
+                    stack.append(element)
+                    if tag == "tbl":
+                        table_depth += 1
                     continue
 
                 # 结束事件
                 if stack:
                     stack.pop()
-                in_table = "tbl" in stack
+                if tag == "tbl":
+                    table_depth -= 1
+                    if not table_depth and stack:
+                        stack[-1].remove(element)
+                    continue
 
-                if tag == "p" and not in_table:
+                if tag == "p" and not table_depth:
                     # 先取样式与文本，再 clear，避免清空后丢失标题信息
                     level = _docx_heading_level(element)
                     text = _docx_paragraph_text(element)
-                    element.clear()
+                    stack[-1].remove(element)
                     if not text:
                         continue
                     line_counter += 1
@@ -280,7 +354,9 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
                         pending = flush(line_counter - 1)
                         if pending and pending.index >= start_index:
                             yield pending
-                        section = text
+                        if max_units and unit_index >= max_units:
+                            return
+                        section = text[:200]
                         buffer_start_line = line_counter
                         buffer = [text]
                         buffer_size = len(text)
@@ -296,9 +372,10 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
                         if max_units and unit_index >= max_units:
                             return
 
-                elif tag == "tbl" and not in_table:
+                elif tag == "tr" and table_depth == 1:
+                    # 逐行释放表格，避免保留整张大表以及大量已清空的 XML 子节点。
                     text = _docx_table_text(element)
-                    element.clear()
+                    stack[-1].remove(element)
                     if text:
                         line_counter += 1
                         if not buffer:
@@ -341,9 +418,9 @@ def _pptx_slide_text(xml_bytes: bytes) -> tuple[str, str | None]:
 
 def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
     """流式解析 PPTX：一个单元 = 一张幻灯片。"""
-    file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+    file_obj = _as_source(source)
     with zipfile.ZipFile(file_obj) as zf:
-        names = zf.namelist()
+        names = set(zf.namelist())
         slide_names = sorted(
             (n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)),
             key=_slide_sort_key,
@@ -356,7 +433,7 @@ def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
             try:
                 text, title = _pptx_slide_text(zf.read(name))
                 # 演讲者备注经常写着思路与数据来源，对检索很有价值
-                notes_name = f"ppt/notesSlides/notesSlide{page_no}.xml"
+                notes_name = f"ppt/notesSlides/notesSlide{_slide_sort_key(name)}.xml"
                 if notes_name in names:
                     notes, _ = _pptx_slide_text(zf.read(notes_name))
                     if notes:
@@ -393,7 +470,8 @@ def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
 def _detect_encoding(head: bytes) -> str:
     """根据文件头部猜测编码：UTF-8 优先，其次 GB18030。"""
     try:
-        head.decode("utf-8")
+        # 头部采样可能刚好截在 UTF-8 汉字中间，未完成的尾字不能判为 GBK。
+        codecs.getincrementaldecoder("utf-8")().decode(head, final=False)
         return "utf-8"
     except UnicodeDecodeError:
         return "gb18030"
@@ -409,10 +487,11 @@ def _open_text_stream(source: Any):
         return path.open("r", encoding=encoding, errors="replace")
     raw = source if isinstance(source, bytes) else source.getvalue()
     encoding = _detect_encoding(raw[:65536])
-    return io.StringIO(raw.decode(encoding, errors="replace"))
+    return io.TextIOWrapper(io.BytesIO(raw), encoding=encoding, errors="replace")
 
 
-def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+def _iter_text(source: Any, start_index: int = 1, max_units: int = 0,
+               cursor: dict | None = None) -> Iterator[DocumentUnit]:
     """纯文本/Markdown 流式按行解析，按标题与长度切单元。"""
     buffer: list[str] = []
     buffer_size = 0
@@ -421,7 +500,7 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
     unit_index = 0
     section: str | None = None
 
-    def flush(end_line: int) -> DocumentUnit | None:
+    def flush(end_line: int, position: int, continued: bool = False, skip_chars: int = 0) -> DocumentUnit | None:
         nonlocal buffer, buffer_size, unit_index
         # 大源码也走文本流。移除空行时同步移动原文边界，保留首行的有效缩进。
         first, last = 0, len(buffer)
@@ -442,6 +521,8 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
             line_start=buffer_start + first,
             line_end=end_line - (len(buffer) - last),
             chunk_level="text",
+            text_cursor={"position": position, "skip_chars": skip_chars, "line": end_line,
+                         "continued": continued, "section": section},
         )
         buffer = []
         buffer_size = 0
@@ -449,18 +530,37 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
 
     stream = _open_text_stream(source)
     try:
-        for raw_line in stream:
-            line_no += 1
+        continued = False
+        position = skip_chars = 0
+        if cursor and start_index > 1:
+            # TextIOWrapper 的 tell 值包含解码器状态，不能用字符数替代。
+            position = cursor["position"]
+            stream.seek(position)
+            skip_chars = cursor.get("skip_chars", 0)
+            if skip_chars:
+                stream.read(skip_chars)
+            line_no, section = cursor["line"], cursor["section"]
+            continued = cursor["continued"]
+            unit_index = start_index - 1
+        while not max_units or unit_index < max_units:
+            raw_line = stream.readline(UNIT_TARGET_CHARS * 2)
+            if not raw_line:
+                break
+            if not continued:
+                line_no += 1
             line = raw_line.rstrip("\r\n")
             stripped = line.strip()
             heading: str | None = None
-            if stripped.startswith("#"):
-                heading = stripped.lstrip("#").strip() or None
-            elif _CN_HEADING_RE.match(stripped) and len(stripped) <= 80:
+            if not continued and stripped.startswith("#"):
+                heading = stripped.lstrip("#").strip()[:200] or None
+            elif not continued and len(stripped) <= 80 and _CN_HEADING_RE.match(stripped):
                 heading = stripped
+            continued = not raw_line.endswith("\n")
 
             if heading and buffer_size > 0:
-                unit = flush(line_no - 1)
+                # 已预读到下一个标题。保留上个边界和不足一个单元的字符偏移，
+                # 避免对数百万行短文本逐行调用开销较大的 TextIOWrapper.tell()。
+                unit = flush(line_no - 1, position, skip_chars=skip_chars)
                 if unit and unit.index >= start_index:
                     yield unit
                 if max_units and unit_index >= max_units:
@@ -469,17 +569,21 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
 
             if heading:
                 section = heading
+                position, skip_chars = stream.tell(), 0
+            else:
+                skip_chars += len(raw_line)
             if not buffer:
                 buffer_start = line_no
             buffer.append(line)
             buffer_size += len(line) + 1
             if buffer_size >= UNIT_TARGET_CHARS:
-                unit = flush(line_no)
+                position, skip_chars = stream.tell(), 0
+                unit = flush(line_no, position, continued)
                 if unit and unit.index >= start_index:
                     yield unit
                 if max_units and unit_index >= max_units:
                     return
-        final = flush(line_no)
+        final = flush(line_no, stream.tell(), continued)
         if final and final.index >= start_index:
             yield final
     finally:
@@ -487,16 +591,58 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
 
 
 # ---------------------------------------------------------------------------
+# 图片 OCR
+# ---------------------------------------------------------------------------
+
+def _recognize_image(image: Any) -> str:
+    """独立图像先检查尺寸再解码，统一为灰度 PNG，兼容不支持 WebP 的引擎。"""
+    if image.width * image.height > settings.ocr_max_pixels or max(image.size) > 32000:
+        raise OCRUnavailable(f"图片超过 OCR 像素限制（{settings.ocr_max_pixels}），请缩小后重试")
+    with io.BytesIO() as buf:
+        image.convert("L").save(buf, format="PNG")
+        return ocr_image(buf.getvalue())
+
+
+def _iter_image(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+    """多页 TIFF 按帧处理，单帧识别失败不阻塞其它页。"""
+    from PIL import Image
+
+    if not settings.ocr_enabled:
+        if start_index == 1:
+            yield DocumentUnit(index=1, page_no=1, status="OCR_NEEDED", error="OCR 未启用")
+        return
+    try:
+        image = Image.open(_as_source(source))
+    except Exception as exc:
+        yield DocumentUnit(index=start_index, page_no=start_index, status="FAILED", error=f"图片读取失败：{exc}"[:300])
+        return
+    with image:
+        total = getattr(image, "n_frames", 1)
+        for page in range(start_index, min(total, max_units or total) + 1):
+            try:
+                image.seek(page - 1)
+                text = _recognize_image(image)
+                if not text:
+                    raise OCRUnavailable("OCR 未提取到文字")
+                yield DocumentUnit(index=page, page_no=page, text=text, ocr_used=True)
+            except OCRUnavailable as exc:
+                yield DocumentUnit(index=page, page_no=page, status="OCR_NEEDED", error=str(exc))
+            except Exception as exc:
+                yield DocumentUnit(index=page, page_no=page, status="FAILED", error=f"图片 OCR 失败：{exc}"[:300])
+
+
+# ---------------------------------------------------------------------------
 # 源码（tree-sitter，单文件体积有限，整文件读入）
 # ---------------------------------------------------------------------------
 
-def _iter_code(source: Any, language: str | None, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
+def _iter_code(source: Any, language: str | None, start_index: int = 1, max_units: int = 0,
+               cursor: dict | None = None) -> Iterator[DocumentUnit]:
     """源码按函数/类切分；文件过大时退化为文本流。"""
     if _is_path(source):
         path = Path(source)
         size = path.stat().st_size
         if size > settings.parse_max_code_bytes:
-            yield from _iter_text(source, start_index, max_units)
+            yield from _iter_text(source, start_index, max_units, cursor)
             return
         raw = path.read_bytes()
     else:
@@ -530,11 +676,12 @@ def iter_units(
     doc_type: str | None = None,
     start_index: int = 1,
     max_units: int = 0,
+    text_cursor: dict | None = None,
 ) -> Iterator[DocumentUnit]:
     """按文件类型产出解析单元。source 可以是本地路径、bytes 或 BytesIO。
 
     start_index 用于断点续跑：解析器直接从指定单元开始产出（PDF/PPT 随机访问，
-    文本流会跳过前面单元），避免重启后从头再解析几十万页。
+    文本流有检查点时直接 seek，无检查点则兼容旧任务顺序跳过）。
     """
     ext = Path(file_name).suffix.lower()
     legacy_tip = LEGACY_OFFICE_EXTS.get(ext)
@@ -544,7 +691,7 @@ def iter_units(
     if doc_type == "code" or ext in {".py", ".c", ".h", ".cpp", ".cc", ".hpp", ".java",
                                       ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs",
                                       ".cs", ".php", ".rb", ".sql", ".sh", ".ps1"}:
-        yield from _iter_code(source, language, start_index, max_units)
+        yield from _iter_code(source, language, start_index, max_units, text_cursor)
         return
 
     if ext == ".pdf":
@@ -556,9 +703,12 @@ def iter_units(
     if ext == ".pptx":
         yield from _iter_pptx(source, start_index, max_units)
         return
+    if ext in IMAGE_EXTS:
+        yield from _iter_image(source, start_index, max_units)
+        return
 
     # 其它文本类文件
-    yield from _iter_text(source, start_index, max_units)
+    yield from _iter_text(source, start_index, max_units, text_cursor)
 
 
 def count_units(file_name: str, source: Any) -> int:
@@ -567,7 +717,7 @@ def count_units(file_name: str, source: Any) -> int:
     try:
         if ext == ".pdf":
             try:
-                import fitz  # type: ignore
+                import pymupdf as fitz
 
                 doc = fitz.open(str(source)) if _is_path(source) else fitz.open(stream=source, filetype="pdf")
                 try:
@@ -577,11 +727,15 @@ def count_units(file_name: str, source: Any) -> int:
             except ImportError:
                 from pypdf import PdfReader
 
-                return len(PdfReader(source).pages)
+                return len(PdfReader(_as_source(source)).pages)
         if ext == ".pptx":
-            file_obj = str(source) if _is_path(source) else io.BytesIO(source)
+            file_obj = _as_source(source)
             with zipfile.ZipFile(file_obj) as zf:
                 return sum(1 for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n))
+        if ext in IMAGE_EXTS and settings.ocr_enabled:
+            from PIL import Image
+            with Image.open(_as_source(source)) as image:
+                return getattr(image, "n_frames", 1)
     except Exception:
         return 0
     return 0

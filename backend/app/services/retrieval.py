@@ -25,6 +25,7 @@ from app.core.config import settings
 from app.core.lexical import chunk_body, lexical_score, search_terms, terms
 from app.models.entities import DocumentChunk, FileAsset, Project
 from app.services.embedding_profiles import embed_texts, resolve_active_profile
+from app.services.file_versions import latest_version
 from app.services.vector_store import vector_store
 
 logger = logging.getLogger("myrag.retrieval")
@@ -114,8 +115,7 @@ class RetrievalHit:
 def _apply_filters(stmt: Select, filters: SearchFilters) -> Select:
     """把结构化条件拼到查询上。项目状态与软删除在这里统一把关。"""
     stmt = stmt.where(
-        FileAsset.is_deleted.is_(False),
-        FileAsset.index_status == "READY",
+        latest_version(ready=True),
         Project.status.in_(SEARCHABLE_PROJECT_STATUS),
     )
     if filters.year is not None:

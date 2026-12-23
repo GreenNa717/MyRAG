@@ -36,6 +36,9 @@ export interface Citation {
 /** 引用原文预览（点击角标后拉取）。 */
 export interface ChunkPreview {
   chunk_id: string;
+  file_id: string;
+  version_no: number;
+  related_files: RelatedFile[];
   file_name: string;
   relative_path: string;
   doc_type: string;
@@ -136,6 +139,10 @@ export interface ProjectFile {
   error_msg: string | null;
   content_metrics: Record<string, number | string>;
   version_no: number;
+  parent_file_id?: string | null;
+  active_version: number | null;
+  version_count?: number;
+  related_files?: RelatedFile[];
   source_id?: string | null;
   pages_total?: number;
   pages_done?: number;
@@ -143,12 +150,49 @@ export interface ProjectFile {
   ocr_needed?: number;
   parse_engine?: string | null;
   job_status?: string | null;
-  job_progress?: Record<string, number> | null;
+  job_progress?: Record<string, number | string> | null;
   job_error?: string | null;
+}
+
+/** 报告与源码之间的互指文件。 */
+export interface RelatedFile {
+  id: string;
+  chunk_id: string;
+  excerpt: string;
+  line: number | null;
+  page: number | null;
+  section: string;
+  symbol: string | null;
+  file_name: string;
+  doc_type: "code" | "report" | "rule" | "ppt" | "other";
+  relation: "源码" | "报告";
+  confidence: number;
+  reason?: string | null;
+}
+
+/** 同一来源路径的历史版本。 */
+export interface FileVersion {
+  id: string;
+  file_name: string;
+  relative_path: string;
+  version_no: number;
+  parent_file_id: string | null;
+  index_status: string;
+  file_size: number;
+  sha256: string;
+  uploader: string | null;
+  graduated: boolean;
+  mtime: string | null;
+  lines: number | null;
+  functions: number | null;
+  pages: number | null;
+  chunk_id: string | null;
+  created_at: string | null;
 }
 
 /** 项目详情 = 卡片信息 + 文件清单。 */
 export interface ProjectDetail extends ProjectCard {
+  ocr_enabled: boolean;
   files: ProjectFile[];
 }
 
@@ -184,7 +228,7 @@ export interface SimilarVersion {
   existing_file_id: string;
   existing_file_name: string;
   score: number;
-  newer: "current" | "existing";
+  newer: "current" | "existing" | "equal" | "unknown";
   completeness: "current" | "existing" | "equal" | "unknown";
   current_lines: number;
   existing_lines: number;

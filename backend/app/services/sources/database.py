@@ -26,8 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.core.config import settings
 from app.core.secrets import mask_config
-from app.services.classify import decode_text, detect_doc_type, detect_language
-from app.services.scanner import PREVIEW_LIMIT, TEXT_EXTS, ScanIssue, ScannedFile
+from app.services.classify import detect_doc_type, detect_language, should_skip_file
+from app.services.scanner import ScanIssue, ScannedFile, preview_of
 from app.services.sources.base import Materialized, SourceError, SourceGroup, new_temp_path
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -175,12 +175,15 @@ class DatabaseAdapter:
                         file_name = f"{pk}{ext or '.txt'}"
                     if not ext:
                         ext = Path(file_name).suffix.lower() or ".txt"
+                    if not Path(file_name).suffix:
+                        file_name += ext
+                    if should_skip_file(Path(file_name), len(payload)):
+                        continue
 
                     rel = f"{group.key}/{file_name}" if group.key else file_name
                     sha = hashlib.sha256(payload).hexdigest()
-                    preview = ""
-                    if ext in TEXT_EXTS:
-                        preview = decode_text(payload[: settings.scan_head_bytes])[:PREVIEW_LIMIT]
+                    lines = payload.count(b"\n") + int(not payload.endswith(b"\n"))
+                    preview, metrics = preview_of(payload[:settings.scan_head_bytes], ext, len(payload), lines)
                     files.append(
                         ScannedFile(
                             relative_path=rel,
@@ -193,7 +196,7 @@ class DatabaseAdapter:
                             mtime=None,
                             origin_archive=None,
                             preview=preview,
-                            metrics={"bytes": len(payload)},
+                            metrics=metrics,
                             locator={"pk": str(pk), "file_name": file_name, "ext": ext},
                         )
                     )

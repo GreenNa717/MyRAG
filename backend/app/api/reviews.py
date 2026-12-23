@@ -20,6 +20,7 @@ from app.api.deps import require_admin
 from app.core.db import get_session
 from app.models.entities import FileAsset, Project, ProjectMember, ReviewTask, UploadBatch, User
 from app.services.ingest import enqueue_ingest
+from app.services.file_versions import assign_versions
 from app.services.review import existing_files, lock_source_inventory, summarize_suggestion
 
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
@@ -194,7 +195,7 @@ async def approve_review(
     # 全部重复时正常办结审核单，保留投递记录，不创建空项目。
     project = None
     if approved and body.project_id is not None:
-        project = await session.get(Project, body.project_id)
+        project = await session.get(Project, body.project_id, with_for_update=True)
         if project is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "目标项目不存在")
         if project.status == "archived":
@@ -224,8 +225,8 @@ async def approve_review(
         )
 
     if project is not None:
+        await assign_versions(session, project.id, approved)
         for f in approved:
-            f.project_id = project.id
             f.index_status = "PENDING"
             f.error_msg = None
 

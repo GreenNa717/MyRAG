@@ -194,6 +194,9 @@ class VectorStore:
         conditions: list[str] = [
             "f.is_deleted = FALSE",
             "f.index_status = 'READY'",
+            # 与 file_versions.latest_version(ready=True) 保持一致，先排除历史版再取 Top-K。
+            "NOT EXISTS (SELECT 1 FROM files n WHERE NOT n.is_deleted AND n.index_status = 'READY' "
+            "AND COALESCE(n.version_group,n.id) = COALESCE(f.version_group,f.id) AND n.version_no > f.version_no)",
             "p.status IN ('draft', 'archived')",
         ]
         joins: list[str] = []

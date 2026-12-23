@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import DocumentChunk, FileAsset, Project
+from app.services.file_versions import latest_version, source_scope
 from app.services.retrieval import RetrievalHit, SearchFilters, hybrid_retrieve
 
 # 推荐的项目数量上限
@@ -39,7 +40,7 @@ def _body_of(hit: RetrievalHit) -> str:
     return hit.content.split("-" * 40, 1)[-1].strip()
 
 
-async def _profile_projects(session: AsyncSession, project_ids: list[str]) -> dict[str, dict]:
+async def _profile_projects(session: AsyncSession, project_ids: list[str], source_ids: list[str] | None) -> dict[str, dict]:
     """批量取项目的资料构成，用于生成理由与避坑条目。
 
     返回 {project_id: {files, by_type, failed, chunks, code_files}}。
@@ -50,7 +51,7 @@ async def _profile_projects(session: AsyncSession, project_ids: list[str]) -> di
     file_rows = (
         await session.execute(
             select(FileAsset.project_id, FileAsset.doc_type, func.count(FileAsset.id))
-            .where(FileAsset.project_id.in_(project_ids), FileAsset.is_deleted.is_(False))
+            .where(FileAsset.project_id.in_(project_ids), latest_version(), source_scope(source_ids))
             .group_by(FileAsset.project_id, FileAsset.doc_type)
         )
     ).all()
@@ -59,7 +60,7 @@ async def _profile_projects(session: AsyncSession, project_ids: list[str]) -> di
             select(FileAsset.project_id, func.count(FileAsset.id))
             .where(
                 FileAsset.project_id.in_(project_ids),
-                FileAsset.is_deleted.is_(False),
+                latest_version(), source_scope(source_ids),
                 FileAsset.index_status == "FAILED",
             )
             .group_by(FileAsset.project_id)
@@ -69,8 +70,7 @@ async def _profile_projects(session: AsyncSession, project_ids: list[str]) -> di
         await session.execute(
             select(DocumentChunk.project_id, func.count(DocumentChunk.id))
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.project_id.in_(project_ids), FileAsset.index_status == "READY",
-                   FileAsset.is_deleted.is_(False))
+            .where(DocumentChunk.project_id.in_(project_ids), latest_version(ready=True), source_scope(source_ids))
             .group_by(DocumentChunk.project_id)
         )
     ).all()
@@ -189,7 +189,7 @@ def _reusable_from_hits(hits: list[RetrievalHit]) -> list[dict]:
 
 
 async def _reusable_fallback(
-    session: AsyncSession, project_ids: list[str]
+    session: AsyncSession, project_ids: list[str], source_ids: list[str] | None
 ) -> list[dict]:
     """没有命中时，直接从推荐项目里挑几段代码，保证清单不空。"""
     if not project_ids:
@@ -202,8 +202,7 @@ async def _reusable_fallback(
             .where(
                 DocumentChunk.project_id.in_(project_ids),
                 DocumentChunk.doc_type == "code",
-                FileAsset.index_status == "READY",
-                FileAsset.is_deleted.is_(False),
+                latest_version(ready=True), source_scope(source_ids),
             )
             .order_by(DocumentChunk.project_id, DocumentChunk.chunk_index)
             .limit(MAX_REUSABLE_ITEMS)
@@ -421,11 +420,11 @@ async def build_strategy_plan(
     reusable = _reusable_from_hits(hits) if hits else []
     if not reusable:
         reusable = await _reusable_fallback(
-            session, [item["project_id"] for item in similar]
+            session, [item["project_id"] for item in similar], source_ids
         )
 
     # 4) 避坑指南：资料现状 + 报告原话
-    profiles = await _profile_projects(session, [item["project_id"] for item in similar])
+    profiles = await _profile_projects(session, [item["project_id"] for item in similar], source_ids)
     pitfalls = _dedupe_pitfalls(
         _pitfalls_from_data(similar, profiles) + _pitfalls_from_hits(hits)
     )

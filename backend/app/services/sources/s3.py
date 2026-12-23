@@ -25,15 +25,13 @@ from typing import Any
 from app.core.config import settings
 from app.core.secrets import mask_config
 from app.services.classify import (
-    decode_text,
     detect_doc_type,
     detect_language,
     is_ignored_dir,
     should_skip_file,
 )
 from app.services.scanner import (
-    PREVIEW_LIMIT,
-    TEXT_EXTS,
+    preview_of,
     ScanIssue,
     ScannedFile,
     scan_zip_file,
@@ -318,10 +316,11 @@ class S3Adapter:
         return await asyncio.to_thread(_groups)
 
     def _stream_object(self, key: str) -> tuple[str, bytes, int, int]:
-        """流式读取对象，返回 (sha256, head_bytes, size, newline_count)。"""
+        """流式读取对象，返回 (sha256, head_bytes, size, line_count)。"""
         digest = hashlib.sha256()
         head = bytearray()
         newlines = 0
+        last = b""
         size = 0
         with self._open("GET", key) as response:
             while True:
@@ -333,7 +332,8 @@ class S3Adapter:
                 if len(head) < settings.scan_head_bytes:
                     head.extend(chunk[: settings.scan_head_bytes - len(head)])
                 newlines += chunk.count(b"\n")
-        return digest.hexdigest(), bytes(head), size, newlines
+                last = chunk[-1:]
+        return digest.hexdigest(), bytes(head), size, newlines + int(last not in (b"", b"\n"))
 
     def _download_to_temp(self, key: str) -> Path:
         """流式下载对象到临时文件。"""
@@ -381,14 +381,12 @@ class S3Adapter:
             if should_skip_file(Path(file_name), size):
                 continue
             try:
-                sha, head, actual_size, _ = self._stream_object(key)
+                sha, head, actual_size, lines = self._stream_object(key)
             except SourceError as exc:
                 issues.append(ScanIssue(rel, f"读取失败：{exc}"))
                 continue
 
-            preview = ""
-            if ext in TEXT_EXTS:
-                preview = decode_text(head)[:PREVIEW_LIMIT]
+            preview, metrics = preview_of(head, ext, actual_size, lines)
             files.append(
                 ScannedFile(
                     relative_path=rel,
@@ -401,7 +399,7 @@ class S3Adapter:
                     mtime=None,
                     origin_archive=None,
                     preview=preview,
-                    metrics={"bytes": actual_size},
+                    metrics=metrics,
                     locator={"key": key},
                 )
             )

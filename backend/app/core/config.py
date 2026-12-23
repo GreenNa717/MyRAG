@@ -130,6 +130,12 @@ class Settings(BaseSettings):
     index_max_units_per_file: int = 0
     # 扫描件是否启用 OCR（关闭时仅标记 OCR_NEEDED）
     ocr_enabled: bool = False
+    # OCR 由外部 Tesseract 命令提供，语言包可按部署环境调整
+    ocr_command: str = "tesseract"
+    ocr_languages: str = "chi_sim+eng"
+    ocr_dpi: PositiveInt = 220
+    ocr_timeout: PositiveInt = 120
+    ocr_max_pixels: PositiveInt = 16_000_000
 
     # ---------- 检索参数 ----------
     retrieval_top_k_vector: int = 20

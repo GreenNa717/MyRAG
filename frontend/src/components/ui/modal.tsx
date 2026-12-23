@@ -67,9 +67,9 @@ export function Modal({
       >
         <header className="relative shrink-0 border-b border-line px-6 py-4 text-center">
           {kicker ? <div className="label-mono">{kicker}</div> : null}
-          <h2 className="mt-0.5 font-serif text-[17px] font-semibold text-ink">{title}</h2>
+          <h2 className="mt-0.5 break-all px-5 font-serif text-[17px] font-semibold text-ink">{title}</h2>
           {description ? (
-            <p className="mx-auto mt-1 max-w-[460px] text-[12px] leading-relaxed text-ink3">{description}</p>
+            <p className="mx-auto mt-1 max-w-[460px] break-all text-[12px] leading-relaxed text-ink3">{description}</p>
           ) : null}
           <button
             type="button"

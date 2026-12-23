@@ -123,6 +123,7 @@ class FileAsset(Base):
     file_size: Mapped[int] = mapped_column(nullable=False)
     mtime: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    version_group: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     parent_file_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("files.id", ondelete="SET NULL"))
     uploaded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     index_status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="PENDING")
@@ -137,6 +138,24 @@ class FileAsset(Base):
     is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class FileLink(Base):
+    """报告与源码之间的可追溯关系。方向固定为报告 -> 源码，避免前端重复建边。"""
+
+    __tablename__ = "file_links"
+
+    report_file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), primary_key=True
+    )
+    code_file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), primary_key=True
+    )
+    relation_type: Mapped[str] = mapped_column(String(24), primary_key=True, server_default="companion")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default="0.5")
+    reason: Mapped[str | None] = mapped_column(Text)
+    anchors: Mapped[list[dict]] = mapped_column(JSONB, nullable=False, server_default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class ReviewTask(Base):

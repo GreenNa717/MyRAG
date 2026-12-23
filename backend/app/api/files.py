@@ -35,8 +35,10 @@ from app.models.entities import (
     UploadBatch,
     User,
 )
-from app.services.permissions import allowed_source_ids
+from app.services.permissions import allowed_source_ids, source_visible
 from app.services.retrieval import SEARCHABLE_PROJECT_STATUS
+from app.services.file_links import related_files
+from app.services.file_versions import upload_path, version_group
 from app.services.review import build_suggestion
 from app.services.scanner import ScanIssue, scan_directory
 from app.services.sources.registry import get_upload_source
@@ -109,6 +111,9 @@ async def _create_batch_from_dir(
 
     source = await get_upload_source(session)
     for item in files:
+        # 批次目录和随机前缀仅供物理定位，文件名恢复为用户看到的原名。
+        if not item.origin_archive:
+            item.file_name = upload_path(item.relative_path)
         session.add(
             FileAsset(
                 batch_id=batch.id,
@@ -394,7 +399,7 @@ async def preview_chunk(
             select(DocumentChunk, FileAsset)
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
             .join(Project, Project.id == DocumentChunk.project_id)
-            .where(DocumentChunk.id == chunk_id, FileAsset.index_status == "READY",
+            .where(DocumentChunk.id == chunk_id, FileAsset.project_id == Project.id, FileAsset.index_status == "READY",
                    FileAsset.is_deleted.is_(False), Project.status.in_(SEARCHABLE_PROJECT_STATUS))
         )
     ).first()
@@ -403,12 +408,16 @@ async def preview_chunk(
 
     chunk, file = row
     allowed = await allowed_source_ids(session, user)
-    if allowed is not None and file.source_id is not None and str(file.source_id) not in allowed:
+    if not source_visible(allowed, file.source_id):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该片段")
 
     body = chunk_body(chunk.content)
+    related = await related_files(session, file.project_id, allowed, file.id, chunk.id)
     return {
         "chunk_id": str(chunk.id),
+        "file_id": str(file.id),
+        "version_no": file.version_no,
+        "related_files": related.get(file.id, []),
         "file_name": file.file_name,
         "relative_path": file.relative_path,
         "doc_type": chunk.doc_type,
@@ -423,3 +432,78 @@ async def preview_chunk(
         "chunk_level": chunk.chunk_level,
         "content": body,
     }
+
+
+def _file_summary(file: FileAsset, uploader: User | None, first_chunk: uuid.UUID | None) -> dict:
+    return {
+        "id": str(file.id),
+        "file_name": file.file_name,
+        "relative_path": file.relative_path,
+        "version_no": file.version_no,
+        "parent_file_id": str(file.parent_file_id) if file.parent_file_id else None,
+        "index_status": file.index_status,
+        "file_size": file.file_size,
+        "sha256": file.sha256_hash,
+        "uploader": uploader.display_name if uploader else None,
+        "graduated": bool(uploader and uploader.status == "graduated"),
+        "mtime": file.mtime.isoformat() if file.mtime else None,
+        "lines": file.content_metrics.get("lines"),
+        "functions": file.content_metrics.get("functions"),
+        "pages": file.content_metrics.get("pages"),
+        "chunk_id": str(first_chunk) if first_chunk and file.index_status == "READY" else None,
+        "created_at": file.created_at.isoformat() if file.created_at else None,
+    }
+
+
+async def _accessible_file(
+    file_id: uuid.UUID,
+    user: User,
+    session: AsyncSession,
+) -> FileAsset:
+    file = await session.scalar(select(FileAsset).join(Project, Project.id == FileAsset.project_id).where(
+        FileAsset.id == file_id, FileAsset.is_deleted.is_(False), FileAsset.index_status != "SKIPPED",
+        Project.status.in_(SEARCHABLE_PROJECT_STATUS),
+    ))
+    if file is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在")
+    allowed = await allowed_source_ids(session, user)
+    if not source_visible(allowed, file.source_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该文件")
+    return file
+
+
+@router.get("/files/{file_id}/versions")
+async def list_file_versions(
+    file_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """查看同一项目、同一来源路径的版本链。历史版本只读，不返回文件内容。"""
+    file = await _accessible_file(file_id, user, session)
+    rows = await session.execute(
+        select(FileAsset, User, DocumentChunk.id)
+        .outerjoin(User, User.id == FileAsset.uploaded_by)
+        .outerjoin(DocumentChunk, (DocumentChunk.file_id == FileAsset.id) & (DocumentChunk.chunk_index == 0))
+        .where(FileAsset.project_id == file.project_id, FileAsset.source_id == file.source_id,
+               version_group() == (file.version_group or file.id), FileAsset.is_deleted.is_(False),
+               FileAsset.index_status != "SKIPPED")
+        .order_by(FileAsset.version_no.desc())
+    )
+    versions = [_file_summary(*row) for row in rows]
+    return {
+        "file_id": str(file.id),
+        "active_id": next((v["id"] for v in versions if v["index_status"] == "READY"), None),
+        "versions": versions,
+    }
+
+
+@router.get("/files/{file_id}/links")
+async def list_file_links(
+    file_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """查看报告与源码的双向互指关系。"""
+    file = await _accessible_file(file_id, user, session)
+    related = await related_files(session, file.project_id, await allowed_source_ids(session, user), file.id)
+    return {"file_id": str(file.id), "links": related.get(file.id, [])}

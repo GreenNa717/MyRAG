@@ -28,12 +28,15 @@ from app.models.entities import (
     User,
 )
 
+from app.services.file_versions import latest_version, source_scope
+from app.services.permissions import allowed_source_ids
+
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
 
 @router.get("/summary")
 async def summary(
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """一次性返回仪表盘需要的全部聚合值。"""
@@ -47,13 +50,14 @@ async def summary(
         ).all()
     )
     # 只有审核后归入项目的文件属于档案，待审、退回、未勾选的文件不占索引队列。
-    archived_files = (FileAsset.project_id.is_not(None), FileAsset.is_deleted.is_(False))
+    scope = source_scope(await allowed_source_ids(session, user))
+    archived_files = (FileAsset.project_id.is_not(None), latest_version(), scope)
     file_total, storage_bytes = (await session.execute(
         select(func.count(FileAsset.id), func.sum(FileAsset.file_size)).where(*archived_files)
     )).one()
     chunk_total = await session.scalar(
         select(func.count(DocumentChunk.id)).join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-        .where(*archived_files, FileAsset.index_status == "READY")
+        .where(FileAsset.project_id.is_not(None), latest_version(ready=True), scope)
     )
 
     # 2) 待审队列
@@ -136,7 +140,7 @@ async def summary(
         await session.execute(
             select(Project.id, Project.name, func.count(FileAsset.id))
             .join(FileAsset, FileAsset.project_id == Project.id)
-            .where(FileAsset.index_status == "FAILED", FileAsset.is_deleted.is_(False))
+            .where(FileAsset.index_status == "FAILED", *archived_files)
             .group_by(Project.id, Project.name)
             .order_by(func.count(FileAsset.id).desc())
             .limit(10)

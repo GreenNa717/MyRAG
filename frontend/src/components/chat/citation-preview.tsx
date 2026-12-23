@@ -9,23 +9,35 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { RelatedLinks } from "@/components/archive/related-links";
 import { Badge } from "@/components/ui/badge";
 import { CodeBlock } from "@/components/ui/code-block";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { Modal } from "@/components/ui/modal";
 import { previewChunk } from "@/lib/api";
 import { DOC_TYPE_LABEL } from "@/lib/format";
-import type { ChunkPreview } from "@/lib/types";
+import type { ChunkPreview, RelatedFile } from "@/lib/types";
 
 export function CitationPreview({
-  chunkId,
-  excerpt,
+  chunkId: originalId,
+  excerpt: originalExcerpt,
   onClose,
 }: {
   chunkId: string | null;
   excerpt?: string;
   onClose: () => void;
 }) {
+  return originalId ? (
+    <PreviewBody key={originalId} originalId={originalId} originalExcerpt={originalExcerpt} onClose={onClose} />
+  ) : null;
+}
+
+function PreviewBody({ originalId, originalExcerpt, onClose }: {
+  originalId: string; originalExcerpt?: string; onClose: () => void;
+}) {
+  const [target, setTarget] = useState<RelatedFile | null>(null);
+  const chunkId = target?.chunk_id ?? originalId;
+  const excerpt = target?.excerpt ?? originalExcerpt;
   const [loaded, setData] = useState<ChunkPreview | null>(null);
   const data = loaded?.chunk_id === chunkId ? loaded : null;
   const [loading, setLoading] = useState(false);
@@ -68,9 +80,14 @@ export function CitationPreview({
       open={Boolean(chunkId)}
       onClose={onClose}
       title={data?.file_name ?? "引用原文"}
-      kicker="SOURCE · 原文片段"
+      kicker={`SOURCE · 原文片段${data ? ` · v${data.version_no}` : ""}`}
       description={data?.relative_path}
       width="lg"
+      footer={target ? (
+        <button type="button" className="cursor-pointer text-[12px] text-accent hover:underline" onClick={() => setTarget(null)}>
+          返回初始片段
+        </button>
+      ) : undefined}
     >
       {loading ? <LoadingBlock label="正在读取原文" /> : null}
       {error ? <Alert tone="danger">{error}</Alert> : null}
@@ -122,6 +139,12 @@ export function CitationPreview({
             </pre>
           )}
 
+          {data.related_files.length ? (
+            <div className="flex flex-col gap-2 border-t border-line pt-3">
+              <span className="label-mono">{data.doc_type === "code" ? "反查报告" : "查看相关源码"}</span>
+              <RelatedLinks links={data.related_files} onOpen={setTarget} />
+            </div>
+          ) : null}
           <p className="text-center text-[11.5px] text-ink3">
             预览只读取索引里的切片，不会改动 NAS 上的原始文件。
           </p>

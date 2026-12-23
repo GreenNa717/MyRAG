@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import AsyncSessionLocal
 from app.models.entities import DocumentChunk, FileAsset, Project, ToolAuditLog, User
-from app.services.permissions import allowed_source_ids
+from app.services.permissions import allowed_source_ids, source_visible
 from app.services.retrieval import SearchFilters, hybrid_retrieve
 
 Handler = Callable[[AsyncSession, User, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -59,14 +59,17 @@ async def _tool_get_chunk(session: AsyncSession, user: User, args: dict[str, Any
         await session.execute(
             select(DocumentChunk, FileAsset)
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.id == cid, FileAsset.index_status == "READY", FileAsset.is_deleted.is_(False))
+            .join(Project, Project.id == FileAsset.project_id)
+            .where(DocumentChunk.id == cid, DocumentChunk.project_id == Project.id,
+                   Project.status.in_(("draft", "archived")), FileAsset.index_status == "READY",
+                   FileAsset.is_deleted.is_(False))
         )
     ).first()
     if row is None:
         raise ValueError("片段不存在")
     chunk, file = row
     allowed = await allowed_source_ids(session, user)
-    if allowed is not None and file.source_id is not None and str(file.source_id) not in allowed:
+    if not source_visible(allowed, file.source_id):
         raise PermissionError("无权访问该片段")
     body = chunk.content.split("-" * 40, 1)[-1].strip()
     return {
@@ -116,23 +119,12 @@ async def _tool_reindex_project(session: AsyncSession, user: User, args: dict[st
     project = await session.get(Project, pid)
     if project is None:
         raise ValueError("项目不存在")
-    files = (
-        await session.execute(
-            select(FileAsset).where(
-                FileAsset.project_id == pid,
-                FileAsset.is_deleted.is_(False),
-                FileAsset.index_status.in_(("PENDING", "FAILED")),
-            )
-        )
-    ).scalars().all()
+    if project.status == "archived":
+        raise ValueError("项目已归档，不能重跑索引")
     # 延迟导入，避免 worker 模块与工具层循环依赖
-    from app.services.ingest import enqueue_ingest
+    from app.services.ingest import enqueue_project_ingest
 
-    for file in files:
-        file.index_status = "PENDING"
-        file.error_msg = None
-        await enqueue_ingest(session, file)
-    return {"project_id": str(pid), "queued": len(files)}
+    return {"project_id": str(pid), "queued": await enqueue_project_ingest(session, pid)}
 
 
 TOOLS: dict[str, ToolSpec] = {

@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from app.core.config import settings
+
 # 入库时直接跳过的目录：依赖、构建产物、版本库、虚拟环境
 IGNORE_DIRS: frozenset[str] = frozenset(
     {
@@ -47,7 +49,7 @@ IGNORE_EXTS: frozenset[str] = frozenset(
 )
 
 # 纯数据类文件：超过该体积就跳过，避免几百万行日志撑爆向量库
-DATA_EXTS: frozenset[str] = frozenset({".csv", ".json", ".log", ".txt"})
+DATA_EXTS: frozenset[str] = frozenset({".csv", ".json", ".log"})
 DATA_SIZE_LIMIT = 2 * 1024 * 1024  # 2MB
 
 # 语言判定表，键为小写扩展名
@@ -79,6 +81,7 @@ LANG_BY_EXT: dict[str, str] = {
 # 文档类型判定表
 CODE_EXTS = set(LANG_BY_EXT)
 REPORT_EXTS = frozenset({".pdf", ".doc", ".docx", ".md", ".markdown", ".tex", ".txt", ".rtf"})
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"})
 PPT_EXTS = frozenset({".ppt", ".pptx", ".key"})
 
 # 文件名或路径里出现这些词，判为赛题/规则类文档
@@ -93,6 +96,8 @@ def is_ignored_dir(name: str) -> bool:
 def should_skip_file(path: Path, size: int) -> bool:
     """文件是否应当整体跳过（不看内容）。"""
     ext = path.suffix.lower()
+    if ext in IMAGE_EXTS:
+        return not settings.ocr_enabled
     if ext in IGNORE_EXTS:
         return True
     if ext in DATA_EXTS and size > DATA_SIZE_LIMIT:
@@ -115,7 +120,7 @@ def detect_doc_type(file_name: str, relative_path: str = "") -> str:
         return "code"
     if ext in PPT_EXTS:
         return "ppt"
-    if ext in REPORT_EXTS:
+    if ext in REPORT_EXTS or ext in IMAGE_EXTS:
         haystack = f"{relative_path}/{file_name}"
         if RULE_HINT_RE.search(haystack):
             return "rule"

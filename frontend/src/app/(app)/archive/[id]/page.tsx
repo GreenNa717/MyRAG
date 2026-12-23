@@ -11,6 +11,9 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { FileHistory, type PreviewTarget } from "@/components/archive/file-history";
+import { RelatedLinks } from "@/components/archive/related-links";
+import { CitationPreview } from "@/components/chat/citation-preview";
 import { useCurrentUser } from "@/components/session-provider";
 import { Badge, docTypeTone, indexTone, projectTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,7 +21,7 @@ import { Card, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { IconArrowLeft, IconChat, IconFile, IconLock, IconRefresh } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
-import { archiveProject, getProject } from "@/lib/api";
+import { archiveProject, getProject, reindexProject } from "@/lib/api";
 import {
   DOC_TYPE_LABEL,
   INDEX_STATUS_LABEL,
@@ -26,7 +29,7 @@ import {
   formatBytes,
   formatDateTime,
 } from "@/lib/format";
-import type { ProjectDetail } from "@/lib/types";
+import type { ProjectDetail, ProjectFile } from "@/lib/types";
 
 export default function ProjectDetailPage() {
   const params = useParams<{ id: string }>();
@@ -39,6 +42,10 @@ export default function ProjectDetailPage() {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [history, setHistory] = useState<ProjectFile | null>(null);
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
 
   /** 拉取项目详情。 */
   const load = useCallback(async () => {
@@ -63,9 +70,24 @@ export default function ProjectDetailPage() {
     const counts: Record<string, number> = {};
     project?.files.forEach((file) => {
       counts[file.index_status] = (counts[file.index_status] ?? 0) + 1;
+      if (file.active_version != null && file.index_status !== "READY") counts.READY = (counts.READY ?? 0) + 1;
     });
     return counts;
   }, [project]);
+
+  async function retryIndex() {
+    setRetrying(true);
+    setRetryError("");
+    try {
+      const result = await reindexProject(projectId);
+      setNotice(result.message);
+      await load();
+    } catch (err) {
+      setRetryError(err instanceof Error ? err.message : "重试索引失败");
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   /** 执行归档锁死。 */
   async function handleArchive() {
@@ -108,6 +130,11 @@ export default function ProjectDetailPage() {
   }
 
   const archived = project.status === "archived";
+  const pendingOcr = project.files.some((file) => file.ocr_needed);
+  const canRetry = project.files.some((file) =>
+    !["running", "pending"].includes(file.job_status ?? "") &&
+    (file.index_status === "FAILED" || (project.ocr_enabled && file.ocr_needed)),
+  );
 
   return (
     <div className="page-wrap pb-16">
@@ -152,6 +179,10 @@ export default function ProjectDetailPage() {
         <Alert tone="ok" className="mb-4">
           {notice}
         </Alert>
+      ) : null}
+      {retryError ? <Alert tone="danger" className="mb-4">{retryError}</Alert> : null}
+      {pendingOcr && !project.ocr_enabled && user.role === "admin" ? (
+        <Alert tone="info" className="mb-4">有扫描页待识别。启用 OCR 并重启索引服务后可补识别。</Alert>
       ) : null}
       {archived ? (
         <Alert tone="info" className="mb-4">
@@ -201,9 +232,16 @@ export default function ProjectDetailPage() {
 
       {/* 文件清单 */}
       <Card padded={false} className="overflow-hidden">
-        <div className="flex items-center justify-between border-b border-line px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
           <span className="label-mono">FILES · 文件清单</span>
-          <span className="font-mono text-[10.5px] text-ink3">{project.files.length} 份</span>
+          <div className="flex items-center gap-3">
+            {user.role === "admin" && !archived && canRetry ? (
+              <Button size="sm" variant="outline" disabled={retrying} onClick={() => void retryIndex()}>
+                {retrying ? "排队中…" : pendingOcr && project.ocr_enabled ? "重试索引与补识别" : "重试索引"}
+              </Button>
+            ) : null}
+            <span className="font-mono text-[10.5px] text-ink3">{project.files.length} 份</span>
+          </div>
         </div>
 
         {project.files.length === 0 ? (
@@ -217,20 +255,30 @@ export default function ProjectDetailPage() {
                 style={{ padding: "12px 20px" }}
               >
                 <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                  <div className="flex min-w-0 items-start gap-2.5">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     <span className="mt-0.5 shrink-0 text-ink3">
                       <IconFile size={15} />
                     </span>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[13px] text-ink">{file.file_name}</span>
                         <Badge tone={docTypeTone(file.doc_type)}>
                           {DOC_TYPE_LABEL[file.doc_type] ?? file.doc_type}
                         </Badge>
                         {file.version_no > 1 ? <Badge tone="violet">v{file.version_no}</Badge> : null}
+                        <button type="button" className="cursor-pointer text-[11.5px] text-accent underline-offset-4 hover:underline"
+                          aria-label={`查看 ${file.file_name} 文件履历`} onClick={() => setHistory(file)}>
+                          {(file.version_count ?? 0) > 1 ? `${file.version_count} 个版本` : "文件履历"}
+                        </button>
+                        {file.active_version && file.active_version !== file.version_no ? (
+                          <Badge tone="ok">当前检索 v{file.active_version}</Badge>
+                        ) : null}
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[10px] text-ink3">
-                        {file.relative_path} · {formatBytes(file.file_size)}
+                      <div className="mt-1 break-all font-mono text-[11px] leading-relaxed text-ink3">
+                        {file.relative_path}
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] leading-relaxed text-ink2">
+                        {formatBytes(file.file_size)}
                         {file.pages_total || file.pages_done ? (
                           <>
                             {" "}· 页/单元 {file.pages_done ?? 0}/{file.pages_total ?? 0}
@@ -239,10 +287,18 @@ export default function ProjectDetailPage() {
                         {file.chunks_count ? <> · 分块 {file.chunks_count}</> : null}
                         {file.parse_engine ? <> · {file.parse_engine}</> : null}
                         {file.job_status === "running" ? <> · 索引中…</> : null}
-                        {file.ocr_needed ? <> · 疑似扫描页 {file.ocr_needed}</> : null}
+                        {file.ocr_needed ? <> · 待识别 {file.ocr_needed} 页</> : null}
+                        {Number(file.job_progress?.ocr_success_units ?? file.content_metrics?.ocr_success_units ?? 0) > 0 ? (
+                          <> · OCR 已提取 {file.job_progress?.ocr_success_units ?? file.content_metrics.ocr_success_units} 页</>
+                        ) : null}
                       </div>
-                      {file.error_msg ? (
-                        <div className="mt-1 text-[11px] leading-relaxed text-danger">{file.error_msg}</div>
+                      {file.related_files?.length ? (
+                        <div className="mt-2">
+                          <RelatedLinks links={file.related_files.slice(0, 3)} onOpen={setPreview} />
+                        </div>
+                      ) : null}
+                      {file.error_msg || file.job_error ? (
+                        <div className="mt-1 break-all text-[11.5px] leading-relaxed text-danger">{file.job_error ?? file.error_msg}</div>
                       ) : null}
                     </div>
                   </div>
@@ -262,6 +318,11 @@ export default function ProjectDetailPage() {
       <p className="mt-6 text-center text-[11.5px] leading-relaxed text-ink3">
         档案馆对所有数据源只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。
       </p>
+
+      {history && !preview ? (
+        <FileHistory file={history} onClose={() => setHistory(null)} onOpen={setPreview} />
+      ) : null}
+      <CitationPreview chunkId={preview?.chunk_id ?? null} excerpt={preview?.excerpt} onClose={() => setPreview(null)} />
 
       {/* 归档确认 */}
       <Modal

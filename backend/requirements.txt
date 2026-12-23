@@ -21,3 +21,5 @@ tree-sitter-python>=0.23
 tree-sitter-javascript>=0.23
 tree-sitter-typescript>=0.23
 tree-sitter-cpp>=0.23
+# 扫描图像尺寸检查与多帧 TIFF 解码，识别交给系统 Tesseract
+Pillow>=10.0

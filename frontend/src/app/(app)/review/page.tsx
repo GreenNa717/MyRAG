@@ -605,12 +605,11 @@ export default function ReviewPage() {
                           <span className="text-ink3">
                             {" "}
                             ↔ {item.existing_file_name} · 相似度 {item.score} ·{" "}
-                            {item.newer === "current" ? "本次更新" : "历史更新"} ·{" "}
-                            {item.completeness === "current"
-                              ? "本次更全"
-                              : item.completeness === "existing"
-                                ? "历史更全"
-                                : "完整度未知"}
+                            {{ current: "本次较新", existing: "历史较新", equal: "修改时间相同", unknown: "修改时间未知" }[item.newer]} ·{" "}
+                            {item.completeness === "unknown" ? "完整度未知" : (
+                              <>本次 {item.current_lines} 行，历史 {item.existing_lines} 行
+                                {item.completeness === "equal" ? "，行数相同" : ""}</>
+                            )}
                           </span>
                         </li>
                       ))}

@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS files (
     file_size       BIGINT       NOT NULL,
     mtime           TIMESTAMPTZ,
     version_no      INT          NOT NULL DEFAULT 1,
+    version_group   UUID,                                  -- 首版留空，其余版本继承首版 id
     parent_file_id  UUID REFERENCES files(id) ON DELETE SET NULL,
     uploaded_by     UUID REFERENCES users(id) ON DELETE SET NULL,
     index_status    VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
@@ -137,6 +138,24 @@ CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id) WHERE is_delet
 CREATE INDEX IF NOT EXISTS idx_files_status  ON files(index_status) WHERE is_deleted = FALSE;
 CREATE INDEX IF NOT EXISTS idx_files_source  ON files(source_id);
 CREATE INDEX IF NOT EXISTS idx_files_name_trgm ON files USING gin (file_name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_files_version_group
+    ON files ((COALESCE(version_group, id)), version_no DESC) WHERE is_deleted = FALSE;
+
+-- 报告与源码互指。方向固定为报告 -> 源码，关系可由审核后自动推断。
+CREATE TABLE IF NOT EXISTS file_links (
+    report_file_id UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    code_file_id   UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    relation_type  VARCHAR(24) NOT NULL DEFAULT 'companion',
+    confidence     REAL NOT NULL DEFAULT 0.5,
+    reason         TEXT,
+    anchors        JSONB NOT NULL DEFAULT '[]',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (report_file_id, code_file_id, relation_type),
+    CHECK (report_file_id <> code_file_id),
+    CHECK (relation_type IN ('companion','implements','references'))
+);
+CREATE INDEX IF NOT EXISTS idx_file_links_report ON file_links(report_file_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_code ON file_links(code_file_id);
 
 -- -----------------------------------------------------------------------------
 -- 6. 智能入库审核单表

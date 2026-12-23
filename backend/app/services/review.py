@@ -17,10 +17,12 @@ import uuid
 from dataclasses import asdict
 from difflib import SequenceMatcher
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import FileAsset, Project, UploadBatch
+from app.core.lexical import chunk_body
+from app.models.entities import DocumentChunk, FileAsset, Project, UploadBatch
+from app.services.file_versions import latest_version, upload_path
 from app.services.scanner import ScannedFile, ScanIssue
 
 # 相似判定的加权系数：文件名、体积、正文词面重合
@@ -171,27 +173,33 @@ async def build_suggestion(
     # 2) 相似版本：与历史同类文件逐条比对
     candidates = (
         await session.execute(
-            select(FileAsset)
-            .where(FileAsset.is_deleted.is_(False), FileAsset.project_id.is_not(None))
+            select(FileAsset, func.left(DocumentChunk.content, 1500))
+            .outerjoin(DocumentChunk, (DocumentChunk.file_id == FileAsset.id) & (DocumentChunk.chunk_index == 0))
+            .where(FileAsset.source_id == source_id, latest_version(), FileAsset.project_id.is_not(None))
             .order_by(FileAsset.created_at.desc())
             .limit(COMPARE_LIMIT)
         )
-    ).scalars().all()
+    ).all()
+    previews = [(row, _token_set(chunk_body(body or "")[:1000])) for row, body in candidates]
 
     similar = []
     for f in files:
         if f.sha256 in existing_by_hash:
             continue  # 完全相同的已在去重里报过，不再重复列
-        f_tokens = _token_set(f.preview)
+        f_tokens = _token_set(f.preview[:1000])
         best: tuple[float, FileAsset | None] = (0.0, None)
-        for cand in candidates:
+        for cand, historical_tokens in previews:
             if cand.doc_type != f.doc_type:
                 continue
+            name = upload_path(cand.relative_path).rsplit("/", 1)[-1] if cand.source_type == "web_upload" else cand.file_name
             score = (
-                W_NAME * _name_similarity(f.file_name, cand.file_name)
+                W_NAME * _name_similarity(f.file_name, name)
                 + W_SIZE * _size_ratio(f.file_size, cand.file_size)
-                + W_TEXT * _jaccard(f_tokens, _token_set(cand.file_name))
             )
+            if f_tokens and historical_tokens:
+                score += W_TEXT * _jaccard(f_tokens, historical_tokens)
+            else:
+                score /= W_NAME + W_SIZE
             if score > best[0]:
                 best = (score, cand)
 
@@ -202,7 +210,9 @@ async def build_suggestion(
         # 三元判断：谁更新、谁更全
         f_lines = int(f.metrics.get("lines", 0) or 0)
         c_lines = int((cand.content_metrics or {}).get("lines", 0) or 0)
-        newer = "current" if (f.file_size >= cand.file_size) else "existing"
+        newer = "unknown"
+        if f.mtime and cand.mtime:
+            newer = "current" if f.mtime > cand.mtime else ("existing" if cand.mtime > f.mtime else "equal")
         if f_lines and c_lines:
             completeness = "current" if f_lines > c_lines else ("existing" if c_lines > f_lines else "equal")
         else:

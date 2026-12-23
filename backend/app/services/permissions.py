@@ -40,6 +40,11 @@ async def allowed_source_ids(session: AsyncSession, user: User | None) -> list[s
     return [str(x) for x in rows]
 
 
+def source_visible(allowed: list[str] | None, source_id: uuid.UUID | None) -> bool:
+    """与检索的来源过滤保持一致。无可见来源时也不展示旧库中尚未归属的文件。"""
+    return allowed is None or bool(allowed) and (source_id is None or str(source_id) in allowed)
+
+
 async def _acl_row(
     session: AsyncSession, source_id: uuid.UUID, user_id: uuid.UUID
 ) -> DataSourceAcl | None:

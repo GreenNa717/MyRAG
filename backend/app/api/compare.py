@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.db import get_session
 from app.models.entities import DocumentChunk, FileAsset, Project, User
+from app.services.file_versions import latest_version, source_scope
+from app.services.permissions import allowed_source_ids
 
 router = APIRouter(prefix="/api/compare", tags=["compare"])
 
@@ -59,7 +61,7 @@ def _parse_ids(raw: str) -> list[uuid.UUID]:
 
 
 async def _collect_project(
-    session: AsyncSession, project: Project
+    session: AsyncSession, project: Project, allowed: list[str] | None = None
 ) -> dict:
     """收集单个项目参与对比的全部素材。"""
     # 文件构成：一次 group by 拿到各类型数量与体积
@@ -70,7 +72,7 @@ async def _collect_project(
                 func.count(FileAsset.id),
                 func.coalesce(func.sum(FileAsset.file_size), 0),
             )
-            .where(FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False))
+            .where(FileAsset.project_id == project.id, latest_version(), source_scope(allowed))
             .group_by(FileAsset.doc_type)
         )
     ).all()
@@ -82,8 +84,7 @@ async def _collect_project(
         await session.execute(
             select(func.count(DocumentChunk.id))
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.project_id == project.id, FileAsset.index_status == "READY",
-                   FileAsset.is_deleted.is_(False))
+            .where(DocumentChunk.project_id == project.id, latest_version(ready=True), source_scope(allowed))
         )
     ).scalar_one()
 
@@ -93,7 +94,7 @@ async def _collect_project(
             select(FileAsset.language, func.count(FileAsset.id))
             .where(
                 FileAsset.project_id == project.id,
-                FileAsset.is_deleted.is_(False),
+                latest_version(), source_scope(allowed),
                 FileAsset.language.is_not(None),
             )
             .group_by(FileAsset.language)
@@ -111,7 +112,7 @@ async def _collect_project(
                 select(FileAsset.relative_path)
                 .where(
                     FileAsset.project_id == project.id,
-                    FileAsset.is_deleted.is_(False),
+                    latest_version(), source_scope(allowed),
                     FileAsset.doc_type == doc_type,
                 )
                 .order_by(FileAsset.file_size.desc())
@@ -260,7 +261,7 @@ def _build_differences(projects: list[dict]) -> list[str]:
 @router.get("")
 async def compare_projects(
     project_ids: str = Query(description="逗号分隔的 2~3 个项目 id"),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """返回结构化对比结果。"""
@@ -275,7 +276,8 @@ async def compare_projects(
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"项目不存在：{', '.join(missing)}")
 
     # 按用户选择的顺序输出，表格列顺序才稳定
-    projects = [await _collect_project(session, by_id[item]) for item in ids]
+    allowed = await allowed_source_ids(session, user)
+    projects = [await _collect_project(session, by_id[item], allowed) for item in ids]
     return {
         "projects": projects,
         "rows": _build_rows(projects),

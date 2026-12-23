@@ -7,7 +7,8 @@ FROM python:3.12-slim AS runtime
 
 # 解析二进制文档需要的最小系统库：libxml2/libxslt 供 lxml 使用
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libxml2 libxslt1.1 \
+    && apt-get install -y --no-install-recommends \
+        libxml2 libxslt1.1 tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app/backend

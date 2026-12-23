@@ -11,9 +11,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
+from app.core.config import settings
 from app.core.db import get_session
 from app.models.entities import FileAsset, IndexJob, Project, ProjectMember, User
+from app.services.file_links import related_files
+from app.services.file_versions import latest_version, source_scope, version_group
 from app.services.ingest import enqueue_project_ingest
+from app.services.permissions import allowed_source_ids
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -67,7 +71,7 @@ async def list_projects(
     project_status: str | None = Query(default=None, alias="status"),
     q: str | None = None,
     limit: int = Query(default=100, le=500),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     """项目卡片列表，支持年份 / 赛道 / 状态 / 关键词筛选。"""
@@ -85,12 +89,13 @@ async def list_projects(
     # 一次聚合所有项目的文件数，避免逐行查询
     counts: dict[uuid.UUID, int] = {}
     if projects:
+        allowed = await allowed_source_ids(session, user)
         rows = (
             await session.execute(
                 select(FileAsset.project_id, func.count(FileAsset.id))
                 .where(
                     FileAsset.project_id.in_([p.id for p in projects]),
-                    FileAsset.is_deleted.is_(False),
+                    latest_version(), source_scope(allowed),
                 )
                 .group_by(FileAsset.project_id)
             )
@@ -103,7 +108,7 @@ async def list_projects(
 @router.get("/{project_id}")
 async def get_project(
     project_id: uuid.UUID,
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """项目详情：卡片信息 + 文件清单 + 索引状态分布。"""
@@ -111,13 +116,23 @@ async def get_project(
     if project is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
 
-    files = (
-        await session.execute(
-            select(FileAsset)
-            .where(FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False))
-            .order_by(FileAsset.relative_path)
-        )
-    ).scalars().all()
+    allowed = await allowed_source_ids(session, user)
+    # 最新批准版与当前可检索版可能不同。只取清单需要的版本，避免重复统计历史文件。
+    scope = (FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False),
+             FileAsset.index_status != "SKIPPED", source_scope(allowed))
+    chains = (select(version_group().label("chain"), func.count().label("total"),
+                     func.max(FileAsset.version_no).label("last"),
+                     func.max(FileAsset.version_no).filter(FileAsset.index_status == "READY").label("active"))
+              .where(*scope).group_by(version_group()).subquery())
+    rows = (await session.execute(
+        select(FileAsset, chains.c.total, chains.c.active, chains.c.last)
+        .join(chains, chains.c.chain == version_group())
+        .where(*scope, (FileAsset.version_no == chains.c.last) | (FileAsset.version_no == chains.c.active))
+        .order_by(FileAsset.relative_path)
+    )).all()
+    files = [(f, total, active) for f, total, active, last in rows if f.version_no == last]
+    active_ids = {f.version_group or f.id: f.id for f, _, active, _ in rows if f.version_no == active}
+    related = await related_files(session, project.id, allowed)
 
     # 最近一次索引任务状态，供前端展示大文档处理进度
     job_map: dict[uuid.UUID, IndexJob] = {}
@@ -125,8 +140,9 @@ async def get_project(
         jobs = (
             await session.execute(
                 select(IndexJob)
-                .where(IndexJob.file_id.in_([f.id for f in files]), IndexJob.kind == "ingest")
-                .order_by(IndexJob.created_at.desc())
+                .join(FileAsset, FileAsset.id == IndexJob.file_id)
+                .where(*scope, latest_version(), IndexJob.kind == "ingest")
+                .distinct(IndexJob.file_id).order_by(IndexJob.file_id, IndexJob.created_at.desc())
             )
         ).scalars().all()
         for job in jobs:
@@ -134,6 +150,7 @@ async def get_project(
 
     return {
         **project_public(project, len(files)),
+        "ocr_enabled": settings.ocr_enabled,
         "files": [
             {
                 "id": str(f.id),
@@ -146,6 +163,10 @@ async def get_project(
                 "error_msg": f.error_msg,
                 "content_metrics": f.content_metrics,
                 "version_no": f.version_no,
+                "parent_file_id": str(f.parent_file_id) if f.parent_file_id else None,
+                "active_version": active,
+                "version_count": total,
+                "related_files": related.get(active_ids.get(f.version_group or f.id), []),
                 "source_id": str(f.source_id) if f.source_id else None,
                 "pages_total": f.pages_total,
                 "pages_done": f.pages_done,
@@ -156,7 +177,7 @@ async def get_project(
                 "job_progress": job_map[f.id].progress if f.id in job_map else None,
                 "job_error": job_map[f.id].error if f.id in job_map else None,
             }
-            for f in files
+            for f, total, active in files
         ],
     }
 
@@ -254,6 +275,8 @@ async def reindex_project(
     if project is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
 
+    if project.status == "archived":
+        raise HTTPException(status.HTTP_409_CONFLICT, "项目已归档，不能重跑索引")
     queued = await enqueue_project_ingest(session, project.id)
     if queued:
         project.updated_at = datetime.now(UTC)
