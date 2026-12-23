@@ -80,7 +80,10 @@ async def _collect_project(
 
     chunk_total = (
         await session.execute(
-            select(func.count(DocumentChunk.id)).where(DocumentChunk.project_id == project.id)
+            select(func.count(DocumentChunk.id))
+            .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
+            .where(DocumentChunk.project_id == project.id, FileAsset.index_status == "READY",
+                   FileAsset.is_deleted.is_(False))
         )
     ).scalar_one()
 

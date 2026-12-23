@@ -68,7 +68,9 @@ async def _profile_projects(session: AsyncSession, project_ids: list[str]) -> di
     chunk_rows = (
         await session.execute(
             select(DocumentChunk.project_id, func.count(DocumentChunk.id))
-            .where(DocumentChunk.project_id.in_(project_ids))
+            .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
+            .where(DocumentChunk.project_id.in_(project_ids), FileAsset.index_status == "READY",
+                   FileAsset.is_deleted.is_(False))
             .group_by(DocumentChunk.project_id)
         )
     ).all()
@@ -200,6 +202,8 @@ async def _reusable_fallback(
             .where(
                 DocumentChunk.project_id.in_(project_ids),
                 DocumentChunk.doc_type == "code",
+                FileAsset.index_status == "READY",
+                FileAsset.is_deleted.is_(False),
             )
             .order_by(DocumentChunk.project_id, DocumentChunk.chunk_index)
             .limit(MAX_REUSABLE_ITEMS)

@@ -12,7 +12,7 @@
 数据流：
   1. sync_env_profile()：启动时同步环境变量配置，必要时创建档案并入队重嵌入；
   2. resolve_active_profile()：检索与入库读取当前生效档案；
-  3. embed_texts()：按档案构造客户端生成向量（失败按配置回退 mock）；
+  3. embed_texts()：严格按档案生成向量，错误交给任务队列重试；
   4. maybe_activate_profile()：重嵌入任务完成后检查覆盖率并切换 active。
 """
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -28,10 +29,10 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.ai_client import MockAIClient, _build_client
+from app.core.ai_client import _build_client
 from app.core.config import settings
 from app.core.secrets import decrypt_text, encrypt_text
-from app.models.entities import EmbeddingProfile, FileAsset, IndexJob
+from app.models.entities import EmbeddingProfile, IndexJob
 
 logger = logging.getLogger("myrag.embedding")
 
@@ -168,27 +169,19 @@ async def embed_texts(
     texts: list[str],
     *,
     profile: EmbeddingProfile | None = None,
-    allow_fallback: bool = True,
 ) -> list[list[float]]:
-    """用指定/当前生效档案生成向量，并校验返回维度与档案一致。"""
+    """仅接收档案指定模型的完整结果。一个错误向量即令整批回滚。"""
     if not texts:
         return []
     if profile is None:
         profile = await resolve_active_profile(session)
-    try:
-        client = _client_for_profile(profile)
-        vectors = await client.embed(texts)
-        if any(len(vector) != int(profile.dim) for vector in vectors):
-            actual = len(vectors[0]) if vectors else 0
-            raise RuntimeError(
-                f"向量模型 {profile.model_key} 返回维度 {actual}，与档案配置 {profile.dim} 不一致"
-            )
-        return vectors
-    except Exception as exc:
-        if not allow_fallback or not settings.ai_fallback_to_mock:
-            raise
-        logger.warning("向量模型 %s 调用失败，已回退 mock：%s", profile.model_key, exc)
-        return await MockAIClient(dim=int(profile.dim)).embed(texts)
+    vectors = await _client_for_profile(profile).embed(texts)
+    if len(vectors) != len(texts):
+        raise RuntimeError(f"向量模型 {profile.model_key} 返回数量不匹配")
+    for vector in vectors:
+        if len(vector) != profile.dim or not all(map(math.isfinite, vector)):
+            raise RuntimeError(f"向量模型 {profile.model_key} 返回维度错误或含非有限数值")
+    return vectors
 
 
 async def count_missing(session: AsyncSession, model_key: str) -> int:
@@ -199,6 +192,7 @@ async def count_missing(session: AsyncSession, model_key: str) -> int:
                 """
                 SELECT COUNT(*) AS cnt
                 FROM document_chunks c
+                JOIN files f ON f.id = c.file_id AND NOT f.is_deleted AND f.index_status = 'READY'
                 LEFT JOIN chunk_embeddings e
                   ON e.chunk_id = c.id AND e.model = :model
                 WHERE e.chunk_id IS NULL
@@ -219,6 +213,7 @@ async def coverage_stats(session: AsyncSession, model_key: str) -> dict[str, Any
                 SELECT COUNT(*) AS total,
                        COUNT(e.chunk_id) AS embedded
                 FROM document_chunks c
+                JOIN files f ON f.id = c.file_id AND NOT f.is_deleted AND f.index_status = 'READY'
                 LEFT JOIN chunk_embeddings e
                   ON e.chunk_id = c.id AND e.model = :model
                 """
@@ -232,7 +227,7 @@ async def coverage_stats(session: AsyncSession, model_key: str) -> dict[str, Any
         "total": total,
         "embedded": embedded,
         "missing": max(0, total - embedded),
-        "percent": round(embedded * 100 / total) if total else 100,
+        "percent": min(99, round(embedded * 100 / total)) if embedded < total else 100,
     }
 
 
@@ -240,81 +235,50 @@ async def coverage_stats(session: AsyncSession, model_key: str) -> dict[str, Any
 # 重嵌入任务入队
 # ---------------------------------------------------------------------------
 
+async def lock_model_publication(session: AsyncSession) -> None:
+    """文件发布与模型切换共用事务锁。解析、网络调用和向量化均在锁外执行。"""
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('myrag.model.publish'))"))
+
+
 async def enqueue_reembed_for_profile(
-    session: AsyncSession, profile: EmbeddingProfile
+    session: AsyncSession, profile: EmbeddingProfile, *, file_id: uuid.UUID | None = None
 ) -> tuple[int, int]:
-    """为缺少目标模型向量的分块排队重嵌入，返回 (涉及文件数, 缺失分块数)。
-
-    只补缺失分块：已用该模型嵌入过的分块不会重复处理，因此切回曾用模型时几乎瞬时完成。
-    """
-    missing_rows = (
-        await session.execute(
-            text(
-                """
-                SELECT c.file_id, COUNT(*) AS missing
+    """一次入队缺向量的就绪文件，复用 idx_jobs_active 去重。可限于刚发布的文件。"""
+    result = await session.execute(
+        text("""
+            WITH missing AS (
+                SELECT c.file_id, f.project_id, COUNT(*) AS n
                 FROM document_chunks c
-                LEFT JOIN chunk_embeddings e
-                  ON e.chunk_id = c.id AND e.model = :model
+                JOIN files f ON f.id = c.file_id AND NOT f.is_deleted AND f.index_status = 'READY'
+                LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id AND e.model = :model
                 WHERE e.chunk_id IS NULL
-                GROUP BY c.file_id
-                """
-            ),
-            {"model": profile.model_key},
-        )
-    ).all()
-    if not missing_rows:
-        return 0, 0
-
-    # 目标模型变化时，取消其他目标的待执行重嵌入任务，避免旧目标空转
-    now = datetime.now(UTC)
-    await session.execute(
-        update(IndexJob)
-        .where(
-            IndexJob.kind == "embed",
-            IndexJob.status == "pending",
-            IndexJob.target_model.is_not(None),
-            IndexJob.target_model != profile.model_key,
-        )
-        .values(status="canceled", finished_at=now, updated_at=now)
-    )
-
-    queued_files = 0
-    missing_chunks = 0
-    for row in missing_rows:
-        missing_chunks += int(row.missing)
-        file = await session.get(FileAsset, row.file_id)
-        if file is None or file.is_deleted:
-            continue
-        existing = (
-            await session.execute(
-                select(IndexJob).where(
-                    IndexJob.file_id == file.id,
-                    IndexJob.kind == "embed",
-                    IndexJob.status.in_(("pending", "running")),
-                    IndexJob.target_model == profile.model_key,
-                )
+                  AND (CAST(:file_id AS uuid) IS NULL OR c.file_id = :file_id)
+                GROUP BY c.file_id, f.project_id
+            ), queued AS (
+                INSERT INTO index_jobs (file_id, project_id, kind, target_model, target_dim, max_attempts)
+                SELECT file_id, project_id, 'embed', :model, :dim, :attempts FROM missing
+                ON CONFLICT DO NOTHING RETURNING id
             )
-        ).scalar_one_or_none()
-        if existing is not None:
-            continue
-        job = IndexJob(
-            file_id=file.id,
-            project_id=file.project_id,
-            kind="embed",
-            status="pending",
-            target_model=profile.model_key,
-            target_dim=int(profile.dim),
-            max_attempts=settings.index_job_max_attempts,
+            SELECT (SELECT COUNT(*) FROM queued), COALESCE(SUM(n), 0) FROM missing
+        """),
+        {"model": profile.model_key, "dim": profile.dim, "file_id": file_id,
+         "attempts": settings.index_job_max_attempts},
+    )
+    queued, missing = result.one()
+    return int(queued), int(missing)
+
+
+async def publish_file_embeddings(session: AsyncSession, file_id: uuid.UUID) -> None:
+    """发布 READY 与补齐任务同事务提交，兼顾多次抢占期间生效模型改变的情况。"""
+    await lock_model_publication(session)
+    await session.flush()
+    profiles = await session.scalars(
+        select(EmbeddingProfile).where(
+            EmbeddingProfile.is_active.is_(True) | (EmbeddingProfile.status == "building")
         )
-        try:
-            # 并发入队时唯一索引兜底，冲突则跳过该文件
-            async with session.begin_nested():
-                session.add(job)
-                await session.flush()
-        except IntegrityError:
-            continue
-        queued_files += 1
-    return queued_files, missing_chunks
+    )
+    for profile in profiles:
+        await enqueue_reembed_for_profile(session, profile, file_id=file_id)
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +313,16 @@ async def _activate(
 
 async def _reset_other_building(session: AsyncSession, keep_id: uuid.UUID) -> None:
     """切换目标变化时，把其他仍在构建中的档案退回 ready，避免旧任务完成后误切换。"""
+    obsolete = select(EmbeddingProfile.model_key).where(
+        EmbeddingProfile.id != keep_id, EmbeddingProfile.status == "building",
+        EmbeddingProfile.is_active.is_(False),
+    )
+    await session.execute(
+        update(IndexJob).where(
+            IndexJob.kind == "embed", IndexJob.status == "pending",
+            IndexJob.target_model.in_(obsolete),
+        ).values(status="canceled", finished_at=datetime.now(UTC), updated_at=datetime.now(UTC))
+    )
     await session.execute(
         update(EmbeddingProfile)
         .where(
@@ -360,23 +334,33 @@ async def _reset_other_building(session: AsyncSession, keep_id: uuid.UUID) -> No
 
 
 async def maybe_activate_profile(session: AsyncSession, profile: EmbeddingProfile) -> bool:
-    """目标档案向量补齐后自动切换为 active；未补齐时保持旧模型继续服务。"""
-    fresh = await session.get(EmbeddingProfile, profile.id)
+    """最后一个任务结束时核对覆盖率，补漏或激活。由调用者与任务状态一起提交。"""
+    await lock_model_publication(session)
+    await session.flush()
+    fresh = await session.get(EmbeddingProfile, profile.id, populate_existing=True)
     if fresh is None or fresh.is_active or fresh.status != "building":
         return False
-    missing = await count_missing(session, fresh.model_key)
-    if missing > 0:
+    live = await session.scalar(select(IndexJob.id).where(
+        IndexJob.kind == "embed", IndexJob.target_model == fresh.model_key,
+        IndexJob.status.in_(("pending", "running")),
+    ).limit(1))
+    if live is not None:
+        return False
+    _, missing = await enqueue_reembed_for_profile(session, fresh)
+    if missing:
         return False
     active = await get_active_profile(session)
     await _activate(session, fresh, active, commit=False)
-    await session.commit()
     logger.info("向量模型自动切换完成：%s（缺失分块已清零）", fresh.model_key)
     return True
 
 
 async def mark_profile_failed_async(session: AsyncSession, model_key: str, error: str) -> None:
     """重嵌入任务最终失败时，把构建中的档案标记为 failed（由调用方提交事务）。"""
-    profile = await get_profile_by_key(session, model_key)
+    await lock_model_publication(session)
+    profile = await session.scalar(select(EmbeddingProfile).where(
+        EmbeddingProfile.model_key == model_key
+    ).execution_options(populate_existing=True))
     if profile is None or profile.is_active:
         return
     if profile.status == "building":
@@ -391,15 +375,17 @@ async def request_switch(session: AsyncSession, profile: EmbeddingProfile) -> di
     * 历史向量已完整：立即切换，不触发重嵌入；
     * 存在缺失分块：旧模型继续服务，后台只补缺失分块，补齐后自动切换。
     """
+    await lock_model_publication(session)
+    await session.refresh(profile)
     active = await get_active_profile(session)
+    await _reset_other_building(session, profile.id)
     if active is not None and active.id == profile.id:
         if profile.status != "ready":
             profile.status = "ready"
             profile.last_error = None
             profile.updated_at = datetime.now(UTC)
-            await session.commit()
-            await session.refresh(profile)
         stats = await coverage_stats(session, profile.model_key)
+        await session.commit()
         return {
             "profile": profile,
             "status": "already_active",
@@ -442,7 +428,6 @@ async def request_switch(session: AsyncSession, profile: EmbeddingProfile) -> di
         }
 
     # 关键路径：不立即切换，保留旧模型继续服务，后台补齐缺失分块
-    await _reset_other_building(session, profile.id)
     profile.status = "building"
     profile.last_error = None
     profile.updated_at = datetime.now(UTC)
@@ -533,6 +518,7 @@ async def sync_env_profile(session: AsyncSession) -> EmbeddingProfile:
 
 
 async def _sync_env_profile_impl(session: AsyncSession) -> EmbeddingProfile:
+    await lock_model_publication(session)
     spec = env_profile_spec()
     stored = await _get_setting(session, _ENV_SETTING_KEY)
     stored_key = stored.get("model_key") if isinstance(stored, dict) else None
@@ -566,8 +552,14 @@ async def _sync_env_profile_impl(session: AsyncSession) -> EmbeddingProfile:
             )
             if changed:
                 await _apply_env_spec(env_profile, spec)
-                await session.commit()
         if active is not None:
+            # 升级/重启时接续旧版已无任务、仍停在 building 的切换请求。
+            building = await session.scalar(select(EmbeddingProfile).where(
+                EmbeddingProfile.status == "building", EmbeddingProfile.is_active.is_(False)
+            ))
+            if building is not None and await maybe_activate_profile(session, building):
+                active = building
+            await session.commit()
             return active
         profile = await get_profile_by_key(session, spec["model_key"])
         if profile is None:
@@ -584,6 +576,7 @@ async def _sync_env_profile_impl(session: AsyncSession) -> EmbeddingProfile:
     else:
         await _apply_env_spec(profile, spec)
 
+    await _reset_other_building(session, profile.id)
     if active is not None and active.id == profile.id:
         # 目标已是当前生效模型，仅更新配置与同步标记
         profile.status = "ready"
@@ -604,7 +597,6 @@ async def _sync_env_profile_impl(session: AsyncSession) -> EmbeddingProfile:
         logger.info("环境变量向量模型已切换（历史向量完整）：%s", profile.model_key)
         return profile
 
-    await _reset_other_building(session, profile.id)
     profile.status = "building"
     profile.last_error = None
     profile.updated_at = datetime.now(UTC)
@@ -691,5 +683,6 @@ async def create_profile(
 
 async def enqueue_reembed_active(session: AsyncSession) -> tuple[int, int]:
     """为当前生效模型补齐缺失向量（/api/system/reembed 兼容入口）。"""
+    await lock_model_publication(session)
     profile = await resolve_active_profile(session)
     return await enqueue_reembed_for_profile(session, profile)

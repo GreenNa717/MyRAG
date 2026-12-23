@@ -34,6 +34,7 @@ MAX_FILES_PER_ARCHIVE = 2000
 # 单个待解析文件的预览文本上限
 PREVIEW_LIMIT = 8000
 MAX_NESTED_ZIP_DEPTH = 2
+MAX_NESTED_ZIP_BYTES = 64 * 1024 * 1024
 
 # 这些扩展名按文本处理，读取头部即可生成预览
 TEXT_EXTS: frozenset[str] = frozenset(
@@ -109,6 +110,7 @@ def _scan_zip_stream(
     issues: list[ScanIssue],
     depth: int,
     member_prefix: str = "",
+    parents: tuple[str, ...] = (),
 ) -> None:
     """展开一个已打开的 zip，把内部可入库文件追加到 out。"""
     for info in zf.infolist():
@@ -134,11 +136,12 @@ def _scan_zip_stream(
                     if depth >= MAX_NESTED_ZIP_DEPTH:
                         issues.append(ScanIssue(inner_rel, "嵌套层级过深，未继续展开"))
                         continue
-                    payload = fh.read(64 * 1024 * 1024 + 1)
-                    if len(payload) > 64 * 1024 * 1024:
+                    payload = fh.read(MAX_NESTED_ZIP_BYTES + 1)
+                    if len(payload) > MAX_NESTED_ZIP_BYTES:
                         issues.append(ScanIssue(inner_rel, "嵌套压缩包超过 64MB，未展开"))
                         continue
-                    _scan_zip_bytes(payload, archive_rel, out, issues, depth + 1, f"{member}/")
+                    _scan_zip_bytes(payload, archive_rel, out, issues, depth + 1,
+                                    f"{member}/", (*parents, info.filename))
                     continue
 
                 if should_skip_file(Path(inner_name), info.file_size):
@@ -148,7 +151,7 @@ def _scan_zip_stream(
         except RuntimeError:
             issues.append(ScanIssue(inner_rel, "文件已加密，无法解压"))
             continue
-        except OSError as exc:
+        except (OSError, zipfile.BadZipFile) as exc:
             issues.append(ScanIssue(inner_rel, f"读取压缩包条目失败：{exc}"))
             continue
 
@@ -166,7 +169,8 @@ def _scan_zip_stream(
                 origin_archive=archive_rel,
                 preview=preview,
                 metrics=metrics,
-                locator={"path": archive_rel, "member": member},
+                # 展示路径与原始 ZIP 条目名分离，后者可准确区分嵌套包和同名目录。
+                locator={"path": archive_rel, "member": member, "members": [*parents, info.filename]},
             )
         )
 
@@ -178,6 +182,7 @@ def _scan_zip_bytes(
     issues: list[ScanIssue],
     depth: int,
     member_prefix: str = "",
+    parents: tuple[str, ...] = (),
 ) -> None:
     """从字节流打开 zip 并展开。"""
     try:
@@ -186,7 +191,7 @@ def _scan_zip_bytes(
         issues.append(ScanIssue(archive_rel, "压缩包损坏，无法读取"))
         return
     with zf:
-        _scan_zip_stream(zf, archive_rel, out, issues, depth, member_prefix)
+        _scan_zip_stream(zf, archive_rel, out, issues, depth, member_prefix, parents)
 
 
 def _scan_zip_path(

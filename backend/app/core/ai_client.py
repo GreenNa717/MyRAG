@@ -451,7 +451,7 @@ class AIService:
     """把三套模型能力组合成一个门面，供业务层调用。
 
     * 每个能力独立选供应商；
-    * 任一真实模型调用失败时，若开启 fallback，则退回 mock，保证链路不中断；
+    * 对话和重排按配置降级，向量必须来自指定模型，失败直接交由调用方处理；
     * describe() 给管理页展示当前配置，不包含密钥。
     """
 
@@ -471,13 +471,7 @@ class AIService:
         self._fallback_enabled = fallback_enabled
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        try:
-            return await self._embed_client.embed(texts)
-        except Exception as exc:
-            if not self._fallback_enabled:
-                raise
-            logger.warning("embedding 调用失败，已回退 mock：%s", exc)
-            return await self._fallback_client.embed(texts)
+        return await self._embed_client.embed(texts)
 
     async def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
         try:

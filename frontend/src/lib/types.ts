@@ -255,10 +255,13 @@ export interface ReviewDetail {
 
 /** 批准入库结果。 */
 export interface ApproveResult {
-  project_id: string;
-  project_name: string;
+  project_id: string | null;
+  project_name: string | null;
   approved_count: number;
+  approved_file_ids: string[];
   skipped_count: number;
+  duplicate_count: number;
+  duplicates: AiSuggestion["duplicates"];
   queued?: number;
 }
 

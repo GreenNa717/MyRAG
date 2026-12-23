@@ -7,7 +7,7 @@
 
 幂等与续跑：
   * 每扫完一个分组就提交一次数据库事务并写 progress；
-  * 重试时按「该分组是否已有 pending/reviewing 批次」跳过，已生成的分组不会重复建单。
+  * 过滤同源已入库和本分组待审的内容指纹，保留新文件与新增版本。
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from app.models.entities import (
     ScanJob,
     UploadBatch,
 )
-from app.services.review import build_suggestion
+from app.services.review import build_suggestion, existing_files, lock_source_inventory
 from app.services.sources.base import SourceError
 from app.services.sources.registry import (
     get_adapter,
@@ -100,38 +100,14 @@ async def execute_scan(
             await on_progress({"groups_total": 0, "groups_done": 0, "files_scanned": 0, "created_batches": 0})
         return {"created": [], "message": "该数据源下没有可扫描的分组"}
 
-    pending_paths = set(
-        (
-            await session.execute(
-                select(UploadBatch.origin_path).where(
-                    UploadBatch.source_id == source.id,
-                    UploadBatch.status.in_(("pending", "reviewing")),
-                )
-            )
-        ).scalars().all()
-    )
-
     created: list[dict[str, Any]] = []
     source_type = scan_source_type(source.kind)
     total_files = 0
+    unchanged = 0
     total_groups = len(groups)
 
     for index, group in enumerate(groups, start=1):
         origin = group.key or group.name
-        if origin in pending_paths:
-            # 该分组已有待审批次：重试或重复扫描时直接跳过，保证幂等
-            if on_progress is not None:
-                await on_progress(
-                    {
-                        "groups_total": total_groups,
-                        "groups_done": index,
-                        "files_scanned": total_files,
-                        "created_batches": len(created),
-                        "current_group": origin,
-                    }
-                )
-            continue
-
         try:
             files, issues = await adapter.scan_group(group)
         except SourceError as exc:
@@ -140,6 +116,14 @@ async def execute_scan(
             source.updated_at = datetime.now(UTC)
             await session.commit()
             raise
+
+        total_files += len(files)
+        if files:
+            await lock_source_inventory(session, source.id)
+            known = await existing_files(session, source.id, {item.sha256 for item in files}, pending_group=origin)
+            before = len(files)
+            files = [item for item in files if item.sha256 not in known]
+            unchanged += before - len(files)
 
         if files:
             batch = UploadBatch(
@@ -176,7 +160,7 @@ async def execute_scan(
                 )
 
             suggestion = await build_suggestion(
-                session, scan_group=origin, files=files, issues=issues
+                session, source_id=source.id, scan_group=origin, files=files, issues=issues
             )
             review = ReviewTask(
                 batch_id=batch.id,
@@ -186,7 +170,6 @@ async def execute_scan(
             )
             session.add(review)
             batch.status = "pending"
-            total_files += len(files)
             created.append(
                 {
                     "batch_id": str(batch.id),
@@ -196,7 +179,10 @@ async def execute_scan(
                 }
             )
 
-        if on_progress is not None:
+        if on_progress is None:
+            # 同步扫描同样逐组提交，不能在下一组读取网络文件时一直占着登记锁。
+            await session.commit()
+        else:
             await on_progress(
                 {
                     "groups_total": total_groups,
@@ -214,6 +200,7 @@ async def execute_scan(
     await session.commit()
     return {
         "created": created,
+        "skipped_unchanged": unchanged,
         "message": f"生成 {len(created)} 条待审批次" if created else "没有新增待审批次",
     }
 

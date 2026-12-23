@@ -235,7 +235,8 @@ def _split_by_ast(source: str, language: str | None) -> list[CodeBlock]:
 
 def _emit_block(lines: list[str], start: int, end: int, symbol: str | None) -> list[CodeBlock]:
     """把一段行区间输出成一个或多个 CodeBlock（过大时按行再切）。"""
-    text = "\n".join(lines[start : end + 1]).strip("\n")
+    start, end = _trim_range(lines, start, end)
+    text = "\n".join(lines[start : end + 1])
     if not text.strip():
         return []
 
@@ -253,12 +254,13 @@ def _emit_block(lines: list[str], start: int, end: int, symbol: str | None) -> l
         while stop <= end and (size < MAX_BLOCK_CHARS or stop == cursor):
             size += len(lines[stop]) + 1
             stop += 1
-        part_text = "\n".join(lines[cursor:stop]).strip("\n")
+        first, last = _trim_range(lines, cursor, stop - 1)
+        part_text = "\n".join(lines[first:last + 1])
         if part_text.strip():
             result.append(
                 CodeBlock(
-                    start_line=cursor + 1,
-                    end_line=stop,
+                    start_line=first + 1,
+                    end_line=last + 1,
                     symbol=f"{symbol} ({part}/{approx_total_parts})" if symbol else None,
                     text=part_text,
                 )
@@ -266,6 +268,15 @@ def _emit_block(lines: list[str], start: int, end: int, symbol: str | None) -> l
         cursor = stop
         part += 1
     return result
+
+
+def _trim_range(lines: list[str], start: int, end: int) -> tuple[int, int]:
+    """裁掉首尾空行，同步修正行号，保留正文缩进。区间为零起点、两端包含。"""
+    while start <= end and not lines[start].strip():
+        start += 1
+    while end >= start and not lines[end].strip():
+        end -= 1
+    return start, end
 
 
 def _split_by_lines(source: str) -> list[CodeBlock]:
@@ -278,45 +289,35 @@ def _split_by_lines(source: str) -> list[CodeBlock]:
         return []
 
     blocks: list[CodeBlock] = []
-    buffer: list[str] = []
-    buffer_start = 1
+    start = 0
     buffer_len = 0
 
-    def flush(end_line: int) -> None:
-        nonlocal buffer, buffer_len
-        if buffer:
-            text = "\n".join(buffer).strip()
-            if text:
-                symbol = _detect_symbol(text)
-                blocks.append(
-                    CodeBlock(start_line=buffer_start, end_line=end_line, symbol=symbol, text=text)
-                )
-        # 保留尾部若干行做重叠，避免答案跨块断掉
-        keep: list[str] = []
-        keep_len = 0
-        for line in reversed(buffer):
-            keep.insert(0, line)
-            keep_len += len(line) + 1
-            if keep_len >= FALLBACK_OVERLAP:
-                break
-        buffer = keep
-        buffer_len = keep_len
+    def flush(end: int) -> None:
+        """引用区间与正文始终由同一对原文下标生成，末尾只有重叠行时不再输出。"""
+        first, last = _trim_range(lines, start, end)
+        if first > last or (blocks and last + 1 <= blocks[-1].end_line):
+            return
+        text = "\n".join(lines[first:last + 1])
+        blocks.append(CodeBlock(start_line=first + 1, end_line=last + 1, symbol=_detect_symbol(text), text=text))
 
-    for index, line in enumerate(lines, start=1):
-        is_boundary = bool(_SYMBOL_RE.match(line)) and buffer_len > FALLBACK_TARGET * 0.6
-        if is_boundary and buffer_len >= FALLBACK_TARGET * 0.6:
+    for index, line in enumerate(lines):
+        if buffer_len >= FALLBACK_TARGET * 0.6 and _SYMBOL_RE.match(line):
             flush(index - 1)
-            buffer_start = index
-
-        if not buffer:
-            buffer_start = index
-        buffer.append(line)
+            start, buffer_len = index, 0
         buffer_len += len(line) + 1
-
         if buffer_len >= FALLBACK_TARGET:
             flush(index)
+            # 只保留不超过目标长度的完整尾行，长单行不会在后续各块中反复出现。
+            old_start = start
+            start, buffer_len = index + 1, 0
+            while start > old_start + 1 and buffer_len < FALLBACK_OVERLAP:
+                size = len(lines[start - 1]) + 1
+                if buffer_len + size >= FALLBACK_TARGET:
+                    break
+                buffer_len += size
+                start -= 1
 
-    flush(len(lines))
+    flush(len(lines) - 1)
     return blocks
 
 

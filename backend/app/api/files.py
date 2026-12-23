@@ -10,15 +10,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -45,7 +47,7 @@ class UploadInitRequest(BaseModel):
     """分片上传初始化入参。"""
 
     file_name: str = Field(min_length=1, max_length=255)
-    file_size: int = Field(ge=0)
+    file_size: int = Field(gt=0)
     note: str = Field(default="", max_length=1000)
 
 
@@ -53,6 +55,7 @@ class UploadCompleteRequest(BaseModel):
     """分片上传完成入参。"""
 
     total_chunks: int = Field(ge=1)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 def _safe_name(raw: str) -> str:
@@ -127,7 +130,7 @@ async def _create_batch_from_dir(
     batch.file_count = len(files)
     scan_group = note.strip() or files[0].file_name
     suggestion = await build_suggestion(
-        session, scan_group=scan_group, files=files, issues=issues
+        session, source_id=source.id, scan_group=scan_group, files=files, issues=issues
     )
     review = ReviewTask(
         batch_id=batch.id,
@@ -206,12 +209,60 @@ def _upload_session_dir(upload_id: uuid.UUID) -> Path:
     return settings.temp_root_path / f"upload_{upload_id}"
 
 
+def _upload_meta(session_dir: Path, user: User) -> dict:
+    """校验分片会话。分片大小在初始化时固定，配置变化不影响已接收的数据。"""
+    try:
+        meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "上传会话不存在或已过期") from exc
+    if meta.get("user_id") != str(user.id) and user.role != "admin":
+        raise HTTPException(403, "无权操作该上传会话")
+    meta.setdefault("chunk_size", settings.upload_chunk_size)
+    return meta
+
+
+def _part_size(meta: dict, index: int) -> int:
+    """除末片外每片必须完整。拒绝越界编号，包括文件大小恰好整除时的空尾片。"""
+    size = meta["chunk_size"]
+    remaining = meta["file_size"] - index * size
+    if index < 0 or remaining <= 0:
+        raise HTTPException(400, "分片编号超出文件范围")
+    return min(size, remaining)
+
+
+def _merge_parts(session_dir: Path, meta: dict, body: UploadCompleteRequest, target: Path) -> None:
+    """合并时逐片复核落盘内容，整文件校验成功后才允许生成批次。"""
+    digest = hashlib.sha256()
+    with target.open("xb") as dst:
+        for index in range(body.total_chunks):
+            part = session_dir / f"{index:08d}.part"
+            expected = _part_size(meta, index)
+            checksum = part.with_suffix(".sha256")
+            if not part.is_file() or part.stat().st_size != expected:
+                raise HTTPException(400, f"分片 {index} 缺失或长度不符，请重传")
+            if not checksum.is_file():
+                raise HTTPException(400, f"分片 {index} 缺少校验信息，请重传")
+            saved = checksum.read_text(encoding="ascii")
+            part_digest = hashlib.sha256()
+            with part.open("rb") as src:
+                while chunk := src.read(1024 * 1024):
+                    digest.update(chunk)
+                    part_digest.update(chunk)
+                    dst.write(chunk)
+            if part_digest.hexdigest() != saved:
+                raise HTTPException(400, f"分片 {index} 校验失败，请重传")
+        if dst.tell() != meta["file_size"]:
+            raise HTTPException(400, "合并后的文件大小与声明不符")
+        if body.sha256 and digest.hexdigest() != body.sha256.lower():
+            raise HTTPException(400, "合并后的文件内容校验失败")
+
+
 @router.post("/files/upload/init")
 async def init_chunked_upload(
     body: UploadInitRequest,
     user: User = Depends(get_current_user),
 ) -> dict:
-    """初始化分片上传，返回 upload_id 与建议分片大小。"""
+    """初始化分片上传，返回 upload_id 与本次传输固定的分片大小。"""
     if body.file_size > settings.upload_max_bytes:
         raise HTTPException(
             status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -223,6 +274,7 @@ async def init_chunked_upload(
     meta = {
         "file_name": _safe_name(body.file_name),
         "file_size": body.file_size,
+        "chunk_size": settings.upload_chunk_size,
         "note": body.note,
         "user_id": str(user.id),
         "created_at": datetime.now(UTC).isoformat(),
@@ -239,25 +291,33 @@ async def upload_chunk(
     index: int,
     request: Request,
     user: User = Depends(get_current_user),
+    x_chunk_sha256: Annotated[str | None, Header()] = None,
 ) -> dict:
-    """接收单个分片并写入临时目录。"""
+    """完整接收后再原子替换同编号旧片，断开连接或错误重传不会破坏已有分片。"""
     session_dir = _upload_session_dir(upload_id)
-    meta_path = session_dir / "meta.json"
-    if not meta_path.exists():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "上传会话不存在或已过期")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("user_id") != str(user.id) and user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权操作该上传会话")
-
+    meta = _upload_meta(session_dir, user)
+    expected = _part_size(meta, index)
     target = session_dir / f"{index:08d}.part"
+    temp = session_dir / f"{uuid.uuid4().hex}.tmp"
+    digest = hashlib.sha256()
     received = 0
-    with target.open("wb") as fh:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            received += len(chunk)
-            fh.write(chunk)
-    return {"index": index, "received": received}
+    try:
+        with temp.open("xb") as fh:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > expected:
+                    raise HTTPException(413, f"分片 {index} 超出预期长度")
+                digest.update(chunk)
+                fh.write(chunk)
+        if received != expected:
+            raise HTTPException(400, f"分片 {index} 长度不符，应为 {expected} 字节，收到 {received} 字节")
+        if x_chunk_sha256 and x_chunk_sha256.lower() != digest.hexdigest():
+            raise HTTPException(400, f"分片 {index} 传输校验失败")
+        temp.replace(target)
+        target.with_suffix(".sha256").write_text(digest.hexdigest(), encoding="ascii")
+    finally:
+        temp.unlink(missing_ok=True)
+    return {"index": index, "received": received, "sha256": digest.hexdigest()}
 
 
 @router.post("/files/upload/{upload_id}/complete", status_code=status.HTTP_201_CREATED)
@@ -269,61 +329,54 @@ async def complete_chunked_upload(
 ) -> dict:
     """合并分片 → 生成批次 → 扫描并生成审核单。"""
     session_dir = _upload_session_dir(upload_id)
-    meta_path = session_dir / "meta.json"
-    if not meta_path.exists():
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "上传会话不存在或已过期")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("user_id") != str(user.id) and user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权操作该上传会话")
-
-    parts = [session_dir / f"{i:08d}.part" for i in range(body.total_chunks)]
-    missing = [p.name for p in parts if not p.exists()]
-    if missing:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, f"缺少分片：{', '.join(missing[:5])}"
-        )
+    # 上传 ID 同时作为批次 ID。两个并发完成请求或响应丢失后的重试共享一个结果。
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                          {"key": f"myrag.upload.{upload_id}"})
+    existing = await session.get(UploadBatch, upload_id)
+    if existing and existing.submitted_by == user.id and existing.source_type == "web_upload":
+        review_id = await session.scalar(select(ReviewTask.id).where(ReviewTask.batch_id == existing.id))
+        if review_id is None:
+            raise HTTPException(400, "已处理该投递，没有可入库的文件")
+        return {"batch_id": str(upload_id), "review_id": str(review_id), "file_count": existing.file_count,
+                "message": "该投递已生成审核单"}
+    meta = _upload_meta(session_dir, user)
+    chunk_size = meta["chunk_size"]
+    if body.total_chunks != (meta["file_size"] + chunk_size - 1) // chunk_size:
+        raise HTTPException(400, "分片总数与声明的文件大小不符")
+    if meta["file_size"] > settings.upload_max_bytes:
+        raise HTTPException(413, "合并后的文件超过上限")
 
     source = await get_upload_source(session)
     note = str(meta.get("note") or "")
     batch = UploadBatch(
+        id=upload_id,
         submitted_by=user.id,
         user_note=note or None,
         source_type="web_upload",
         source_id=source.id,
         status="reviewing",
     )
-    session.add(batch)
-    await session.flush()
     batch_dir = settings.upload_root_path / str(batch.id)
     batch_dir.mkdir(parents=True, exist_ok=True)
     file_name = _safe_name(str(meta.get("file_name") or "unnamed"))
-    target = batch_dir / f"{uuid.uuid4().hex[:8]}_{file_name}"
-
-    def _merge() -> int:
-        written = 0
-        with target.open("wb") as dst:
-            for part in parts:
-                with part.open("rb") as src:
-                    while True:
-                        chunk = src.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if written > settings.upload_max_bytes:
-                            raise ValueError("合并后的文件超过上限")
-                        dst.write(chunk)
-        return written
-
+    target = batch_dir / f"{upload_id.hex[:8]}_{file_name}"
+    merging = batch_dir / ".merging"
     try:
-        await asyncio.to_thread(_merge)
-    except ValueError as exc:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        batch.status = "rejected"
-        await session.commit()
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, str(exc)) from exc
-
-    shutil.rmtree(session_dir, ignore_errors=True)
-    return await _create_batch_from_dir(session, user, note, batch, batch_dir)
+        merging.unlink(missing_ok=True)
+        await asyncio.to_thread(_merge_parts, session_dir, meta, body, merging)
+        merging.replace(target)
+    finally:
+        merging.unlink(missing_ok=True)
+        if not target.exists():
+            batch_dir.rmdir()
+    session.add(batch)
+    await session.flush()
+    try:
+        return await _create_batch_from_dir(session, user, note, batch, batch_dir)
+    finally:
+        # 已持久化的成功或退回批次无需保留切片，数据库异常时允许重新合并。
+        if not session.in_transaction():
+            await asyncio.to_thread(shutil.rmtree, session_dir, ignore_errors=True)
 
 
 @router.get("/chunks/{chunk_id}/preview")
@@ -337,7 +390,7 @@ async def preview_chunk(
         await session.execute(
             select(DocumentChunk, FileAsset)
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.id == chunk_id)
+            .where(DocumentChunk.id == chunk_id, FileAsset.index_status == "READY", FileAsset.is_deleted.is_(False))
         )
     ).first()
     if row is None:

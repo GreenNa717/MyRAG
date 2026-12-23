@@ -423,8 +423,13 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
 
     def flush(end_line: int) -> DocumentUnit | None:
         nonlocal buffer, buffer_size, unit_index
-        text = "\n".join(buffer).strip()
-        if not text:
+        # 大源码也走文本流。移除空行时同步移动原文边界，保留首行的有效缩进。
+        first, last = 0, len(buffer)
+        while first < last and not buffer[first].strip():
+            first += 1
+        while last > first and not buffer[last - 1].strip():
+            last -= 1
+        if first == last:
             buffer = []
             buffer_size = 0
             return None
@@ -432,10 +437,10 @@ def _iter_text(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
         unit = DocumentUnit(
             index=unit_index,
             page_no=None,
-            text=text,
+            text="\n".join(buffer[first:last]),
             section=section,
-            line_start=buffer_start,
-            line_end=end_line,
+            line_start=buffer_start + first,
+            line_end=end_line - (len(buffer) - last),
             chunk_level="text",
         )
         buffer = []

@@ -6,14 +6,18 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import uuid
 import zipfile
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from app.core.config import settings
-from app.services.scanner import ScanIssue, ScannedFile
+from app.services.classify import fix_zip_name
+from app.services.scanner import MAX_NESTED_ZIP_BYTES, MAX_NESTED_ZIP_DEPTH, ScanIssue, ScannedFile
 
 
 class SourceError(RuntimeError):
@@ -76,25 +80,51 @@ def safe_join(root: Path, relative: str) -> Path:
     return candidate
 
 
-def extract_archive_member(archive_path: Path, member: str) -> Path:
-    """从压缩包里流式抽取一个成员到临时目录，返回临时文件路径。
+def _legacy_entry(archive: zipfile.ZipFile, member: str) -> tuple[zipfile.ZipInfo, str]:
+    """旧记录只保存展示路径。优先匹配完整文件名，再逐层查找真实存在的内包。"""
+    nested = None
+    for entry in archive.infolist():
+        if entry.is_dir():
+            continue
+        name = fix_zip_name(entry.filename).replace("\\", "/")
+        if name == member:
+            return entry, ""
+        if name.lower().endswith(".zip") and member.startswith(name + "/"):
+            nested = (entry, member[len(name) + 1:])
+    if not nested:
+        raise KeyError(member)
+    return nested
 
-    调用方负责在解析完成后删除该临时文件。
-    """
+
+def extract_archive_member(archive_path: Path, member: str, members: list[str] | None = None) -> Path:
+    """按原始条目链依次打开 ZIP，内包使用有界临时文件，完成或中断时统一关闭。"""
     settings.temp_root_path.mkdir(parents=True, exist_ok=True)
-    target = settings.temp_root_path / f"member_{uuid.uuid4().hex}{Path(member).suffix}"
+    target = new_temp_path(Path(member).suffix)
     try:
-        with zipfile.ZipFile(archive_path) as zf:
-            with zf.open(member) as src, target.open("wb") as dst:
-                while True:
-                    chunk = src.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-    except (KeyError, zipfile.BadZipFile, OSError) as exc:
+        with ExitStack() as stack:
+            archive = stack.enter_context(zipfile.ZipFile(archive_path))
+            for depth in range(MAX_NESTED_ZIP_DEPTH + 1):
+                if members:
+                    entry = archive.getinfo(members[depth])
+                    last = depth == len(members) - 1
+                else:
+                    entry, member = _legacy_entry(archive, member)
+                    last = not member
+                with archive.open(entry) as src:
+                    if last:
+                        with target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                        return target
+                    if depth == MAX_NESTED_ZIP_DEPTH or entry.file_size > MAX_NESTED_ZIP_BYTES:
+                        raise SourceError("嵌套压缩包超过扫描限制")
+                    inner = stack.enter_context(tempfile.TemporaryFile(dir=settings.temp_root_path))
+                    shutil.copyfileobj(src, inner, length=1024 * 1024)
+                    inner.seek(0)
+                archive = stack.enter_context(zipfile.ZipFile(inner))
+    except (KeyError, zipfile.BadZipFile, OSError, RuntimeError, EOFError) as exc:
         target.unlink(missing_ok=True)
         raise SourceError(f"压缩包条目读取失败：{exc}") from exc
-    return target
+    raise SourceError("未找到指定压缩包条目")
 
 
 def new_temp_path(suffix: str = "") -> Path:

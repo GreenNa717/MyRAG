@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, delete, select, text
+from sqlalchemy import and_, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -43,6 +43,7 @@ from app.services.embedding_profiles import (
     get_profile_by_key,
     mark_profile_failed_async,
     maybe_activate_profile,
+    publish_file_embeddings,
     resolve_active_profile,
 )
 from app.services.parsers import (
@@ -129,42 +130,6 @@ async def enqueue_project_ingest(session: AsyncSession, project_id: str | uuid.U
     return len(files)
 
 
-async def enqueue_embed(
-    session: AsyncSession,
-    file: FileAsset,
-    *,
-    target_model: str | None = None,
-    target_dim: int | None = None,
-) -> IndexJob | None:
-    """为文件创建重嵌入任务；同一目标模型已有活跃任务时跳过。"""
-    conditions = [
-        IndexJob.file_id == file.id,
-        IndexJob.kind == "embed",
-        IndexJob.status.in_(("pending", "running")),
-    ]
-    if target_model is None:
-        conditions.append(IndexJob.target_model.is_(None))
-    else:
-        conditions.append(IndexJob.target_model == target_model)
-    existing = (
-        await session.execute(select(IndexJob).where(*conditions))
-    ).scalar_one_or_none()
-    if existing is not None:
-        return existing
-    job = IndexJob(
-        file_id=file.id,
-        project_id=file.project_id,
-        kind="embed",
-        status="pending",
-        target_model=target_model,
-        target_dim=target_dim,
-        max_attempts=settings.index_job_max_attempts,
-    )
-    session.add(job)
-    await session.flush()
-    return job
-
-
 async def enqueue_reembed_all(session: AsyncSession) -> int:
     """为所有缺少当前生效模型向量的文件排队重嵌入，返回涉及文件数。"""
     files, _ = await enqueue_reembed_active(session)
@@ -206,10 +171,15 @@ def _split_unit_drafts(unit: DocumentUnit) -> list[ChunkDraft]:
 
     def flush(end_idx: int) -> None:
         nonlocal buffer, buffer_len
-        body = "\n".join(buffer).strip()
-        if body:
-            start_line = (unit.line_start + start_idx) if unit.line_start else None
-            end_line = (unit.line_start + end_idx) if unit.line_start else None
+        first, last = 0, len(buffer)
+        while first < last and not buffer[first].strip():
+            first += 1
+        while last > first and not buffer[last - 1].strip():
+            last -= 1
+        if first < last:
+            body = "\n".join(buffer[first:last])
+            start_line = (unit.line_start + start_idx + first) if unit.line_start else None
+            end_line = (unit.line_start + end_idx - (len(buffer) - last)) if unit.line_start else None
             drafts.append(
                 ChunkDraft(
                     text=body,
@@ -317,6 +287,27 @@ def _locator_for_file(file: FileAsset) -> dict[str, Any]:
     return {"path": file.relative_path}
 
 
+class SourceChangedError(DocumentParseError):
+    """当前内容与已审核版本不同，不能在原文件记录下继续索引。"""
+
+
+def _source_stamp(path: Path) -> list[int]:
+    """本地大文件轮转时用轻量属性识别替换与原地改写，避免每片全量读取。"""
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _verify_source(path: Path, approved_hash: str, previous: list[int] | None) -> list[int]:
+    """首次解析、文件属性变化和重新下载时，流式比对审核时的内容指纹。"""
+    stamp = _source_stamp(path)
+    if stamp != previous:
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != approved_hash or _source_stamp(path) != stamp:
+            raise SourceChangedError("源文件与已审核版本不符，请重新扫描并审核变更")
+    return stamp
+
+
 # ---------------------------------------------------------------------------
 # 入库任务执行
 # ---------------------------------------------------------------------------
@@ -371,7 +362,7 @@ async def _flush_chunks(
 
     await vector_store.upsert(
         session,
-        [{"chunk_id": chunk.id, "vector": vector} for chunk, vector in zip(chunks, vectors, strict=False)],
+        [{"chunk_id": chunk.id, "vector": vector} for chunk, vector in zip(chunks, vectors, strict=True)],
         model=profile.model_key,
         dim=int(profile.dim),
     )
@@ -384,42 +375,26 @@ async def _checkpoint(
     file: FileAsset,
     cursor: dict[str, Any],
     progress: dict[str, Any],
+    *,
+    yield_to_queue: bool,
 ) -> None:
-    """提交检查点：游标、进度、文件计数在同一事务里落库。"""
+    """原子保存检查点。到达轮转上限时同一次提交就把任务放回队尾。"""
     now = datetime.now(UTC)
     job.cursor = cursor
-    job.progress = progress
-    job.heartbeat_at = now
     job.updated_at = now
     file.pages_done = int(progress.get("units_done") or 0)
     file.chunks_count = int(cursor.get("chunk_index") or 0)
-    await session.commit()
-
-
-async def _yield_ingest_job(
-    session: AsyncSession,
-    job: IndexJob,
-    file: FileAsset,
-    cursor: dict[str, Any],
-    progress: dict[str, Any],
-) -> None:
-    """主动让出任务：保留断点与进度，归还本次抢占计数，等下一轮继续。
-
-    与失败重试的区别：不写 error、不算 attempts，只是把任务放回队列尾部，
-    让其他文件有机会被处理。claim_job 按 updated_at 排序实现轮转公平。
-    """
-    now = datetime.now(UTC)
-    job.cursor = cursor
-    job.progress = progress
-    job.status = "pending"
-    job.worker_id = None
-    job.heartbeat_at = None
-    # claim_job 抢任务时 attempts+1；主动让出不是失败，要把计数还回去
-    job.attempts = max(0, job.attempts - 1)
-    job.updated_at = now
-    file.pages_done = int(progress.get("units_done") or 0)
-    file.chunks_count = int(cursor.get("chunk_index") or 0)
-    file.index_status = "PENDING"
+    # 下一批会继续修改 progress。JSONB 不跟踪原地修改，必须为本次提交保存独立快照。
+    job.progress = {**progress, "chunks_done": file.chunks_count}
+    if yield_to_queue:
+        job.status = "pending"
+        job.worker_id = None
+        job.heartbeat_at = None
+        # 归还领取时增加的次数，正常轮转不消耗重试额度。
+        job.attempts = max(0, job.attempts - 1)
+        file.index_status = "PENDING"
+    else:
+        job.heartbeat_at = now
     await session.commit()
 
 
@@ -440,6 +415,10 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         raise RuntimeError("文件所属项目不存在")
 
     cursor = dict(job.cursor or {})
+    # 旧版游标没有记录内容版本，不能确信已写入分块来自同一份资料。
+    if cursor.get("sha256") != file.sha256_hash:
+        cursor = {}
+        job.cursor = {}
     progress = dict(job.progress or {})
     unit_cursor = int(cursor.get("unit_index") or 1)
     chunk_cursor = int(cursor.get("chunk_index") or 0)
@@ -449,6 +428,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
     if not resuming:
         await _delete_file_chunks(session, file.id)
         await session.execute(delete(DocumentPage).where(DocumentPage.file_id == file.id))
+        file.pages_total = 0
         file.pages_done = 0
         file.chunks_count = 0
         file.ocr_needed = 0
@@ -467,6 +447,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
 
     file.index_status = "PARSING"
     file.error_msg = None
+    job.progress = {**progress, "chunks_done": chunk_cursor}
     job.worker_id = _WORKER_ID
     job.heartbeat_at = datetime.now(UTC)
     await session.commit()
@@ -477,6 +458,15 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
     try:
         materialized = await adapter.materialize(_locator_for_file(file))
         path: Path = materialized.path
+        previous = None if materialized.cleanup else cursor.get("source_stamp")
+        stamp = await asyncio.to_thread(_verify_source, path, file.sha256_hash, previous)
+
+        async def next_cursor(unit_index: int, chunk_index: int) -> dict[str, Any]:
+            """每次提交前确认解析期间没有改写，防止中途替换的内容成为有效检查点。"""
+            if await asyncio.to_thread(_source_stamp, path) != stamp:
+                raise SourceChangedError("解析期间源文件已更改，请重新扫描并审核变更")
+            return {"unit_index": unit_index, "chunk_index": chunk_index,
+                    "sha256": file.sha256_hash, "source_stamp": stamp}
 
         # 断点续跑时复用已记录的总数，避免大文档每次让出后都重新统计
         total_units = int(progress.get("units_total") or 0)
@@ -485,6 +475,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         if total_units:
             file.pages_total = total_units
             progress["units_total"] = total_units
+            job.progress = {**job.progress, "units_total": total_units}
             await session.commit()
 
         iterator = iter_units(
@@ -546,7 +537,8 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                         pending = []
 
                 batch_counter += 1
-                if batch_counter >= max(1, settings.index_page_batch):
+                yield_to_queue = units_per_claim > 0 and slice_units >= units_per_claim
+                if yield_to_queue or batch_counter >= max(1, settings.index_page_batch):
                     next_chunk_index = await _flush_chunks(
                         session, file, project, pending, next_chunk_index, embed_profile
                     )
@@ -562,32 +554,13 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                         session,
                         job,
                         file,
-                        {"unit_index": unit.index + 1, "chunk_index": next_chunk_index},
+                        await next_cursor(unit.index + 1, next_chunk_index),
                         progress,
+                        yield_to_queue=yield_to_queue,
                     )
+                    if yield_to_queue:
+                        return
                     batch_counter = 0
-
-                # 公平调度：达到单次上限后刷出剩余分块、落检查点并让出
-                if units_per_claim and slice_units >= units_per_claim:
-                    next_chunk_index = await _flush_chunks(
-                        session, file, project, pending, next_chunk_index, embed_profile
-                    )
-                    pending = []
-                    progress.update(
-                        {
-                            "units_done": processed_units,
-                            "failed_units": failed_units,
-                            "ocr_units": ocr_units,
-                        }
-                    )
-                    await _yield_ingest_job(
-                        session,
-                        job,
-                        file,
-                        {"unit_index": unit.index + 1, "chunk_index": next_chunk_index},
-                        progress,
-                    )
-                    return
         finally:
             try:
                 iterator.close()
@@ -598,6 +571,10 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         next_chunk_index = await _flush_chunks(
             session, file, project, pending, next_chunk_index, embed_profile
         )
+        # 本地/NAS 复制工具可能保留原时间戳。多片任务最终发布前再核对一次全文，
+        # 保持每个大文件常数次全量校验，避免每次轮转都重读整份报告。
+        if resuming and not materialized.cleanup:
+            await asyncio.to_thread(_verify_source, path, file.sha256_hash, None)
         file.pages_total = file.pages_total or last_unit_index
         file.pages_done = last_unit_index
         file.chunks_count = next_chunk_index
@@ -623,33 +600,19 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         progress.update(
             {
                 "units_done": last_unit_index,
+                "units_total": file.pages_total,
                 "failed_units": failed_units,
                 "ocr_units": ocr_units,
                 "chunks_done": next_chunk_index,
             }
         )
         job.progress = progress
-        job.cursor = {"unit_index": last_unit_index + 1, "chunk_index": next_chunk_index}
+        job.cursor = await next_cursor(last_unit_index + 1, next_chunk_index)
         job.updated_at = datetime.now(UTC)
+        file.updated_at = job.finished_at
 
-        # 若处理期间向量模型发生了切换，收尾时为该文件补一条针对新模型的嵌入任务
-        current_active = await get_active_profile(session)
-        if (
-            next_chunk_index > 0
-            and current_active is not None
-            and current_active.model_key != embed_profile.model_key
-        ):
-            await enqueue_embed(
-                session,
-                file,
-                target_model=current_active.model_key,
-                target_dim=int(current_active.dim),
-            )
-            logger.info(
-                "入库期间向量模型已切换，文件 %s 将后台补嵌入新模型 %s",
-                file.file_name,
-                current_active.model_key,
-            )
+        if next_chunk_index:
+            await publish_file_embeddings(session, file.id)
         await session.commit()
     finally:
         if materialized is not None and materialized.cleanup:
@@ -684,6 +647,10 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     if file is None or file.is_deleted:
         job.status = "canceled"
         job.finished_at = datetime.now(UTC)
+        if job.target_model:
+            target = await get_profile_by_key(session, job.target_model)
+            if target is not None:
+                await maybe_activate_profile(session, target)
         await session.commit()
         return
 
@@ -691,6 +658,8 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     profile: EmbeddingProfile | None = None
     if job.target_model:
         profile = await get_profile_by_key(session, job.target_model)
+        if profile is None:
+            raise DocumentParseError("重嵌入任务的目标模型档案已不存在")
     if profile is None:
         profile = await get_active_profile(session)
     if profile is None:
@@ -698,7 +667,7 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     model = profile.model_key
     dim = int(profile.dim)
     cursor = dict(job.cursor or {})
-    last_index = int(cursor.get("last_chunk_index") or -1)
+    last_index = int(cursor.get("last_chunk_index", -1))
     total_done = int((job.progress or {}).get("embeddings_done") or 0)
     batch_size = max(1, settings.index_embed_batch)
     # 单次抢占最多处理的分块数，达到后主动让出，保证多文件轮转公平
@@ -733,7 +702,7 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
             session,
             [
                 {"chunk_id": chunk.id, "vector": vector}
-                for chunk, vector in zip(chunks, vectors, strict=False)
+                for chunk, vector in zip(chunks, vectors, strict=True)
             ],
             model=model,
             dim=dim,
@@ -764,9 +733,9 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
     job.status = "done"
     job.finished_at = datetime.now(UTC)
     job.updated_at = datetime.now(UTC)
-    await session.commit()
-    # 若该任务是为待切换档案补齐向量，检查覆盖率并自动切换 active
+    # 完成标记与激活同事务，进程退出也不会留下已完成但无人触发的切换。
     await maybe_activate_profile(session, profile)
+    await session.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -782,19 +751,19 @@ async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: 
         job.status = "pending"
         job.worker_id = None
         job.heartbeat_at = None
-        file = await session.get(FileAsset, job.file_id)
-        if file is not None:
-            file.index_status = "PENDING"
     else:
         job.status = "failed"
         job.finished_at = datetime.now(UTC)
-        file = await session.get(FileAsset, job.file_id)
-        if file is not None:
-            file.index_status = "FAILED"
-            file.error_msg = error[:500]
         # 目标模型档案构建失败时标记 failed，便于管理页看到原因并重试
         if job.kind == "embed" and job.target_model:
             await mark_profile_failed_async(session, job.target_model, error)
+    # 重嵌入仅改变目标模型的覆盖率，原模型的检索与文件解析状态独立。
+    if job.kind == "ingest":
+        file = await session.get(FileAsset, job.file_id)
+        if file is not None:
+            file.index_status = "PENDING" if can_retry else "FAILED"
+            file.error_msg = error[:500]
+            file.updated_at = job.updated_at
     await session.commit()
 
 
@@ -835,6 +804,24 @@ async def claim_job(session: AsyncSession) -> uuid.UUID | None:
     return row.id if row else None
 
 
+async def _heartbeat(job_id: uuid.UUID) -> None:
+    """下载、流式校验或模型重试可能超过回收期限。独立事务只更新心跳，不提交解析中的分块。"""
+    while True:
+        await asyncio.sleep(max(1, settings.index_heartbeat_seconds))
+        try:
+            async with AsyncSessionLocal() as session:
+                result = await session.execute(
+                    update(IndexJob)
+                    .where(IndexJob.id == job_id, IndexJob.status == "running", IndexJob.worker_id == _WORKER_ID)
+                    .values(heartbeat_at=datetime.now(UTC))
+                )
+                await session.commit()
+                if not result.rowcount:
+                    return
+        except Exception:
+            logger.warning("索引任务 %s 暂时无法更新心跳", job_id, exc_info=True)
+
+
 async def run_job(job_id: uuid.UUID) -> None:
     """执行单个任务并处理异常与重试。"""
     async with AsyncSessionLocal() as session:
@@ -844,8 +831,9 @@ async def run_job(job_id: uuid.UUID) -> None:
         except Exception:
             logger.exception("初始化向量模型档案失败，任务将按环境变量兜底执行")
         job = await session.get(IndexJob, job_id)
-        if job is None:
+        if job is None or job.status != "running" or job.worker_id != _WORKER_ID:
             return
+        heartbeat = asyncio.create_task(_heartbeat(job_id))
         try:
             if job.kind == "embed":
                 await _run_embed_job(session, job)
@@ -856,6 +844,14 @@ async def run_job(job_id: uuid.UUID) -> None:
             await session.rollback()
             job = await session.get(IndexJob, job_id)
             if job is not None:
+                if isinstance(exc, SourceChangedError):
+                    # 已提交的旧检查点也一并撤销，不改原件，不用新内容替换审核指纹。
+                    await _delete_file_chunks(session, job.file_id)
+                    await session.execute(delete(DocumentPage).where(DocumentPage.file_id == job.file_id))
+                    file = await session.get(FileAsset, job.file_id)
+                    if file is not None:
+                        file.pages_done = file.pages_total = file.chunks_count = file.ocr_needed = 0
+                    job.cursor, job.progress = {}, {}
                 await _fail_job(session, job, str(exc), retry=False)
         except Exception as exc:
             logger.exception("索引任务 %s 失败", job_id)
@@ -863,6 +859,9 @@ async def run_job(job_id: uuid.UUID) -> None:
             job = await session.get(IndexJob, job_id)
             if job is not None:
                 await _fail_job(session, job, f"索引失败：{exc}", retry=True)
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
 
 _worker_tasks: list[asyncio.Task] = []

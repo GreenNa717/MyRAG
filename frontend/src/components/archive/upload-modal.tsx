@@ -39,28 +39,21 @@ export function UploadModal({
   const [progress, setProgress] = useState<{ uploaded: number; total: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  /** 追加新选中的文件，同名同大小视为重复直接忽略。 */
+  /** 文件名与体积无法判断内容相同。保留所有选择，服务端在审核时按内容判重。 */
   const addFiles = useCallback((picked: FileList | null) => {
     if (!picked || picked.length === 0) return;
     const incoming = Array.from(picked);
-    setFiles((prev) => {
-      const seen = new Set(prev.map((file) => `${file.name}:${file.size}`));
-      const merged = [...prev];
-      incoming.forEach((file) => {
-        const key = `${file.name}:${file.size}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          merged.push(file);
-        }
-      });
-      return merged;
-    });
+    setFiles((prev) => [...prev, ...incoming]);
+    setProgress(null);
+    setError(null);
     setResult(null);
   }, []);
 
   /** 移除一个待投递文件。 */
   function removeFile(index: number) {
     setFiles((prev) => prev.filter((_, i) => i !== index));
+    setProgress(null);
+    setError(null);
   }
 
   /** 关闭时清空状态，避免下次打开残留上次的选择。 */
@@ -120,7 +113,7 @@ export function UploadModal({
           </Button>
           <Button size="sm" onClick={() => void handleSubmit()} disabled={uploading || files.length === 0}>
             <IconUpload size={14} />
-            {uploading ? "正在上传…" : `投递 ${files.length || 0} 个文件`}
+            {uploading ? "正在上传…" : error && progress ? "重试上传" : `投递 ${files.length} 个文件`}
           </Button>
         </>
       }
@@ -129,6 +122,7 @@ export function UploadModal({
         {/* 选择区：点击整块区域唤起文件选择 */}
         <button
           type="button"
+          disabled={uploading}
           onClick={() => inputRef.current?.click()}
           className="flex flex-col items-center gap-2 rounded-[12px] border border-dashed border-line2 bg-surface2/60 px-6 py-8 text-center transition-colors duration-150 hover:border-accent/60 hover:bg-surface2"
         >
@@ -168,6 +162,7 @@ export function UploadModal({
                   <span className="shrink-0 font-mono text-[10.5px] text-ink3">{formatBytes(file.size)}</span>
                   <button
                     type="button"
+                    disabled={uploading}
                     onClick={() => removeFile(index)}
                     aria-label={`移除 ${file.name}`}
                     className="shrink-0 rounded-[6px] p-1 text-ink3 transition-colors duration-150 hover:bg-surface2 hover:text-danger"
@@ -196,7 +191,7 @@ export function UploadModal({
         {progress ? (
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between font-mono text-[10.5px] text-ink3">
-              <span>正在分片上传</span>
+              <span>{uploading ? "正在分片上传" : "上传中断"}</span>
               <span>
                 {formatBytes(progress.uploaded)} / {formatBytes(progress.total)}
               </span>

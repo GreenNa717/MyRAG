@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 
@@ -23,6 +24,8 @@ from app.core.config import settings
 from app.models.entities import DocumentChunk, FileAsset, Project
 from app.services.embedding_profiles import embed_texts, resolve_active_profile
 from app.services.vector_store import vector_store
+
+logger = logging.getLogger("myrag.retrieval")
 
 # 只在这些状态的项目里检索：待审核批次不参与问答
 SEARCHABLE_PROJECT_STATUS = ("draft", "archived")
@@ -65,6 +68,9 @@ class RetrievalHit:
     content: str
     score: float = 0.0
     fused_score: float = 0.0
+    # 历史重复文件的不同项目头会影响重排，选分数更高的一份作为引用。
+    source_id: str | None = None
+    file_hash: str = ""
 
     @property
     def snippet(self) -> str:
@@ -101,6 +107,7 @@ def _apply_filters(stmt: Select, filters: SearchFilters) -> Select:
     """把结构化条件拼到查询上。项目状态与软删除在这里统一把关。"""
     stmt = stmt.where(
         FileAsset.is_deleted.is_(False),
+        FileAsset.index_status == "READY",
         Project.status.in_(SEARCHABLE_PROJECT_STATUS),
     )
     if filters.year is not None:
@@ -139,8 +146,9 @@ def _base_select() -> Select:
             DocumentChunk.page_end,
             DocumentChunk.section_path,
             DocumentChunk.chunk_level,
-            DocumentChunk.embedding,
             FileAsset.id.label("file_id"),
+            FileAsset.source_id,
+            FileAsset.sha256_hash,
             FileAsset.file_name,
             FileAsset.relative_path,
             Project.id.label("project_id"),
@@ -171,6 +179,8 @@ def _row_to_hit(row) -> RetrievalHit:
         section_path=row.section_path,
         chunk_level=row.chunk_level or "page",
         content=row.content,
+        source_id=str(row.source_id) if row.source_id else None,
+        file_hash=row.sha256_hash,
     )
 
 
@@ -243,7 +253,12 @@ async def vector_search(
     * 查询向量使用数据库里当前 active 的模型档案，切换期间旧模型继续服务。
     """
     profile = await resolve_active_profile(session)
-    query_vec = (await embed_texts(session, [query], profile=profile))[0]
+    try:
+        query_vec = (await embed_texts(session, [query], profile=profile))[0]
+    except Exception as exc:
+        # 查询向量不可用时保留关键词召回，禁止拿模拟向量和真实模型结果比较。
+        logger.warning("查询向量生成失败，暂用关键词检索：%s", exc)
+        return []
     scored = await vector_store.search(
         session,
         query_vec,
@@ -257,7 +272,7 @@ async def vector_search(
 
     # 按返回顺序回表取完整元数据
     ids = [chunk_id for chunk_id, _ in scored]
-    stmt = _base_select().where(DocumentChunk.id.in_(ids))
+    stmt = _apply_filters(_base_select(), filters).where(DocumentChunk.id.in_(ids))
     rows = (await session.execute(stmt)).all()
     by_id = {str(row.id): row for row in rows}
 
@@ -314,7 +329,14 @@ async def hybrid_retrieve(
 
     kept = [h for h in candidates if h.score >= settings.retrieval_rerank_min_score]
     kept.sort(key=lambda h: h.score, reverse=True)
-    return kept[: settings.retrieval_final_top_n]
+    # 历史副本可能由不同版本的切分器生成。按文件选代表，保留该文件的多个不同片段。
+    representatives: dict[tuple[str | None, str], str] = {}
+    unique: list[RetrievalHit] = []
+    for hit in kept:
+        key = (hit.source_id, hit.file_hash or hit.file_id)
+        if representatives.setdefault(key, hit.file_id) == hit.file_id:
+            unique.append(hit)
+    return unique[: settings.retrieval_final_top_n]
 
 
 def _escape_like(token: str) -> str:

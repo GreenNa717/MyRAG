@@ -125,7 +125,7 @@ async def get_project(
         jobs = (
             await session.execute(
                 select(IndexJob)
-                .where(IndexJob.file_id.in_([f.id for f in files]))
+                .where(IndexJob.file_id.in_([f.id for f in files]), IndexJob.kind == "ingest")
                 .order_by(IndexJob.created_at.desc())
             )
         ).scalars().all()

@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -258,16 +258,23 @@ class S3Adapter:
                 next_token = node.text
         return contents, prefixes, truncated, next_token
 
-    def _list_all(self, prefix: str) -> list[tuple[str, int]]:
-        """分页列出前缀下全部对象。"""
-        result: list[tuple[str, int]] = []
+    def _pages(self, prefix: str, delimiter: str | None = None) -> Iterator[tuple[list[tuple[str, int]], list[str]]]:
+        """对象和目录共用 ListObjectsV2 翻页，服务端漏发或重复令牌时明确报错。"""
         token: str | None = None
+        seen: set[str] = set()
         while True:
-            contents, _, truncated, token = self._list_page(prefix, continuation=token)
-            result.extend(contents)
-            if not truncated or not token:
-                break
-        return result
+            contents, prefixes, truncated, token = self._list_page(prefix, delimiter=delimiter, continuation=token)
+            yield contents, prefixes
+            if not truncated:
+                return
+            if not token or token in seen:
+                raise SourceError("S3 分页令牌缺失或重复，无法完整列出资料")
+            seen.add(token)
+
+    def _list_all(self, prefix: str) -> Iterator[tuple[str, int]]:
+        """逐页返回对象，避免一次缓存整个桶。"""
+        for contents, _ in self._pages(prefix):
+            yield from contents
 
     # ------------------------------------------------------------------
     # 适配器接口
@@ -295,14 +302,16 @@ class S3Adapter:
                 prefix += "/"
             if str(self.config.get("group_strategy") or "top_dir") == "single":
                 return [SourceGroup(key=prefix, name=prefix or self.bucket, locator={"prefix": prefix})]
-            contents, prefixes, truncated, _ = self._list_page(prefix, delimiter="/", max_keys=1000)
-            if prefixes:
-                groups = []
+            groups: dict[str, SourceGroup] = {}
+            has_objects = False
+            for contents, prefixes in self._pages(prefix, delimiter="/"):
+                has_objects |= bool(contents)
                 for item in prefixes:
                     name = item.rstrip("/").rsplit("/", 1)[-1] or item
-                    groups.append(SourceGroup(key=item, name=name, locator={"prefix": item}))
-                return groups
-            if contents or truncated:
+                    groups[item] = SourceGroup(key=item, name=name, locator={"prefix": item})
+            if groups:
+                return list(groups.values())
+            if has_objects:
                 return [SourceGroup(key=prefix, name=prefix or self.bucket, locator={"prefix": prefix})]
             return []
 
@@ -363,10 +372,8 @@ class S3Adapter:
                     temp.unlink(missing_ok=True)
                 for item in inner:
                     # 把本地临时路径改成 S3 定位，入库时按 archive_key 再取
-                    item.locator = {
-                        "archive_key": key,
-                        "member": item.locator.get("member", ""),
-                    }
+                    item.locator.pop("path", None)
+                    item.locator["archive_key"] = key
                 files.extend(inner)
                 issues.extend(inner_issues)
                 continue
@@ -420,7 +427,7 @@ class S3Adapter:
                 archive_temp = self._download_to_temp(str(archive_key))
                 try:
                     member = str(locator.get("member") or "")
-                    temp = extract_archive_member(archive_temp, member)
+                    temp = extract_archive_member(archive_temp, member, locator.get("members"))
                     return Materialized(path=temp, cleanup=True)
                 finally:
                     archive_temp.unlink(missing_ok=True)

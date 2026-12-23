@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 仓库根目录：本文件位于 backend/app/core/config.py，向上四级即项目根
@@ -55,7 +56,7 @@ class Settings(BaseSettings):
     # 单个上传文件体积上限（默认 2GB），大文档可继续调大
     upload_max_bytes: int = 2 * 1024 * 1024 * 1024
     # 分片上传的单片大小（默认 8MB）
-    upload_chunk_size: int = 8 * 1024 * 1024
+    upload_chunk_size: PositiveInt = 8 * 1024 * 1024
     # 扫描时读取文件头部的字节数，用于预览与类型判断
     scan_head_bytes: int = 8192
     # 扫描时流式计算 sha256 的块大小
@@ -66,7 +67,7 @@ class Settings(BaseSettings):
     # ---------- 模型 ----------
     # 旧的统一开关，作为三套配置的默认回退值
     ai_provider: str = "mock"
-    # 真实模型调用失败时是否自动退回 mock，保证演示与离线可用
+    # 对话、重排等允许按配置降级。向量只使用档案指定的模型。
     ai_fallback_to_mock: bool = True
 
     # 对话模型（问答、审核摘要、军师文案等）

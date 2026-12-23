@@ -157,7 +157,7 @@ export default function ReviewPage() {
         // 默认勾选全部文件；批次里被标记跳过的文件默认不勾
         const nextChecked: Record<string, boolean> = {};
         data.files.forEach((file) => {
-          nextChecked[file.id] = file.index_status !== "SKIPPED";
+          nextChecked[file.id] = data.status !== "rejected" && file.index_status !== "SKIPPED";
         });
         setChecked(nextChecked);
 
@@ -227,8 +227,14 @@ export default function ReviewPage() {
 
       const result = await approveReview(detail.id, payload);
       setApproveResult(result);
-      setDetail({ ...detail, status: "approved" });
-      setActionMessage({ tone: "ok", text: "已批准入库，正在后台切分与向量化。" });
+      setActionMessage(null);
+      // 其他批次可能先一步获批，显示本次实际入库的文件和跳过原因。
+      setChecked(Object.fromEntries(result.approved_file_ids.map((id) => [id, true])));
+      setDetail({
+        ...detail,
+        status: "approved",
+        ai_suggestion: { ...detail.ai_suggestion, duplicates: result.duplicates },
+      });
       void loadReviews(tab, false);
     } catch (err) {
       setActionMessage({ tone: "danger", text: err instanceof Error ? err.message : "批准失败" });
@@ -243,6 +249,7 @@ export default function ReviewPage() {
     setSubmitting(true);
     try {
       await rejectReview(detail.id, rejectReason.trim());
+      setChecked({});
       setDetail({ ...detail, status: "rejected" });
       setRejectOpen(false);
       setRejectReason("");
@@ -449,14 +456,18 @@ export default function ReviewPage() {
                 {approveResult ? (
                   <div className="flex flex-wrap items-center justify-center gap-3 rounded-[10px] border border-ok/35 bg-ok-soft px-4 py-3 text-center">
                     <span className="text-[12.5px] text-ok">
-                      已入库 {approveResult.approved_count} 个文件到「{approveResult.project_name}」
-                      {approveResult.skipped_count > 0 ? `，跳过 ${approveResult.skipped_count} 个` : ""}
+                      {approveResult.project_id
+                        ? `已批准 ${approveResult.approved_count} 个文件加入「${approveResult.project_name}」，正在后台索引`
+                        : "所选文件均已入库，无需重复创建项目"}
+                      {approveResult.skipped_count > 0 ? `，跳过 ${approveResult.skipped_count} 个（重复 ${approveResult.duplicate_count} 个）` : ""}
                     </span>
-                    <Link href={`/archive/${approveResult.project_id}`}>
-                      <Button size="sm" variant="outline">
-                        查看项目
-                      </Button>
-                    </Link>
+                    {approveResult.project_id ? (
+                      <Link href={`/archive/${approveResult.project_id}`}>
+                        <Button size="sm" variant="outline">
+                          查看项目
+                        </Button>
+                      </Link>
+                    ) : null}
                   </div>
                 ) : null}
 

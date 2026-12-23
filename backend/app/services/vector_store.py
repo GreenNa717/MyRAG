@@ -193,6 +193,7 @@ class VectorStore:
         """
         conditions: list[str] = [
             "f.is_deleted = FALSE",
+            "f.index_status = 'READY'",
             "p.status IN ('draft', 'archived')",
         ]
         joins: list[str] = []

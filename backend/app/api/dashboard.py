@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -22,6 +22,7 @@ from app.models.entities import (
     ChatSession,
     DocumentChunk,
     FileAsset,
+    IndexJob,
     Project,
     ReviewTask,
     User,
@@ -45,19 +46,15 @@ async def summary(
             )
         ).all()
     )
-    file_total = (
-        await session.execute(
-            select(func.count(FileAsset.id)).where(FileAsset.is_deleted.is_(False))
-        )
-    ).scalar_one()
-    storage_bytes = (
-        await session.execute(
-            select(func.coalesce(func.sum(FileAsset.file_size), 0)).where(
-                FileAsset.is_deleted.is_(False)
-            )
-        )
-    ).scalar_one()
-    chunk_total = (await session.execute(select(func.count(DocumentChunk.id)))).scalar_one()
+    # 只有审核后归入项目的文件属于档案，待审、退回、未勾选的文件不占索引队列。
+    archived_files = (FileAsset.project_id.is_not(None), FileAsset.is_deleted.is_(False))
+    file_total, storage_bytes = (await session.execute(
+        select(func.count(FileAsset.id), func.sum(FileAsset.file_size)).where(*archived_files)
+    )).one()
+    chunk_total = await session.scalar(
+        select(func.count(DocumentChunk.id)).join(FileAsset, FileAsset.id == DocumentChunk.file_id)
+        .where(*archived_files, FileAsset.index_status == "READY")
+    )
 
     # 2) 待审队列
     pending_reviews = (
@@ -78,7 +75,7 @@ async def summary(
     status_rows = (
         await session.execute(
             select(FileAsset.index_status, func.count(FileAsset.id))
-            .where(FileAsset.is_deleted.is_(False))
+            .where(*archived_files)
             .group_by(FileAsset.index_status)
         )
     ).all()
@@ -124,30 +121,17 @@ async def summary(
     no_answer_rate = round(no_citation / answered, 3) if answered else 0.0
 
     # 5) 索引耗时与失败分布（近 7 天）
-    # 用 files.updated_at - created_at 近似「从登记到可检索」的耗时，
-    # 不额外建任务表，避免为统计引入一套调度记录。
-    indexed_7d = (
-        await session.execute(
-            select(func.count(FileAsset.id)).where(
-                FileAsset.index_status == "READY",
-                FileAsset.updated_at >= since,
-                FileAsset.is_deleted.is_(False),
-            )
-        )
-    ).scalar_one()
-    avg_index_seconds = (
-        await session.execute(
-            select(
-                func.avg(
-                    func.extract("epoch", FileAsset.updated_at - FileAsset.created_at)
-                )
-            ).where(
-                FileAsset.index_status == "READY",
-                FileAsset.updated_at >= since,
-                FileAsset.is_deleted.is_(False),
-            )
-        )
-    ).scalar_one()
+    # 每个文件只计最近一次成功入库，从首次抢占算到完成，排除审核等待和模型重嵌入。
+    latest = (
+        select(IndexJob.file_id, func.extract("epoch", IndexJob.finished_at - IndexJob.started_at).label("seconds"))
+        .join(FileAsset, FileAsset.id == IndexJob.file_id)
+        .where(*archived_files, IndexJob.kind == "ingest", IndexJob.status == "done",
+               IndexJob.finished_at >= since, IndexJob.started_at.is_not(None))
+        .distinct(IndexJob.file_id).order_by(IndexJob.file_id, IndexJob.finished_at.desc()).subquery()
+    )
+    indexed_7d, avg_index_seconds = (await session.execute(
+        select(func.count(latest.c.file_id), func.avg(latest.c.seconds))
+    )).one()
     failed_rows = (
         await session.execute(
             select(Project.id, Project.name, func.count(FileAsset.id))
@@ -185,7 +169,7 @@ async def summary(
         },
         "indexing": {
             "indexed_7d": indexed_7d,
-            "avg_seconds": round(float(avg_index_seconds), 1) if avg_index_seconds else 0.0,
+            "avg_seconds": round(float(avg_index_seconds or 0), 3),
             "failed_projects": [
                 {"project_id": str(pid), "project_name": name, "count": count}
                 for pid, name, count in failed_rows

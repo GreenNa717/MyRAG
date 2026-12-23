@@ -9,7 +9,7 @@
  * SSE 问答单独由 streamChat 处理，因为它需要按事件增量回调。
  */
 
-import { clearSession, getToken } from "./session";
+import { clearSession, getCachedUser, getToken } from "./session";
 import type {
   ApproveResult,
   ChatSessionSummary,
@@ -184,8 +184,10 @@ export async function streamChat(
     throw new ApiError("当前浏览器不支持流式响应", 0);
   }
 
-  /** 解析单个 SSE 事件块并分发。 */
+  // 只有后端明确发出 done / error，消息才进入终态。TCP 正常关闭也可能是断流。
+  let finished = false;
   const dispatch = (block: string) => {
+    if (finished) return;
     let eventName = "message";
     const dataLines: string[] = [];
 
@@ -204,7 +206,7 @@ export async function streamChat(
     try {
       data = JSON.parse(dataLines.join("\n"));
     } catch {
-      return; // 半截 JSON 不应打断整条回答
+      throw new ApiError("回答数据不完整，请重新提问", 0);
     }
 
     switch (eventName) {
@@ -221,11 +223,13 @@ export async function streamChat(
         handlers.onDelta?.((data as { content: string }).content);
         break;
       case "done":
+        finished = true;
         handlers.onDone?.(
           data as { message_id: string; session_id: string; latency_ms: number },
         );
         break;
       case "error":
+        finished = true;
         handlers.onError?.((data as { message: string }).message);
         break;
       default:
@@ -237,20 +241,28 @@ export async function streamChat(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    // 最后一段可能是不完整事件，留在 buffer 里等下一块数据
-    const blocks = buffer.split(/\r?\n\r?\n/);
-    buffer = blocks.pop() ?? "";
-    blocks.forEach(dispatch);
+  try {
+    while (!finished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+      blocks.forEach(dispatch);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatch(buffer);
+    if (!finished) {
+      signal?.throwIfAborted();
+      const message = "连接已中断，回答可能不完整，请重新提问";
+      if (!handlers.onError) throw new ApiError(message, 0);
+      handlers.onError(message);
+    }
+  } finally {
+    // 收到终态即可退出，即使代理迟迟没有关闭底层连接。
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
-
-  // 收尾：补处理没有以空行结尾的最后一段
-  buffer += decoder.decode();
-  if (buffer.trim()) dispatch(buffer);
 }
 
 /** 历史会话列表。 */
@@ -502,6 +514,25 @@ export function uploadFiles(files: File[], note: string): Promise<UploadResult> 
   return request<UploadResult>("/api/files/upload", { method: "POST", body: form });
 }
 
+/** 只为同一个 File 对象复用确认进度，避免同名文件或切换账号时串用旧分片。 */
+const uploadProgress = new WeakMap<File, {
+  userId?: string;
+  note: string;
+  upload_id: string;
+  chunk_size: number;
+  next: number;
+}>();
+
+/** 每次只读一个分片。局域网 HTTP 没有 Web Crypto 时仍由后端复核落盘摘要。 */
+async function chunkHeaders(blob: Blob): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
+  if (globalThis.crypto?.subtle) {
+    const bytes = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    headers["X-Chunk-SHA256"] = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return headers;
+}
+
 /**
  * 单文件分片上传（支撑数 GB 大文档）。
  *
@@ -513,36 +544,38 @@ export async function uploadFileChunked(
   note: string,
   onProgress?: (uploaded: number, total: number) => void,
 ): Promise<UploadResult> {
-  const init = await sendJson<{ upload_id: string; chunk_size: number }>(
-    "/api/files/upload/init",
-    "POST",
-    { file_name: file.name, file_size: file.size, note },
-  );
-  const chunkSize = init.chunk_size;
-  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
-  const token = getToken();
-  let uploaded = 0;
-  for (let index = 0; index < totalChunks; index += 1) {
-    const blob = file.slice(index * chunkSize, Math.min((index + 1) * chunkSize, file.size));
-    const response = await fetch(`${API_BASE}/api/files/upload/${init.upload_id}/chunk/${index}`, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: blob,
-    });
-    if (!response.ok) {
-      throw new ApiError(await readError(response), response.status);
-    }
-    uploaded += blob.size;
-    onProgress?.(uploaded, file.size);
+  const userId = getCachedUser()?.id;
+  let state = uploadProgress.get(file);
+  if (!state || state.note !== note || state.userId !== userId) {
+    const init = await sendJson<{ upload_id: string; chunk_size: number }>(
+      "/api/files/upload/init", "POST", { file_name: file.name, file_size: file.size, note },
+    );
+    state = { ...init, note, userId, next: 0 };
+    uploadProgress.set(file, state);
   }
-  return sendJson<UploadResult>(
-    `/api/files/upload/${init.upload_id}/complete`,
-    "POST",
-    { total_chunks: totalChunks },
-  );
+  const size = state.chunk_size;
+  const total = Math.ceil(file.size / size);
+  const path = `/api/files/upload/${state.upload_id}`;
+  try {
+    onProgress?.(Math.min(state.next * size, file.size), file.size);
+    while (state.next < total) {
+      const index = state.next;
+      const blob = file.slice(index * size, (index + 1) * size);
+      const result = await request<{ received: number }>(`${path}/chunk/${index}`, {
+        method: "PUT", headers: await chunkHeaders(blob), body: blob,
+      });
+      if (result.received !== blob.size) throw new ApiError("分片上传不完整，请重试", 0);
+      state.next += 1;
+      onProgress?.(Math.min(state.next * size, file.size), file.size);
+    }
+    const result = await sendJson<UploadResult>(`${path}/complete`, "POST", { total_chunks: total });
+    uploadProgress.delete(file);
+    return result;
+  } catch (error) {
+    // 网络异常复用已确认的分片。会话失效或服务端校验失败时重新初始化。
+    if (error instanceof ApiError && [400, 403, 404, 413].includes(error.status)) uploadProgress.delete(file);
+    throw error;
+  }
 }
 
 /* ------------------------------ 成员管理 ------------------------------ */

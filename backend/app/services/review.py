@@ -17,10 +17,10 @@ import uuid
 from dataclasses import asdict
 from difflib import SequenceMatcher
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import FileAsset, Project
+from app.models.entities import FileAsset, Project, UploadBatch
 from app.services.scanner import ScannedFile, ScanIssue
 
 # 相似判定的加权系数：文件名、体积、正文词面重合
@@ -89,9 +89,44 @@ def _guess_project(scan_group: str, files: list[ScannedFile]) -> dict:
     }
 
 
+async def lock_source_inventory(session: AsyncSession, source_id: uuid.UUID | None) -> None:
+    """同源扫描登记和审核提交串行校验，避免两个待审批次同时通过相同指纹。"""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"myrag.inventory.{source_id}"},
+    )
+
+
+async def existing_files(
+    session: AsyncSession, source_id: uuid.UUID | None, hashes: set[str], *,
+    pending_group: str | None = None,
+) -> dict[str, FileAsset]:
+    """按内容而非文件名去重。限制在同一数据源内，避免跨权限范围吞掉资料。"""
+    known: dict[str, FileAsset] = {}
+    values = list(hashes)
+    for start in range(0, len(values), 1000):
+        # 大分组分批查询，避免超过驱动绑定参数上限。
+        condition = FileAsset.project_id.is_not(None)
+        if pending_group is not None:
+            condition = condition | FileAsset.batch_id.in_(
+                select(UploadBatch.id).where(
+                    UploadBatch.source_id == source_id, UploadBatch.origin_path == pending_group,
+                    UploadBatch.status.in_(("pending", "reviewing")),
+                )
+            )
+        rows = await session.scalars(select(FileAsset).where(
+            FileAsset.source_id == source_id, FileAsset.is_deleted.is_(False),
+            FileAsset.sha256_hash.in_(values[start:start + 1000]), condition,
+        ))
+        for row in rows:
+            known.setdefault(row.sha256_hash, row)
+    return known
+
+
 async def build_suggestion(
     session: AsyncSession,
     *,
+    source_id: uuid.UUID | None,
     scan_group: str,
     files: list[ScannedFile],
     issues: list[ScanIssue],
@@ -99,25 +134,14 @@ async def build_suggestion(
     """生成建议单 JSON。结构稳定，前端按固定键名渲染。"""
     # 1) 精确去重：只与「已入库（已归属项目）」的文件比对。
     #    待审批次之间互不比较，否则同一次扫描里先落库的批次会把后一批误判成重复。
-    hashes = [f.sha256 for f in files]
-    existing_by_hash: dict[str, FileAsset] = {}
-    if hashes:
-        rows = (
-            await session.execute(
-                select(FileAsset).where(
-                    FileAsset.sha256_hash.in_(hashes),
-                    FileAsset.is_deleted.is_(False),
-                    FileAsset.project_id.is_not(None),
-                )
-            )
-        ).scalars().all()
-        for row in rows:
-            existing_by_hash.setdefault(row.sha256_hash, row)
+    existing_by_hash = await existing_files(session, source_id, {f.sha256 for f in files})
 
     # 1.1) 批次内部重复：同一个包里放了两份完全一样的文件
     seen: dict[str, str] = {}
     duplicates = []
     for f in files:
+        if f.sha256 in existing_by_hash:
+            continue
         if f.sha256 in seen:
             duplicates.append(
                 {
@@ -148,7 +172,7 @@ async def build_suggestion(
     candidates = (
         await session.execute(
             select(FileAsset)
-            .where(FileAsset.is_deleted.is_(False))
+            .where(FileAsset.is_deleted.is_(False), FileAsset.project_id.is_not(None))
             .order_by(FileAsset.created_at.desc())
             .limit(COMPARE_LIMIT)
         )
@@ -232,7 +256,7 @@ async def build_suggestion(
                 "language": f.language,
                 "file_size": f.file_size,
                 "sha256": f.sha256,
-                "duplicate": f.sha256 in existing_by_hash,
+                "duplicate": f.sha256 in existing_by_hash or seen.get(f.sha256) != f.relative_path,
             }
             for f in files
         ],

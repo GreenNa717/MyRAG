@@ -183,7 +183,11 @@ curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Beare
 
 任务持久化在 `index_jobs` 与 `scan_jobs`，重启后按游标/分组续跑。为避免几十万页大文档长期霸占 worker，索引任务按 `INDEX_UNITS_PER_CLAIM`（默认 200 个解析单元）与 `INDEX_EMBED_CHUNKS_PER_CLAIM`（默认 512 个分块）分片执行，达到阈值就保留游标主动让出到队尾，多文件轮转推进。数据源扫描默认异步入队（`POST /api/sources/{id}/scan` 返回 `job_id`，用 `GET /api/sources/scan-jobs/{job_id}` 查询进度；`?async=false` 可走同步模式），同数据源同时只允许一个活跃扫描任务。
 
-真实模型调用失败时会按 `AI_MAX_RETRIES`（默认 3）与 `AI_RETRY_BASE_SECONDS` / `AI_RETRY_MAX_SECONDS` 对 429/5xx 与网络错误做指数退避重试，仍失败且开启 `AI_FALLBACK_TO_MOCK` 时退回 mock。
+真实模型遇到 429、5xx 或网络错误时按 `AI_MAX_RETRIES`（默认 3）与 `AI_RETRY_BASE_SECONDS` / `AI_RETRY_MAX_SECONDS` 做指数退避重试。`AI_FALLBACK_TO_MOCK` 允许对话和重排降级。向量写入始终使用目标档案指定的模型，调用失败交给队列重试。补齐任务失败期间，原模型仍可检索。查询向量生成失败时只用关键词召回。
+
+分片上传以初始化返回的 `chunk_size` 为准。每片可发送 `X-Chunk-SHA256`，完成请求可用 `sha256` 提供整个文件的十六进制摘要。服务端检查分片数量、编号、长度及落盘摘要，缺片可按原编号重传。重复完成同一上传会话会返回原审核单。升级前未带校验信息的临时分片需要重传。
+
+扫描和批准按同一数据源内的内容指纹去重。索引期间源文件发生变动时，系统会撤销未完成的分块并标为失败。重新扫描并审核新版本后再入库。只发布 `READY` 文件的分块。
 
 **向量模型平滑切换**：系统把每个 embedding 模型登记为档案（`embedding_profiles`），旧模型向量按 `model_key` 保留不删除。管理员可在数据源页的「向量模型」区域登记新模型并点击切换：
 - 目标模型已有完整历史向量（例如切回曾用模型）：立即切换，不触发重嵌入；

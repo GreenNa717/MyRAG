@@ -59,7 +59,7 @@ async def _tool_get_chunk(session: AsyncSession, user: User, args: dict[str, Any
         await session.execute(
             select(DocumentChunk, FileAsset)
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.id == cid)
+            .where(DocumentChunk.id == cid, FileAsset.index_status == "READY", FileAsset.is_deleted.is_(False))
         )
     ).first()
     if row is None:

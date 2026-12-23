@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -90,21 +89,15 @@ class LocalAdapter:
 
     async def read_bytes(self, locator: dict[str, Any]) -> bytes | None:
         """读取文件字节；压缩包成员会直接从包内流式读取。"""
-        def _read() -> bytes | None:
-            path = self._resolve_locator(locator)
-            member = locator.get("member")
-            if member:
-                try:
-                    with zipfile.ZipFile(path) as zf:
-                        with zf.open(str(member)) as fh:
-                            return fh.read()
-                except (KeyError, zipfile.BadZipFile, OSError):
-                    return None
-            if not path.exists():
-                return None
-            return path.read_bytes()
-
-        return await asyncio.to_thread(_read)
+        try:
+            materialized = await self.materialize(locator)
+        except SourceError:
+            return None
+        try:
+            return await asyncio.to_thread(materialized.path.read_bytes)
+        finally:
+            if materialized.cleanup:
+                materialized.path.unlink(missing_ok=True)
 
     async def materialize(self, locator: dict[str, Any]) -> Materialized:
         """本地文件直接返回路径；压缩包成员抽取到临时文件。"""
@@ -114,7 +107,7 @@ class LocalAdapter:
                 raise SourceError(f"文件不存在：{path}")
             member = locator.get("member")
             if member:
-                temp = extract_archive_member(path, str(member))
+                temp = extract_archive_member(path, str(member), locator.get("members"))
                 return Materialized(path=temp, cleanup=True)
             return Materialized(path=path, cleanup=False)
 
