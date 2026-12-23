@@ -86,17 +86,19 @@ html.js #build-sub,
 html.js #build-primary,
 html.js #build-secondary,
 html.js #build-window,
-html.js #preview-draft,
-html.js #preview-evidence,
-html.js #preview-checks,
+html.js #insp-stage,
+html.js #insp-io,
+html.js #insp-params,
 html.js .tw{opacity:0}
 html.js #build-primary,
 html.js #build-secondary{pointer-events:none}
 html.js .tw{transition:opacity .12s ease}
 html.js #build-window,
-html.js #preview-draft,
-html.js #preview-evidence,
-html.js #preview-checks{transition:opacity .18s ease}
+html.js #insp-stage,
+html.js #insp-io,
+html.js #insp-params{transition:opacity .18s ease}
+/* 滚动区块的容器先隐藏，等光标勾勒完外框再显形并逐字出现 */
+html.js .reveal-box{opacity:0;transition:opacity .28s ease}
 @media(prefers-reduced-motion:reduce){
   html.js #build-eyebrow,
   html.js #build-title,
@@ -104,9 +106,10 @@ html.js #preview-checks{transition:opacity .18s ease}
   html.js #build-primary,
   html.js #build-secondary,
   html.js #build-window,
-  html.js #preview-draft,
-  html.js #preview-evidence,
-  html.js #preview-checks,
+  html.js #insp-stage,
+  html.js #insp-io,
+  html.js #insp-params,
+  html.js .reveal-box,
   html.js .tw{opacity:1!important}
   html.js #build-primary,
   html.js #build-secondary{pointer-events:auto!important}
@@ -169,7 +172,7 @@ body.is-drawing .geometry line{opacity:.55;stroke-dashoffset:0}
 }
 .selbox{
   position:fixed;z-index:56;border:1px solid var(--blue);background:var(--blue-fill);
-  opacity:0;pointer-events:none;transition:opacity .2s ease;
+  opacity:0;pointer-events:none;transition:opacity .9s ease;
 }
 .selbox.on,body.wireframe .selbox{opacity:1}
 .selbox::after{
@@ -530,12 +533,12 @@ footer .mid{color:var(--ink-3)}
         <h2 class="tw" data-speed="22">从一份压缩包，到一句有出处的回答</h2>
         <p class="tw" data-speed="7">扫描、审核、切片、编码、召回、融合、核验——每一环都能单独检查，也能整体重放。</p>
         <div class="sec-tools">
-          <button class="tbtn" id="btn-sim" type="button">▶ 模拟跑一遍全链路</button>
-          <span class="tbtn" id="sim-status" style="pointer-events:none;color:var(--ink-3)">IDLE</span>
+          <button class="tbtn tw" data-speed="8" id="btn-sim" type="button">▶ 模拟跑一遍全链路</button>
+          <span class="tbtn tw" data-speed="8" id="sim-status" style="pointer-events:none;color:var(--ink-3)">IDLE</span>
         </div>
       </div>
 
-      <div class="flow" id="flow">
+      <div class="flow reveal-box" id="flow">
         <button class="node" type="button" data-index="0" style="--c:#b9a8f4">
           <span class="idx tw" data-speed="10">01 · INGEST</span>
           <span class="name tw" data-speed="14">文档接入</span>
@@ -575,17 +578,17 @@ footer .mid{color:var(--ink-3)}
 
       <div class="progress" aria-hidden="true"><div class="bar" id="progress-bar"></div></div>
 
-      <div class="inspector">
+      <div class="inspector reveal-box">
         <div class="cell">
-          <h4>当前阶段</h4>
+          <h4 class="tw" data-speed="8">当前阶段</h4>
           <div class="insp-body" id="insp-stage"></div>
         </div>
         <div class="cell">
-          <h4>Input → Output</h4>
+          <h4 class="tw" data-speed="8">Input → Output</h4>
           <div class="insp-body" id="insp-io"></div>
         </div>
         <div class="cell">
-          <h4>关键参数与防幻觉</h4>
+          <h4 class="tw" data-speed="8">关键参数与防幻觉</h4>
           <div class="insp-body" id="insp-params"></div>
         </div>
       </div>
@@ -602,33 +605,33 @@ footer .mid{color:var(--ink-3)}
         <p class="tw" data-speed="7">同一批问题、同一套资料，混合检索与纯关键词的正面对照（示例数据）。</p>
       </div>
 
-      <div class="mode-switch" role="tablist" aria-label="检索模式">
-        <button class="mode-btn" type="button" data-metric-mode="hybrid" aria-pressed="true">混合检索 RRF</button>
-        <button class="mode-btn" type="button" data-metric-mode="keyword" aria-pressed="false">纯关键词 BM25</button>
+      <div class="mode-switch reveal-box" role="tablist" aria-label="检索模式">
+        <button class="mode-btn tw" data-speed="9" type="button" data-metric-mode="hybrid" aria-pressed="true">混合检索 RRF</button>
+        <button class="mode-btn tw" data-speed="9" type="button" data-metric-mode="keyword" aria-pressed="false">纯关键词 BM25</button>
       </div>
 
-      <div class="metrics-grid" id="metrics-grid">
+      <div class="metrics-grid reveal-box" id="metrics-grid">
         <div class="metric">
           <div class="no tw" data-speed="10">01 · 检索耗时</div>
-          <div class="val" data-val="latency">14<small>ms</small></div>
+          <div class="val tw" data-speed="18" data-val="latency">14<small>ms</small></div>
           <div class="lbl tw" data-speed="8">从提问到返回候选</div>
           <div class="track"><div class="fill" data-fill="latency"></div></div>
         </div>
         <div class="metric">
           <div class="no tw" data-speed="10">02 · HIT@3 召回率</div>
-          <div class="val" data-val="hit">91.7<small>%</small></div>
+          <div class="val tw" data-speed="18" data-val="hit">91.7<small>%</small></div>
           <div class="lbl tw" data-speed="8">前三名里是否含正确片段</div>
           <div class="track"><div class="fill" data-fill="hit"></div></div>
         </div>
         <div class="metric">
           <div class="no tw" data-speed="10">03 · 引用准确率</div>
-          <div class="val" data-val="cite">96.0<small>%</small></div>
+          <div class="val tw" data-speed="18" data-val="cite">96.0<small>%</small></div>
           <div class="lbl tw" data-speed="8">角标指向的原文是否真支撑结论</div>
           <div class="track"><div class="fill" data-fill="cite"></div></div>
         </div>
         <div class="metric">
           <div class="no tw" data-speed="10">04 · 越界拒答率</div>
-          <div class="val" data-val="refuse">100<small>%</small></div>
+          <div class="val tw" data-speed="18" data-val="refuse">100<small>%</small></div>
           <div class="lbl tw" data-speed="8">资料不足时是否明确说找不到</div>
           <div class="track"><div class="fill" data-fill="refuse"></div></div>
         </div>
@@ -647,11 +650,11 @@ footer .mid{color:var(--ink-3)}
         <p class="tw" data-speed="7">四块小样展示了真实链路里的关键判断：分数怎么来、什么时候认输、初稿怎么被证据改写。</p>
       </div>
 
-      <div class="bento">
+      <div class="bento reveal-box">
         <article class="bcard b8">
           <h3 class="tw" data-speed="14">三路得分，一条融合曲线</h3>
           <p class="desc tw" data-speed="7">关键词、向量、RRF 融合的分数并排展示；哪一路把片段顶上来，一眼就能看出来。</p>
-          <div class="viz">
+          <div class="viz tw" data-speed="3">
             <div class="score-row">
               <span>BM25</span>
               <span class="score-track"><i style="width:42%;background:var(--orange)"></i></span>
@@ -674,7 +677,7 @@ footer .mid{color:var(--ink-3)}
         <article class="bcard b4">
           <h3 class="tw" data-speed="14">够不着，就直说</h3>
           <p class="desc tw" data-speed="7">最高分低于阈值时显式拒答，不拿不相干的资料凑答案。</p>
-          <div class="viz">
+          <div class="viz tw" data-speed="4">
             <div class="term-line"><span class="p">&gt;</span><span>有没有 FPGA 板级功耗测试？</span></div>
             <div class="term-line"><span>max_score</span><span>= 0.21</span></div>
             <div class="term-line"><span>τ</span><span>= 0.35</span></div>
@@ -685,7 +688,7 @@ footer .mid{color:var(--ink-3)}
         <article class="bcard b6">
           <h3 class="tw" data-speed="14">初稿与证据并排修订</h3>
           <p class="desc tw" data-speed="7">每条结论都能落到原文，改稿有据可依。</p>
-          <div class="viz">
+          <div class="viz tw" data-speed="4">
             <div class="diff-line minus"><span class="sign">-</span><span>功耗低至 0.8 W</span></div>
             <div class="diff-line plus"><span class="sign">+</span><span>实测 1.6 W（技术报告 p.12）</span></div>
             <div class="diff-line minus"><span class="sign">-</span><span>TensorFlow Lite 部署</span></div>
@@ -696,7 +699,7 @@ footer .mid{color:var(--ink-3)}
         <article class="bcard b6">
           <h3 class="tw" data-speed="14">夜幕与宣纸，同一套骨架</h3>
           <p class="desc tw" data-speed="7">白天写报告，夜里查代码；主题切换不影响信息层次。</p>
-          <div class="viz">
+          <div class="viz tw" data-speed="4">
             <div class="swatches">
               <div class="swatch">
                 <div class="chip" style="background:#000000"></div>
@@ -716,10 +719,10 @@ footer .mid{color:var(--ink-3)}
 </main>
 
 <footer>
-  <div class="wrap">
-    <span>析源 · 竞赛团队 NAS 智能档案馆</span>
-    <span class="mid">资料只读 · 引用可查 · 拒答有据</span>
-    <span>FASTAPI · POSTGRESQL · NEXT.JS · ZERO-KEY</span>
+  <div class="wrap reveal-box">
+    <span class="tw" data-speed="7">析源 · 竞赛团队 NAS 智能档案馆</span>
+    <span class="mid tw" data-speed="7">资料只读 · 引用可查 · 拒答有据</span>
+    <span class="tw" data-speed="7">FASTAPI · POSTGRESQL · NEXT.JS · ZERO-KEY</span>
   </div>
 </footer>
 
@@ -859,7 +862,7 @@ footer .mid{color:var(--ink-3)}
   var HERO_TARGETS = [
     "#build-eyebrow", "#build-title", "#build-sub",
     "#build-primary", "#build-secondary",
-    "#preview-draft", "#preview-evidence"
+    "#build-window"
   ];
   function snapshot(el){
     if(el && !snapshots.has(el)) snapshots.set(el, el.innerHTML);
@@ -881,10 +884,11 @@ footer .mid{color:var(--ink-3)}
       var el = $(selector);
       if(el){ el.style.opacity = ""; el.style.pointerEvents = ""; }
     });
-    ["#build-window", "#preview-checks"].forEach(function(selector){
+    ["#insp-stage", "#insp-io", "#insp-params"].forEach(function(selector){
       var el = $(selector);
       if(el) el.style.opacity = "";
     });
+    $$(".reveal-box").forEach(function(el){ el.style.opacity = ""; });
     $$(".tw").forEach(function(el){ el.style.opacity = ""; });
   }
 
@@ -959,9 +963,19 @@ footer .mid{color:var(--ink-3)}
     AGENTS.forEach(function(agent){
       var el = agentById[agent.id];
       if(!el) return;
-      el.style.transition = "opacity 260ms ease";
+      el.style.transition = "opacity 800ms ease";
       el.style.opacity = "0";
     });
+  }
+
+  /** 光标勾勒完轮廓后缓慢淡出 */
+  function fadeAgent(agentId, delay){
+    var el = agentById[agentId];
+    if(!el) return;
+    later(function(){
+      el.style.transition = "opacity 900ms ease";
+      el.style.opacity = "0";
+    }, delay || 0);
   }
 
   function createBox(rect){
@@ -984,7 +998,7 @@ footer .mid{color:var(--ink-3)}
     box.classList.add("on");
     box.style.transition =
       "width " + duration + "ms cubic-bezier(.3,.75,.2,1), height " +
-      duration + "ms cubic-bezier(.3,.75,.2,1)";
+      duration + "ms cubic-bezier(.3,.75,.2,1), opacity .9s ease";
     box.style.width = width + "px";
     box.style.height = height + "px";
     var started = performance.now();
@@ -1007,13 +1021,14 @@ footer .mid{color:var(--ink-3)}
   function dismissBox(box){
     if(document.body.classList.contains("wireframe")) return;
     later(function(){
-      box.style.opacity = "0";
-      later(function(){ if(box.parentNode) box.parentNode.removeChild(box); }, 280);
-    }, 220);
+      // 去掉 .on 后由 CSS 的 .9s opacity 过渡缓慢淡出，再移除节点
+      box.classList.remove("on");
+      later(function(){ if(box.parentNode) box.parentNode.removeChild(box); }, 1100);
+    }, 120);
   }
 
   /**
-   * 单个元素的完整动作：光标飞过去 → 拉框 → 打字 → 收框。
+   * 单个元素的完整动作：光标飞过去 → 拉框 → 轮廓缓慢淡出 + 文字逐字出现。
    * speed 为 0 时只拉框不敲字（用于预览窗这类容器）。
    */
   function buildElement(agentId, selector, speed, token, done){
@@ -1036,15 +1051,13 @@ footer .mid{color:var(--ink-3)}
       if(token !== buildToken) return;
       drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 360, function(){
         if(token !== buildToken) return;
+        dismissBox(box);
+        fadeAgent(agentId, 120);
         if(speed <= 0){
-          dismissBox(box);
           if(done) done();
           return;
         }
-        typeInto(target, speed, function(){
-          dismissBox(box);
-          if(done) done();
-        });
+        typeInto(target, speed, done);
       });
     }, 330);
   }
@@ -1112,9 +1125,11 @@ footer .mid{color:var(--ink-3)}
     // 降低动效偏好：直接展示全部内容，不做等待与逐字动画
     if(reduceMotion){
       HERO_TARGETS.forEach(function(selector){ revealEl($(selector)); });
-      revealEl($("#build-window"));
-      revealEl($("#preview-checks"));
+      $$(".reveal-box").forEach(function(el){ revealEl(el); });
       $$(".tw").forEach(function(el){ revealEl(el); });
+      ["#insp-stage", "#insp-io", "#insp-params"].forEach(function(selector){
+        revealEl($(selector));
+      });
       document.body.setAttribute("data-build", "done");
       return;
     }
@@ -1133,11 +1148,11 @@ footer .mid{color:var(--ink-3)}
     }, 260);
 
     var plans = [
-      { agent: "ingest", selector: "#build-eyebrow", speed: 11, at: 340 },
-      { agent: "rerank", selector: "#build-title", speed: 26, at: 440 },
-      { agent: "chunk", selector: "#build-sub", speed: 8, at: 550 },
-      { agent: "verify", selector: "#build-primary", speed: 12, at: 650 },
-      { agent: "cite", selector: "#build-secondary", speed: 12, at: 740 },
+      { agent: "ingest", selector: "#build-eyebrow", speed: 16, at: 340 },
+      { agent: "rerank", selector: "#build-title", speed: 48, at: 440 },
+      { agent: "chunk", selector: "#build-sub", speed: 12, at: 550 },
+      { agent: "verify", selector: "#build-primary", speed: 18, at: 650 },
+      { agent: "cite", selector: "#build-secondary", speed: 18, at: 740 },
       { agent: "embed", selector: "#build-window", speed: 0, at: 800 }
     ];
 
@@ -1147,19 +1162,12 @@ footer .mid{color:var(--ink-3)}
         buildElement(plan.agent, plan.selector, plan.speed, token, function(){
           if(plan.agent !== "embed") return;
           if(token !== buildToken) return;
-          // 光标画完预览窗外框后再显示窗体与内容，避免整块预览提前闪现
+          // 光标画完预览窗外框后再显示骨架，并让窗内所有文字逐字缓慢出现
           revealEl($("#build-window"));
-          later(function(){
+          typeInto($("#build-window"), 6, function(){
             if(token !== buildToken) return;
-            typeInto($("#preview-draft"), 7, function(){
-              if(token !== buildToken) return;
-              revealEl($("#preview-checks"));
-              typeInto($("#preview-evidence"), 7, function(){
-                if(token !== buildToken) return;
-                $$(".evidence").forEach(function(el){ el.classList.add("is-typed"); });
-              });
-            });
-          }, 160);
+            $$(".evidence").forEach(function(el){ el.classList.add("is-typed"); });
+          });
         });
       }, plan.at);
     });
@@ -1282,9 +1290,9 @@ footer .mid{color:var(--ink-3)}
     if(bar) bar.style.width = (((index + 1) / STAGES.length) * 100) + "%";
     if(!stage) return;
 
-    setTypedHTML($("#insp-stage"), "<b>" + stage.title + "</b>" + stage.desc, silent ? 0 : 9);
-    setTypedHTML($("#insp-io"), renderPairs(stage.io), silent ? 0 : 7);
-    setTypedHTML($("#insp-params"), renderPairs(stage.params), silent ? 0 : 7);
+    setTypedHTML($("#insp-stage"), "<b>" + stage.title + "</b>" + stage.desc, silent ? 0 : 11);
+    setTypedHTML($("#insp-io"), renderPairs(stage.io), silent ? 0 : 9);
+    setTypedHTML($("#insp-params"), renderPairs(stage.params), silent ? 0 : 9);
   }
 
   $$(".node").forEach(function(node){
@@ -1379,13 +1387,32 @@ footer .mid{color:var(--ink-3)}
   });
 
   /* =============================================================
-     滚动触发：区块进入视口后拉框 + 打字
+     滚动触发：区块进入视口后由光标勾勒轮廓，再逐字缓慢显示内容
      ============================================================= */
   var SECTIONS = [
-    { el: $("#pipeline"), agent: "ingest", box: ".flow" },
-    { el: $("#metrics"), agent: "bm25", box: ".metrics-grid" },
-    { el: $("#capabilities"), agent: "embed", box: ".bento" }
+    { el: $("#pipeline"), agent: "ingest", boxes: [".flow", ".inspector"], stage: true },
+    { el: $("#metrics"), agent: "bm25", boxes: [".mode-switch", ".metrics-grid"] },
+    { el: $("#capabilities"), agent: "embed", boxes: [".bento"] },
+    { el: $("footer"), agent: "cite", boxes: ["footer .wrap"] }
   ].filter(function(item){ return Boolean(item.el); });
+
+  /** 按 DOM 顺序逐个元素缓慢打字，避免多段文字同时涌现 */
+  function typeSequence(elements, token, done){
+    var index = 0;
+    function next(){
+      if(token !== buildToken) return;
+      if(index >= elements.length){ if(done) done(); return; }
+      var el = elements[index++];
+      if(!el || el.getAttribute("data-tw-done")){ next(); return; }
+      el.setAttribute("data-tw-done", "1");
+      var speed = Math.round((Number(el.getAttribute("data-speed")) || 7) * 1.35);
+      typeInto(el, speed, function(){
+        if(token !== buildToken) return;
+        later(next, 45);
+      });
+    }
+    next();
+  }
 
   function revealSection(sectionEl){
     if(sectionEl.getAttribute("data-revealed")) return;
@@ -1394,25 +1421,68 @@ footer .mid{color:var(--ink-3)}
     var config = null;
     SECTIONS.forEach(function(item){ if(item.el === sectionEl) config = item; });
 
-    $$(".tw", sectionEl).forEach(function(el, index){
-      if(el.getAttribute("data-tw-done")) return;
+    function startTyping(){
+      if(token !== buildToken) return;
+      var items = $$(".tw", sectionEl).filter(function(el){
+        return !el.getAttribute("data-tw-done");
+      });
+      typeSequence(items, token, function(){
+        if(token !== buildToken) return;
+        // 流程节点与检查器标题打完后再逐字刷新三栏正文
+        if(config && config.stage) selectStage(currentNodeIndex, false);
+      });
+    }
+
+    if(!config){ startTyping(); return; }
+    var boxSelectors = config.boxes || (config.box ? [config.box] : []);
+    var visuals = boxSelectors.map(function(selector){
+      return $(selector, sectionEl);
+    }).filter(Boolean);
+
+    if(reduceMotion){
+      visuals.forEach(revealEl);
+      $$(".tw", sectionEl).forEach(function(el){
+        el.setAttribute("data-tw-done", "1");
+        revealEl(el);
+      });
+      if(config.stage){
+        selectStage(currentNodeIndex, true);
+        $$(".insp-body", sectionEl).forEach(revealEl);
+      }
+      return;
+    }
+
+    if(isMobile() || !visuals.length){
+      visuals.forEach(revealEl);
+      startTyping();
+      return;
+    }
+
+    // 光标逐个拉出轮廓；每拉完一个轮廓就缓慢淡出并显形容器，全部完成后再逐字显示
+    var boxIndex = 0;
+    function outlineNext(){
+      if(token !== buildToken) return;
+      if(boxIndex >= visuals.length){
+        fadeAgent(config.agent, 150);
+        later(startTyping, 180);
+        return;
+      }
+      var visual = visuals[boxIndex++];
+      var rect = visual.getBoundingClientRect();
+      if(rect.width < 2 || rect.height < 2){ outlineNext(); return; }
+      var box = createBox({ left: rect.left - 8, top: rect.top - 8 });
+      pointTo(config.agent, rect.left - 2, rect.top - 2, 320);
       later(function(){
         if(token !== buildToken) return;
-        el.setAttribute("data-tw-done", "1");
-        typeInto(el, Number(el.getAttribute("data-speed")) || 8);
-      }, 100 + index * 60);
-    });
-
-    if(!config || !config.box || reduceMotion || isMobile()) return;
-    var visual = $(config.box, sectionEl);
-    if(!visual) return;
-    var rect = visual.getBoundingClientRect();
-    var box = createBox({ left: rect.left - 8, top: rect.top - 8 });
-    pointTo(config.agent, rect.left - 2, rect.top - 2, 520);
-    later(function(){
-      if(token !== buildToken) return;
-      drawBox(box, rect.width + 16, rect.height + 16, 520, function(){ dismissBox(box); });
-    }, 450);
+        drawBox(box, rect.width + 16, rect.height + 16, 320, function(){
+          if(token !== buildToken) return;
+          revealEl(visual);
+          dismissBox(box);
+          later(outlineNext, 160);
+        });
+      }, 260);
+    }
+    outlineNext();
   }
 
   var observer = new IntersectionObserver(function(entries){
