@@ -2344,6 +2344,50 @@ html:has(.landing-page) {
       justify-content: flex-start;
     }
   }
+
+  /* =============================================================
+     降噪：压低装饰对比，简化选框，让光标成为唯一引导
+     ============================================================= */
+  .geo-bg .shape {
+    opacity: 0.3;
+  }
+
+  .geo-bg .accent-ring {
+    opacity: 0.16;
+  }
+
+  .geo-bg .accent-hex {
+    opacity: 0.07;
+  }
+
+  .geo-bg .accent-square {
+    opacity: 0.16;
+  }
+
+  .rail {
+    background-image: none;
+    opacity: 0.55;
+  }
+
+  &.is-drawing .geometry line {
+    opacity: 0.28;
+  }
+
+  .selbox {
+    border: 1px dashed var(--blue);
+    background: transparent;
+    transition: opacity 1.3s ease;
+  }
+
+  .selbox::after {
+    display: none;
+  }
+
+  .agent .tag {
+    padding: 1px 5px;
+    font-size: 9px;
+    opacity: 0.82;
+  }
 }
 
 @keyframes landing-geo-drift {

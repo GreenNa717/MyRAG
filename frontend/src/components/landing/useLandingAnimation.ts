@@ -57,94 +57,87 @@ const SIM_CURSORS = ["ingest", "chunk", "embed", "bm25", "rerank", "verify", "ci
 
 const STAGES: Stage[] = [
   {
-    title: "01 · Ingest 文档接入",
-    desc: "把 NAS 顶层目录或网页投递包变成候选批次，跳过依赖目录、构建产物和加密包。",
+    title: "01 · 文档接入",
+    desc: "扫描资料源，跳过依赖目录。",
     io: [
-      ["INPUT", "mock_nas / 2024省赛B题_图像识别"],
-      ["OUTPUT", "1 条待审批次 · 6 个候选文件"],
+      ["输入", "NAS / 投递包"],
+      ["输出", "待审批次"],
     ],
     params: [
-      ["去重", "SHA256 精确指纹"],
-      ["过滤", "node_modules / 编译产物"],
-      ["边界", "批次 = 审核原子单位"],
+      ["去重", "SHA256"],
+      ["过滤", "node_modules"],
     ],
   },
   {
-    title: "02 · Chunk 语义切片",
-    desc: "按函数边界与章节标题切分正文，为每块记录行号或页码，方便回看原文。",
+    title: "02 · 语义切片",
+    desc: "按章节与函数切分，保留页码行号。",
     io: [
-      ["INPUT", "已批准文件的正文"],
-      ["OUTPUT", "24 个语义分块"],
+      ["输入", "已批准文件"],
+      ["输出", "语义分块"],
     ],
     params: [
-      ["切分粒度", "函数 / 章节"],
-      ["定位", "L45-L72 · p.12"],
-      ["保留", "上下文标题头"],
+      ["切分", "章节 / 函数"],
+      ["定位", "p.12 · L45"],
     ],
   },
   {
-    title: "03 · Embed 双索引编码",
-    desc: "同一次入库同时写词法索引与语义向量，任何一路失效另一路仍能兜底。",
+    title: "03 · 双索引编码",
+    desc: "词法索引与向量同时写入。",
     io: [
-      ["INPUT", "分块正文"],
-      ["OUTPUT", "24 × 1024 维向量 + trgm 索引"],
+      ["输入", "分块正文"],
+      ["输出", "1024 维向量"],
     ],
     params: [
-      ["向量维度", "1024（可换真模型）"],
-      ["词法", "pg_trgm 三元组"],
-      ["状态", "PENDING → READY"],
+      ["向量", "1024 维"],
+      ["词法", "pg_trgm"],
     ],
   },
   {
-    title: "04 · BM25 关键词召回",
-    desc: "抽取问题里的术语与函数名，按词覆盖率打分，专治精确标识符查询。",
+    title: "04 · 关键词召回",
+    desc: "按词覆盖率召回术语与函数名。",
     io: [
-      ["INPUT", "问题关键词（最多 12 个）"],
-      ["OUTPUT", "Top-20 词法候选"],
+      ["输入", "问题关键词"],
+      ["输出", "Top-20 候选"],
     ],
     params: [
-      ["匹配", "ILIKE + 三元组"],
-      ["排序", "词覆盖率优先"],
-      ["兜底", "同义词不生效时靠语义"],
+      ["匹配", "ILIKE"],
+      ["排序", "词覆盖率"],
     ],
   },
   {
-    title: "05 · Rerank RRF 融合",
-    desc: "把两路候选按排名融合，再做一次轻量重排，压掉关键词堆砌的噪音。",
+    title: "05 · RRF 融合",
+    desc: "两路候选按排名融合。",
     io: [
-      ["INPUT", "词法 20 + 语义 20"],
-      ["OUTPUT", "Top-5 融合结果"],
+      ["输入", "词法 + 语义"],
+      ["输出", "Top-5 结果"],
     ],
     params: [
       ["RRF k", "60"],
-      ["权重", "语义 0.55 / 词法 0.45"],
-      ["重排", "融合分 + 片段质量"],
+      ["权重", "0.55 / 0.45"],
     ],
   },
   {
-    title: "06 · Verify 边界核验",
-    desc: "最高分低于阈值就明确拒答，不拿沾边的资料凑一段看似合理的答案。",
+    title: "06 · 边界核验",
+    desc: "最高分低于阈值就明确拒答。",
     io: [
-      ["INPUT", "Top-5 候选与分数"],
-      ["OUTPUT", "可引用片段，或显式拒答"],
+      ["输入", "Top-5 分数"],
+      ["输出", "片段或拒答"],
     ],
     params: [
       ["阈值 τ", "0.35"],
-      ["越界", "直接拒答并说明"],
-      ["引用", "必须能打开原文"],
+      ["越界", "直接拒答"],
     ],
   },
   {
-    title: "07 · Cite 溯源输出",
-    desc: "每个结论后挂 [n] 角标，点开即见文件路径与行号；回答与引用一起落库。",
+    title: "07 · 溯源输出",
+    desc: "每个结论挂角标，指向原文。",
     io: [
-      ["INPUT", "命中的分块"],
-      ["OUTPUT", "带 [1][2] 的回答 + 引用快照"],
+      ["输入", "命中的分块"],
+      ["输出", "回答 + 引用"],
     ],
     params: [
-      ["角标", "指向具体 chunk"],
-      ["快照", "路径 / 行号 / 页码"],
-      ["记录", "首字延迟与 token 估算"],
+      ["角标", "指向分块"],
+      ["快照", "路径 / 页码"],
     ],
   },
 ];
@@ -164,8 +157,8 @@ const METRICS: Record<string, Record<string, [string, string, number]>> = {
   },
 };
 
-const BASE_STATUS = "BM25 + RRF · 3 anchors locked · 14 ms · 0 hallucination";
-const BASE_HINT = "RAG CHECK · 3 SOURCES";
+const BASE_STATUS = "BM25 + RRF · 14 ms · 2 anchors";
+const BASE_HINT = "2 SOURCES";
 
 export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
   useEffect(() => {
@@ -179,7 +172,9 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     let rafs: number[] = [];
     const typewriters: Array<() => void> = [];
     let buildToken = 0;
+    let guideToken = 0;
     let simToken = 0;
+    let hasScrolled = false;
     let currentNodeIndex = 0;
     let resizeTimer: number | null = null;
     const snapshots = new Map<HTMLElement, string>();
@@ -391,7 +386,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     };
 
     /* =============================================================
-       七名角色光标
+       单一引导光标：跟随浏览缓慢移动，一次只勾勒一个轮廓
        ============================================================= */
     const agentById: Record<string, HTMLElement> = {};
     const cursorLayer = $("#cursor-layer");
@@ -400,17 +395,16 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
 
     const buildCursors = () => {
       cursorLayer.innerHTML = "";
+      const el = document.createElement("div");
+      el.className = "agent";
+      el.style.setProperty("--c", "#5aa9ff");
+      el.innerHTML =
+        '<svg viewBox="0 0 16 20" width="16" height="20" aria-hidden="true">' +
+        '<path d="M1 1l13 8.6-6.2 1.2 3.5 7.2-2.7 1.3-3.4-7.2-4.2 4.7z" fill="currentColor" stroke="rgba(0,0,0,.28)" stroke-width=".6"/>' +
+        '</svg><span class="tag">析源</span>';
+      cursorLayer.appendChild(el);
+      // 所有角色 id 都指向同一个引导光标，避免多光标同时抢画面
       AGENTS.forEach((agent) => {
-        const el = document.createElement("div");
-        el.className = "agent";
-        el.style.setProperty("--c", agent.color);
-        el.innerHTML =
-          '<svg viewBox="0 0 16 20" width="16" height="20" aria-hidden="true">' +
-          '<path d="M1 1l13 8.6-6.2 1.2 3.5 7.2-2.7 1.3-3.4-7.2-4.2 4.7z" fill="currentColor" stroke="rgba(0,0,0,.28)" stroke-width=".6"/>' +
-          '</svg><span class="tag">' +
-          agent.label +
-          "</span>";
-        cursorLayer.appendChild(el);
         agentById[agent.id] = el;
       });
     };
@@ -419,52 +413,55 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       cursorLayer.classList.toggle("on", on);
     };
 
-    /** 光标在底部停机坪一字排开，等待齐射 */
+    const clearBoxes = () => {
+      $$(".selbox").forEach((box) => box.remove());
+    };
+
+    /** 把光标放到指定位置（无动画） */
+    const placeGuide = (x: number, y: number, visible = false) => {
+      const el = agentById.ingest;
+      if (!el) return;
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${x}px,${y}px,0)`;
+      el.style.opacity = visible ? "1" : "0";
+    };
+
+    /** 光标在视口底部缓慢浮现 */
     const standby = () => {
       if (reduceMotion || isMobile()) return;
       showCursors(true);
-      const gap = Math.max(70, Math.min(150, (window.innerWidth - 100) / AGENTS.length));
-      const total = gap * (AGENTS.length - 1);
-      const startX = (window.innerWidth - total) / 2;
+      const x = Math.min(window.innerWidth - 90, Math.max(60, window.innerWidth * 0.62));
       const y = window.innerHeight - 64;
-      AGENTS.forEach((agent, index) => {
-        const el = agentById[agent.id];
-        if (!el) return;
-        el.style.transition = "none";
-        el.style.transform = `translate3d(${startX + gap * index}px,${window.innerHeight + 26}px,0)`;
-        el.style.opacity = "0";
-        later(() => {
-          el.style.transition =
-            "transform 420ms cubic-bezier(.2,.75,.2,1), opacity 200ms ease";
-          el.style.transform = `translate3d(${startX + gap * index}px,${y}px,0)`;
-          el.style.opacity = "1";
-        }, 20 + index * 16);
-      });
+      const el = agentById.ingest;
+      if (!el) return;
+      placeGuide(x, y + 24, false);
+      later(() => {
+        el.style.transition = "opacity 800ms ease";
+        el.style.opacity = "1";
+      }, 120);
     };
 
-    const pointTo = (agentId: string, x: number, y: number, duration?: number) => {
-      const el = agentById[agentId];
+    const pointTo = (_agentId: string, x: number, y: number, duration?: number) => {
+      const el = agentById.ingest;
       if (!el) return;
       el.style.opacity = "1";
-      el.style.transition = `transform ${duration || 460}ms cubic-bezier(.22,.8,.2,1), opacity 180ms ease`;
+      el.style.transition = `transform ${duration || 1100}ms cubic-bezier(.25,.7,.2,1), opacity 700ms ease`;
       el.style.transform = `translate3d(${x}px,${y}px,0)`;
     };
 
     const hideAgents = () => {
-      AGENTS.forEach((agent) => {
-        const el = agentById[agent.id];
-        if (!el) return;
-        el.style.transition = "opacity 800ms ease";
-        el.style.opacity = "0";
-      });
+      const el = agentById.ingest;
+      if (!el) return;
+      el.style.transition = "opacity 1200ms ease";
+      el.style.opacity = "0";
     };
 
     /** 光标勾勒完轮廓后缓慢淡出 */
-    const fadeAgent = (agentId: string, delay?: number) => {
-      const el = agentById[agentId];
+    const fadeAgent = (_agentId: string, delay?: number) => {
+      const el = agentById.ingest;
       if (!el) return;
       later(() => {
-        el.style.transition = "opacity 900ms ease";
+        el.style.transition = "opacity 1200ms ease";
         el.style.opacity = "0";
       }, delay || 0);
     };
@@ -472,19 +469,14 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     const createBox = (rect: { left: number; top: number }) => {
       const box = document.createElement("div");
       box.className = "selbox";
-      box.innerHTML =
-        '<i class="anchor a1"></i><i class="anchor a2"></i>' +
-        '<i class="anchor a3"></i><i class="anchor a4"></i>';
       box.style.left = `${Math.max(0, rect.left)}px`;
       box.style.top = `${Math.max(0, rect.top)}px`;
       box.style.width = "0px";
       box.style.height = "0px";
-      box.setAttribute("data-size", "0 × 0");
       boxLayer.appendChild(box);
       return box;
     };
 
-    /** 从左上角拖向右下角，并实时计算 W × H */
     const drawBox = (
       box: HTMLDivElement,
       width: number,
@@ -495,82 +487,21 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       box.classList.add("on");
       box.style.transition =
         `width ${duration}ms cubic-bezier(.3,.75,.2,1), height ` +
-        `${duration}ms cubic-bezier(.3,.75,.2,1), opacity .9s ease`;
+        `${duration}ms cubic-bezier(.3,.75,.2,1), opacity 1.3s ease`;
       box.style.width = `${width}px`;
       box.style.height = `${height}px`;
-      const started = performance.now();
-      const tick = (now: number) => {
-        const progress = Math.min(1, (now - started) / duration);
-        box.setAttribute(
-          "data-size",
-          `${Math.round(width * progress)} × ${Math.round(height * progress)}`
-        );
-        if (progress < 1) {
-          rafs.push(requestAnimationFrame(tick));
-        } else {
-          box.setAttribute("data-size", `${Math.round(width)} × ${Math.round(height)}`);
-          done?.();
-        }
-      };
-      rafs.push(requestAnimationFrame(tick));
+      // 等过渡结束后回调，避免逐帧计算尺寸造成额外视觉噪音
+      later(() => done?.(), duration);
     };
 
     const dismissBox = (box: HTMLDivElement) => {
       if (page.classList.contains("wireframe")) return;
       later(() => {
-        // 去掉 .on 后由 CSS 的 .9s opacity 过渡缓慢淡出，再移除节点
         box.classList.remove("on");
         later(() => {
           box.parentNode?.removeChild(box);
-        }, 1100);
-      }, 120);
-    };
-
-    /**
-     * 单个元素的完整动作：光标飞过去 → 拉框 → 轮廓缓慢淡出 + 文字逐字出现。
-     * speed 为 0 时只拉框不敲字（用于预览窗这类容器）。
-     */
-    const buildElement = (
-      agentId: string,
-      selector: string,
-      speed: number,
-      token: number,
-      done?: () => void
-    ) => {
-      const target = $(selector);
-      if (!target) {
-        done?.();
-        return;
-      }
-
-      if (reduceMotion || isMobile()) {
-        if (speed > 0) typeInto(target, speed, done);
-        else done?.();
-        return;
-      }
-
-      const rect = target.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) {
-        done?.();
-        return;
-      }
-      const pad = 7;
-      const box = createBox({ left: rect.left - pad, top: rect.top - pad });
-      pointTo(agentId, rect.left - 2, rect.top - 2, 360);
-
-      later(() => {
-        if (token !== buildToken) return;
-        drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 360, () => {
-          if (token !== buildToken) return;
-          dismissBox(box);
-          fadeAgent(agentId, 120);
-          if (speed <= 0) {
-            done?.();
-            return;
-          }
-          typeInto(target, speed, done);
-        });
-      }, 330);
+        }, 1500);
+      }, 160);
     };
 
     /* =============================================================
@@ -634,10 +565,11 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     listen(page, "keydown", handleKeyDown);
 
     /* =============================================================
-       首屏构建：七光标齐射
+       首屏构建：单光标只勾勒产品工作台，文案按顺序缓慢出现
        ============================================================= */
     const buildHero = () => {
       const token = ++buildToken;
+      const cursorToken = ++guideToken;
 
       // 降低动效偏好：直接展示全部内容，不做等待与逐字动画
       if (reduceMotion) {
@@ -651,6 +583,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         return;
       }
 
+      clearBoxes();
       standby();
 
       later(() => {
@@ -661,33 +594,59 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
           if (token !== buildToken) return;
           page.classList.remove("is-drawing");
           page.setAttribute("data-build", "done");
-        }, 1300);
-      }, 260);
+        }, 1700);
 
-      const plans = [
-        { agent: "ingest", selector: "#build-eyebrow", speed: 16, at: 340 },
-        { agent: "rerank", selector: "#build-title", speed: 48, at: 440 },
-        { agent: "chunk", selector: "#build-sub", speed: 12, at: 550 },
-        { agent: "verify", selector: "#build-primary", speed: 18, at: 650 },
-        { agent: "cite", selector: "#build-secondary", speed: 18, at: 740 },
-        { agent: "embed", selector: "#build-window", speed: 0, at: 800 },
-      ];
-
-      plans.forEach((plan) => {
-        later(() => {
+        // 首屏文案逐段缓慢出现，不再用多个光标分别抢框
+        typeInto($("#build-eyebrow"), 22, () => {
           if (token !== buildToken) return;
-          buildElement(plan.agent, plan.selector, plan.speed, token, () => {
-            if (plan.agent !== "embed") return;
+          typeInto($("#build-title"), 62, () => {
             if (token !== buildToken) return;
-            // 光标画完预览窗外框后再显示骨架，并让窗内所有文字逐字缓慢出现
-            revealEl($("#build-window"));
-            typeInto($("#build-window"), 6, () => {
+            typeInto($("#build-sub"), 18, () => {
+              if (token !== buildToken) return;
+              typeInto($("#build-primary"), 22);
+              typeInto($("#build-secondary"), 22);
+            });
+          });
+        });
+      }, 380);
+
+      const target = $("#build-window");
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) {
+        revealEl(target);
+        typeInto(target, 9);
+        return;
+      }
+
+      const pad = 10;
+      const box = createBox({ left: rect.left - pad, top: rect.top - pad });
+      later(() => {
+        if (token !== buildToken || cursorToken !== guideToken) {
+          box.remove();
+          return;
+        }
+        pointTo("ingest", rect.left - 4, rect.top - 4, 1300);
+        later(() => {
+          if (token !== buildToken || cursorToken !== guideToken) {
+            box.remove();
+            return;
+          }
+          drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 1000, () => {
+            if (token !== buildToken || cursorToken !== guideToken) {
+              box.remove();
+              return;
+            }
+            revealEl(target);
+            dismissBox(box);
+            fadeAgent("ingest", 260);
+            typeInto(target, 9, () => {
               if (token !== buildToken) return;
               $$(".evidence").forEach((el) => el.classList.add("is-typed"));
             });
           });
-        }, plan.at);
-      });
+        }, 520);
+      }, 700);
     };
 
     /* =============================================================
@@ -758,12 +717,16 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
           if (!node) return;
           selectStage(index);
           const rect = node.getBoundingClientRect();
-          pointTo(SIM_CURSORS[index], rect.left + rect.width / 2 - 4, rect.top + 6, 300);
+          clearBoxes();
+          pointTo(SIM_CURSORS[index], rect.left + rect.width / 2 - 4, rect.top + 6, 700);
           const box = createBox({ left: rect.left - 5, top: rect.top - 5 });
-          drawBox(box, rect.width + 10, rect.height + 10, 240, () => dismissBox(box));
+          later(() => {
+            if (token !== simToken) return;
+            drawBox(box, rect.width + 10, rect.height + 10, 420, () => dismissBox(box));
+          }, 420);
           const statusEl = $("#sim-status");
           if (statusEl) statusEl.textContent = `STAGE ${index + 1}/7`;
-        }, 240 + index * 520);
+        }, 240 + index * 900);
       });
 
       later(() => {
@@ -771,7 +734,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         const statusEl = $("#sim-status");
         if (statusEl) statusEl.textContent = "DONE · 7/7";
         hideAgents();
-      }, 240 + STAGES.length * 520 + 220);
+      }, 240 + STAGES.length * 900 + 260);
     };
 
     const simBtn = $("#btn-sim");
@@ -807,7 +770,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     const SECTIONS: SectionConfig[] = [];
     const metricsEl = $("#metrics");
     if (metricsEl) {
-      SECTIONS.push({ el: metricsEl, agent: "bm25", boxes: [".mode-switch", ".metrics-grid"] });
+      SECTIONS.push({ el: metricsEl, agent: "bm25", boxes: [".metrics-grid"] });
     }
     const capabilitiesEl = $("#capabilities");
     if (capabilitiesEl) {
@@ -818,7 +781,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       SECTIONS.push({
         el: pipelineEl,
         agent: "ingest",
-        boxes: [".flow", ".inspector"],
+        boxes: [".flow"],
         stage: true,
       });
     }
@@ -837,8 +800,8 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
 
     /**
      * 区块内文字异步出现：
-     *   * 卡片组（七步节点 / 指标块 / 能力卡）内部按 70ms 错峰同时打字；
-     *   * 组与组之间再按 70ms 错峰，所以 7 个卡片会几乎同时缓慢浮现，而不是排队等前一个打完；
+     *   * 卡片组内部按 90ms 错峰同时打字，组间再按 90ms 错峰；
+     *   * 7 个链路卡片仍并行浮现，但单字节奏放慢，文本量已精简；
      *   * 标题、按钮、页脚等散落文字也错峰并行。
      */
     const typeSectionAsync = (sectionEl: Element, token: number) => {
@@ -851,9 +814,9 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
             if (token !== buildToken) return;
             if (el.getAttribute("data-tw-done")) return;
             el.setAttribute("data-tw-done", "1");
-            const speed = Math.round((Number(el.getAttribute("data-speed")) || 7) * 1.3);
+            const speed = Math.round((Number(el.getAttribute("data-speed")) || 7) * 1.55);
             typeInto(el, speed);
-          }, groupIndex * 70 + itemIndex * 70);
+          }, groupIndex * 90 + itemIndex * 90);
         });
       });
       const others = $$(".tw", sectionEl).filter((el) => claimed.indexOf(el) === -1);
@@ -862,9 +825,9 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
           if (token !== buildToken) return;
           if (el.getAttribute("data-tw-done")) return;
           el.setAttribute("data-tw-done", "1");
-          const speed = Math.round((Number(el.getAttribute("data-speed")) || 7) * 1.3);
+          const speed = Math.round((Number(el.getAttribute("data-speed")) || 7) * 1.55);
           typeInto(el, speed);
-        }, index * 55);
+        }, index * 70);
       });
     };
 
@@ -872,35 +835,39 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       if (sectionEl.getAttribute("data-revealed")) return;
       sectionEl.setAttribute("data-revealed", "1");
       const token = buildToken;
+      const cursorToken = ++guideToken;
       let config: SectionConfig | undefined;
       SECTIONS.forEach((item) => {
         if (item.el === sectionEl) config = item;
       });
 
+      const revealSkeletons = () => {
+        $$(".reveal-box", sectionEl).forEach(revealEl);
+      };
+
       const startTyping = () => {
         if (token !== buildToken) return;
         typeSectionAsync(sectionEl, token);
         if (config?.stage) {
-          // 七步节点文字先异步浮现，检查器正文稍后并行逐字刷新
           later(() => {
             if (token !== buildToken) return;
             selectStage(currentNodeIndex, false);
-          }, 420);
+          }, 520);
         }
       };
 
       if (!config) {
+        revealSkeletons();
         startTyping();
         return;
       }
       const sectionConfig = config;
-      const boxSelectors = sectionConfig.boxes || [];
-      const visuals = boxSelectors
+      const visual = sectionConfig.boxes
         .map((selector) => $(selector, sectionEl))
-        .filter((el): el is HTMLElement => Boolean(el));
+        .find((el): el is HTMLElement => Boolean(el));
 
       if (reduceMotion) {
-        visuals.forEach(revealEl);
+        revealSkeletons();
         $$(".tw", sectionEl).forEach((el) => {
           el.setAttribute("data-tw-done", "1");
           revealEl(el);
@@ -912,65 +879,102 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         return;
       }
 
-      if (isMobile() || !visuals.length) {
-        visuals.forEach(revealEl);
+      if (isMobile() || !visual) {
+        revealSkeletons();
+        startTyping();
+        return;
+      }
+      const rect = visual.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) {
+        revealSkeletons();
         startTyping();
         return;
       }
 
-      // 光标逐个拉出轮廓；每拉完一个轮廓就缓慢淡出并显形容器，全部完成后再逐字显示
-      let boxIndex = 0;
-      const outlineNext = () => {
-        if (token !== buildToken) return;
-        if (boxIndex >= visuals.length) {
-          fadeAgent(sectionConfig.agent, 150);
-          later(startTyping, 180);
-          return;
-        }
-        const visual = visuals[boxIndex];
-        boxIndex += 1;
-        const rect = visual.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) {
-          outlineNext();
-          return;
-        }
-        const box = createBox({ left: rect.left - 8, top: rect.top - 8 });
-        pointTo(sectionConfig.agent, rect.left - 2, rect.top - 2, 320);
+      // 用户滚动到该区块时，单一光标才缓慢滑过来勾勒当前主块；一次只画一个框
+      clearBoxes();
+      showCursors(true);
+      const guide = agentById.ingest;
+      const startX = Math.min(window.innerWidth - 90, Math.max(60, rect.left + rect.width * 0.72));
+      const startY = Math.min(window.innerHeight - 64, rect.bottom + 60);
+      if (guide) {
+        placeGuide(startX, startY, false);
         later(() => {
-          if (token !== buildToken) return;
-          drawBox(box, rect.width + 16, rect.height + 16, 320, () => {
-            if (token !== buildToken) return;
-            revealEl(visual);
+          if (token !== buildToken || cursorToken !== guideToken) return;
+          guide.style.transition = "opacity 700ms ease";
+          guide.style.opacity = "1";
+        }, 80);
+      }
+
+      const pad = 10;
+      const box = createBox({ left: rect.left - pad, top: rect.top - pad });
+      later(() => {
+        if (token !== buildToken || cursorToken !== guideToken) {
+          box.remove();
+          return;
+        }
+        pointTo("ingest", rect.left - 4, rect.top - 4, 1100);
+        later(() => {
+          if (token !== buildToken || cursorToken !== guideToken) {
+            box.remove();
+            return;
+          }
+          drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 900, () => {
+            if (token !== buildToken || cursorToken !== guideToken) {
+              box.remove();
+              return;
+            }
+            revealSkeletons();
             dismissBox(box);
-            later(outlineNext, 160);
+            fadeAgent("ingest", 240);
+            later(startTyping, 420);
           });
-        }, 260);
-      };
-      outlineNext();
+        }, 560);
+      }, 500);
     };
 
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
-          if (entry.isIntersecting) revealSection(entry.target);
+          if (!entry.isIntersecting) return;
+          // 首屏尚未滚动时不主动触发下方区块，避免一进入页面就全部勾勒
+          if (!hasScrolled && window.scrollY <= 20) return;
+          revealSection(entry.target);
         });
       },
-      { threshold: 0.12 }
+      { threshold: 0.18, rootMargin: "0px 0px -8% 0px" }
     );
     SECTIONS.forEach((item) => observer.observe(item.el));
+
+    // 用户一旦开始向下浏览，后续区块才允许被光标勾勒；
+    // 同时补触发首屏时已进入视口、但被暂缓的区块
+    listen(window, "scroll", () => {
+      if (window.scrollY > 20 && !hasScrolled) {
+        hasScrolled = true;
+        SECTIONS.forEach((item) => {
+          if (item.el.getAttribute("data-revealed")) return;
+          const r = item.el.getBoundingClientRect();
+          if (r.top < window.innerHeight * 0.82 && r.bottom > window.innerHeight * 0.1) {
+            revealSection(item.el);
+          }
+        });
+      }
+    });
 
     /* =============================================================
        重置与初始化
        ============================================================= */
     const resetAll = () => {
       buildToken += 1;
+      guideToken += 1;
       simToken += 1;
+      hasScrolled = false;
       clearTimers();
       typewriters.forEach((cancel) => cancel());
       typewriters.length = 0;
       restoreSnapshots();
       resetRevealState();
-      $$(".selbox").forEach((box) => box.remove());
+      clearBoxes();
       page.classList.remove("is-drawing");
       page.setAttribute("data-build", "idle");
       hideAgents();
