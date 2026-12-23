@@ -10,59 +10,59 @@
 
 @import "tailwindcss";
 
-/* ---------- 宣纸主题（默认） ---------- */
+/* ---------- 宣纸主题（默认，冷调霜白） ---------- */
 :root,
 :root[data-theme="paper"] {
-  --bg: #f7f6f1;
-  --surface: #fcfbf8;
-  --surface-2: #f2f0e8;
-  --surface-3: #e9e6db;
-  --ink: #1a1a18;
-  --ink-2: #5f5f59;
-  --ink-3: #8a8a82;
-  --line: rgba(26, 26, 24, 0.14);
-  --line-strong: rgba(26, 26, 24, 0.32);
-  --accent: #2f7cf6;
-  --accent-soft: rgba(47, 124, 246, 0.08);
+  --bg: #f1f4f8;
+  --surface: #ffffff;
+  --surface-2: #e8eef6;
+  --surface-3: #dde6f1;
+  --ink: #122033;
+  --ink-2: #40526a;
+  --ink-3: #687a91;
+  --line: rgba(18, 32, 51, 0.15);
+  --line-strong: rgba(18, 32, 51, 0.34);
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.08);
   --accent-ink: #ffffff;
-  --geometry: #cf3f2c;
-  --ok: #4d7c3a;
-  --ok-soft: rgba(143, 203, 122, 0.22);
-  --warn: #96690f;
-  --warn-soft: rgba(240, 194, 101, 0.26);
-  --danger: #b04430;
-  --danger-soft: rgba(242, 126, 102, 0.16);
-  --info: #2d7d79;
-  --info-soft: rgba(95, 198, 194, 0.2);
-  --violet: #6753b4;
-  --violet-soft: rgba(185, 168, 244, 0.22);
+  --geometry: #d94f38;
+  --ok: #2f855a;
+  --ok-soft: rgba(110, 231, 168, 0.2);
+  --warn: #a16207;
+  --warn-soft: rgba(245, 194, 107, 0.24);
+  --danger: #c2412d;
+  --danger-soft: rgba(217, 79, 56, 0.14);
+  --info: #0f766e;
+  --info-soft: rgba(94, 234, 212, 0.2);
+  --violet: #6d4fd1;
+  --violet-soft: rgba(167, 139, 250, 0.2);
 }
 
-/* ---------- 夜幕主题 ---------- */
+/* ---------- 夜幕主题（深海蓝图） ---------- */
 :root[data-theme="night"] {
-  --bg: #000000;
-  --surface: #0d0e11;
-  --surface-2: #111318;
-  --surface-3: #17191f;
-  --ink: #eeebe2;
-  --ink-2: #9f9e96;
-  --ink-3: #74736c;
-  --line: rgba(238, 235, 226, 0.13);
-  --line-strong: rgba(238, 235, 226, 0.3);
-  --accent: #3b9eff;
-  --accent-soft: rgba(59, 158, 255, 0.12);
+  --bg: #091321;
+  --surface: #101d31;
+  --surface-2: #0c1829;
+  --surface-3: #14243b;
+  --ink: #eff5fc;
+  --ink-2: #b9c9dc;
+  --ink-3: #8ea2ba;
+  --line: rgba(185, 210, 240, 0.16);
+  --line-strong: rgba(185, 210, 240, 0.36);
+  --accent: #5aa9ff;
+  --accent-soft: rgba(90, 169, 255, 0.14);
   --accent-ink: #ffffff;
-  --geometry: #f26850;
-  --ok: #8fcb7a;
-  --ok-soft: rgba(143, 203, 122, 0.14);
-  --warn: #f0c265;
-  --warn-soft: rgba(240, 194, 101, 0.14);
-  --danger: #f27e66;
-  --danger-soft: rgba(242, 126, 102, 0.14);
-  --info: #5fc6c2;
-  --info-soft: rgba(95, 198, 194, 0.14);
-  --violet: #b9a8f4;
-  --violet-soft: rgba(185, 168, 244, 0.14);
+  --geometry: #ff7a5c;
+  --ok: #6ee7a8;
+  --ok-soft: rgba(110, 231, 168, 0.14);
+  --warn: #f5c26b;
+  --warn-soft: rgba(245, 194, 107, 0.14);
+  --danger: #ff8a73;
+  --danger-soft: rgba(255, 122, 92, 0.14);
+  --info: #5eead4;
+  --info-soft: rgba(94, 234, 212, 0.14);
+  --violet: #a78bfa;
+  --violet-soft: rgba(167, 139, 250, 0.14);
 }
 
 /* ---------- 把令牌映射成 Tailwind 语义类 ---------- */
