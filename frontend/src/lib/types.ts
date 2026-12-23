@@ -61,6 +61,7 @@ export interface ChatMessage {
   pending?: boolean;
   error?: string;
   latency_ms?: number;
+  followUp?: boolean;
 }
 
 /** 历史会话摘要。 */
@@ -77,6 +78,7 @@ export interface StoredMessage {
   role: "user" | "assistant";
   content: string;
   citations: Citation[] | null;
+  rewritten_query?: string | null;
   created_at: string;
 }
 

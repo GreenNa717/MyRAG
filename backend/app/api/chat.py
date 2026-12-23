@@ -1,7 +1,7 @@
 """流式问答接口（SSE）。
 
 事件顺序与 nas.md 第 9.2 节一致：
-    status → citations → delta（多条） → done
+    status → citations（累计已核对的引用） → delta（多条） → done
 
 要点：
   * 检索与生成都在生成器内部完成，使用独立数据库会话，
@@ -13,37 +13,42 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_current_user
-from app.core.ai_client import ai_client, join_documents
 from app.core.db import AsyncSessionLocal
 from app.models.entities import ChatMessage, ChatSession, User
+from app.services.chat_answer import NO_EVIDENCE, answer_lines, build_messages, select_evidence
+from app.services.chat_context import citation_ids, prepare_question
 from app.services.permissions import allowed_source_ids
-from app.services.retrieval import SearchFilters, hybrid_retrieve
+from app.services.retrieval import SearchFilters, hybrid_retrieve, visible_chunk_ids
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
-
-SYSTEM_PROMPT = (
-    "你是竞赛团队的资料助手。只能依据【检索资料】回答，"
-    "必须为每个结论标注引用角标，形如 [1]。"
-    "资料不足时明确说明没有找到，禁止编造。"
-)
+logger = logging.getLogger("myrag.chat")
 
 
 class ChatFilters(BaseModel):
     """检索过滤条件，前端可只筛某一年或某几个项目。"""
 
     year: int | None = None
-    project_ids: list[str] = Field(default_factory=list)
+    project_ids: list[uuid.UUID] = Field(default_factory=list)
     doc_types: list[str] = Field(default_factory=list)
-    source_ids: list[str] | None = None
+    source_ids: list[uuid.UUID] | None = None
+
+    def scope(self, allowed: list[str] | None) -> SearchFilters:
+        if self.source_ids is not None:
+            allowed = [str(sid) for sid in self.source_ids if allowed is None or str(sid) in allowed]
+        return SearchFilters(year=self.year, project_ids=list(map(str, self.project_ids)),
+                             doc_types=self.doc_types, source_ids=allowed,
+                             include_unassigned=self.source_ids is None)
 
 
 class ChatRequest(BaseModel):
@@ -54,8 +59,13 @@ class ChatRequest(BaseModel):
     mode: str = Field(default="qa", pattern="^(qa|compare|strategy)$")
     filters: ChatFilters | None = None
 
+    @field_validator("query", mode="before")
+    @classmethod
+    def trim_query(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
-def _sse(event: str, payload: dict) -> dict:
+
+def _sse(event: str, payload: dict | list[dict]) -> dict:
     """统一封装 SSE 事件，避免各分支手拼字符串。"""
     return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
 
@@ -71,44 +81,50 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
             try:
                 # 1) 定位或新建会话
                 chat_session = await _ensure_session(session, user_id, body)
+                await session.commit()
                 yield _sse("session", {"session_id": str(chat_session.id)})
 
-                # 2) 记录用户提问
-                session.add(
-                    ChatMessage(session_id=chat_session.id, role="user", content=body.query)
+                # 2) 在写入本轮问题前读取历史，先校验会话归属和本次筛选范围。
+                yield _sse("status", {"step": "retrieving", "message": "正在检索文档与源码…"})
+                filters = (body.filters or ChatFilters()).scope(await allowed_source_ids(session, user))
+                question = await prepare_question(
+                    session, chat_session.id, body.query, filters,
+                    continuing=body.session_id == str(chat_session.id),
                 )
+                session.add(ChatMessage(session_id=chat_session.id, role="user", content=body.query))
                 await session.commit()
 
-                # 3) 检索（按当前用户可见的数据源过滤）
-                yield _sse("status", {"step": "retrieving", "message": "正在检索文档与源码…"})
-                allowed = await allowed_source_ids(session, user)
-                requested = body.filters.source_ids if body.filters else None
-                if requested is not None:
-                    if allowed is None:
-                        allowed = requested
+                # 3) 仅在确认存在正文依据后调用对话模型。生成时释放数据库连接。
+                evidence = []
+                if (question.focus or question.previous_excerpt) and not question.clarification:
+                    if question.pinned:
+                        hits = [question.pinned]
                     else:
-                        allowed = [sid for sid in requested if sid in allowed]
-                filters = SearchFilters(
-                    year=body.filters.year if body.filters else None,
-                    project_ids=body.filters.project_ids if body.filters else [],
-                    doc_types=body.filters.doc_types if body.filters else [],
-                    source_ids=allowed,
-                )
-                hits = await hybrid_retrieve(session, body.query, filters)
-                citations = [hit.to_citation(i) for i, hit in enumerate(hits, start=1)]
-                yield _sse("citations", citations)
-
-                # 4) 组织提示词并流式生成
-                yield _sse("status", {"step": "generating", "message": "正在组织回答…"})
-                messages = _build_messages(body.query, [h.content for h in hits])
-
+                        hits = await hybrid_retrieve(session, question.rewritten, question.filters, focus=question.focus)
+                    evidence = select_evidence(question, hits)
+                    await session.commit()
+                citations: list[dict] = []
+                messages: list[dict[str, str]] = []
                 first_token_ms: int | None = None
                 collected: list[str] = []
-                async for delta in ai_client.chat(messages):
-                    if first_token_ms is None:
-                        first_token_ms = int((time.perf_counter() - started) * 1000)
-                    collected.append(delta)
-                    yield _sse("delta", {"content": delta})
+
+                # 4) 每条结论核对完才发送。累计快照覆盖前一份，确保角标在正文出现前就可点击。
+                if evidence:
+                    yield _sse("status", {"step": "generating", "message": "正在核对回答与原文…"})
+                    messages = build_messages(question, evidence)
+                    sent = -1
+                    async for line in answer_lines(messages, evidence, citations):
+                        if sent != len(citations):
+                            yield _sse("citations", citations)
+                            sent = len(citations)
+                        if first_token_ms is None:
+                            first_token_ms = int((time.perf_counter() - started) * 1000)
+                        collected.append(line)
+                        yield _sse("delta", {"content": line})
+                else:
+                    yield _sse("citations", [])
+                    collected.append(question.clarification or NO_EVIDENCE)
+                    yield _sse("delta", {"content": collected[0]})
 
                 answer = "".join(collected)
                 latency_ms = int((time.perf_counter() - started) * 1000)
@@ -118,10 +134,10 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                     session_id=chat_session.id,
                     role="assistant",
                     content=answer,
-                    rewritten_query=body.query,
+                    rewritten_query=question.rewritten,
                     citations=citations,
                     latency_ms=first_token_ms or latency_ms,
-                    prompt_tokens=sum(len(h.content) for h in hits) // 2,
+                    prompt_tokens=sum(len(m["content"]) for m in messages) // 2,
                     completion_tokens=len(answer) // 2,
                 )
                 session.add(message)
@@ -133,19 +149,21 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                         "message_id": str(message.id),
                         "session_id": str(chat_session.id),
                         "latency_ms": latency_ms,
+                        "rewritten_query": question.rewritten,
                         "usage": {
                             "prompt_tokens": message.prompt_tokens,
                             "completion_tokens": message.completion_tokens,
                         },
                     },
                 )
-            except Exception as exc:  # 任何异常都以事件形式告知前端
-                yield _sse("error", {"message": f"问答失败：{exc}"})
+            except Exception:
+                logger.exception("问答处理失败")
+                yield _sse("error", {"message": "问答服务暂时不可用，请稍后重试。"})
 
     return EventSourceResponse(event_generator())
 
 
-async def _ensure_session(session, user_id: uuid.UUID, body: ChatRequest) -> ChatSession:
+async def _ensure_session(session: AsyncSession, user_id: uuid.UUID, body: ChatRequest) -> ChatSession:
     """取会话；不存在或不属于当前用户时新建，防止越权读别人的历史。"""
     if body.session_id:
         try:
@@ -167,34 +185,18 @@ async def _ensure_session(session, user_id: uuid.UUID, body: ChatRequest) -> Cha
     return chat_session
 
 
-def _build_messages(query: str, docs: list[str]) -> list[dict[str, str]]:
-    """拼装提示词。段落标记供 mock 客户端解析，真实模型同样能读懂。"""
-    if docs:
-        context_block = join_documents(docs)
-    else:
-        context_block = "（无命中的资料片段）"
-    user_content = (
-        f"【检索资料】\n{context_block}\n\n"
-        f"【用户问题】\n{query}\n\n"
-        "【回答要求】先给结论，再给依据；每个结论后用 [序号] 标注引用。"
-    )
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_content},
-    ]
-
-
 @router.get("/sessions")
 async def list_sessions(
     user: User = Depends(get_current_user),
 ) -> list[dict]:
     """当前用户的会话列表，按最近活跃排序。"""
     async with AsyncSessionLocal() as session:
+        latest = select(func.max(ChatMessage.created_at)).where(ChatMessage.session_id == ChatSession.id).scalar_subquery()
         rows = (
             await session.execute(
                 select(ChatSession)
                 .where(ChatSession.user_id == user.id)
-                .order_by(ChatSession.created_at.desc())
+                .order_by(func.coalesce(latest, ChatSession.created_at).desc())
                 .limit(50)
             )
         ).scalars().all()
@@ -224,16 +226,23 @@ async def list_messages(
             await session.execute(
                 select(ChatMessage)
                 .where(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.created_at)
+                .order_by(ChatMessage.created_at, ChatMessage.id)
             )
         ).scalars().all()
-        return [
-            {
+        filters = SearchFilters(source_ids=await allowed_source_ids(session, user))
+        ids = list({cid for m in rows for cid in citation_ids(m)})
+        live = await visible_chunk_ids(session, ids, filters)
+        result = []
+        for m in rows:
+            # 旧快照里可能直接包含已撤掉的正文，失效时不能继续展示回答或检索改写。
+            refs = citation_ids(m)
+            hidden = bool(m.citations) and (not refs or any(cid not in live for cid in refs))
+            result.append({
                 "id": str(m.id),
                 "role": m.role,
-                "content": m.content,
-                "citations": m.citations,
+                "content": "引用资料已更新或当前不可访问，请重新提问。" if hidden else m.content,
+                "citations": [] if hidden else m.citations,
+                "rewritten_query": None if hidden or not refs else m.rewritten_query,
                 "created_at": m.created_at.isoformat(),
-            }
-            for m in rows
-        ]
+            })
+        return result

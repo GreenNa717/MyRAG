@@ -214,7 +214,10 @@ class VectorStore:
             if not source_ids:
                 conditions.append("FALSE")
             else:
-                conditions.append("(f.source_id::text = ANY(:source_ids) OR f.source_id IS NULL)")
+                scope = "f.source_id::text = ANY(:source_ids)"
+                if getattr(filters, "include_unassigned", True):
+                    scope = f"({scope} OR f.source_id IS NULL)"
+                conditions.append(scope)
                 params["source_ids"] = [str(x) for x in source_ids]
         return conditions, joins
 

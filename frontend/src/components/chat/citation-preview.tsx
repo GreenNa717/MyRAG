@@ -7,7 +7,7 @@
  * 展示文件路径、行号或页码，以及切片正文。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { CodeBlock } from "@/components/ui/code-block";
@@ -19,14 +19,26 @@ import type { ChunkPreview } from "@/lib/types";
 
 export function CitationPreview({
   chunkId,
+  excerpt,
   onClose,
 }: {
   chunkId: string | null;
+  excerpt?: string;
   onClose: () => void;
 }) {
-  const [data, setData] = useState<ChunkPreview | null>(null);
+  const [loaded, setData] = useState<ChunkPreview | null>(null);
+  const data = loaded?.chunk_id === chunkId ? loaded : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  // 历史会话可能只有截断摘要。只在新取回的原文中精确匹配，找不到时保留正常预览。
+  const offset = data && excerpt ? data.content.indexOf(excerpt) : -1;
+  const highlightLine = data && offset >= 0 ? data.content.slice(0, offset).split("\n").length - 1 : undefined;
+
+  useEffect(() => {
+    if (offset < 0) return;
+    bodyRef.current?.querySelector("[data-evidence]")?.scrollIntoView({ block: "center" });
+  }, [data, offset]);
 
   useEffect(() => {
     if (!chunkId) return;
@@ -64,7 +76,7 @@ export function CitationPreview({
       {error ? <Alert tone="danger">{error}</Alert> : null}
 
       {data ? (
-        <div className="flex flex-col gap-4">
+        <div ref={bodyRef} className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center justify-center gap-2">
             <Badge tone="info">{DOC_TYPE_LABEL[data.doc_type] ?? data.doc_type}</Badge>
             {data.language ? <Badge>{data.language}</Badge> : null}
@@ -82,7 +94,9 @@ export function CitationPreview({
             ) : data.page_num ? (
               <Badge>第 {data.page_num} 页</Badge>
             ) : null}
-            {data.section_path ? <Badge tone="info">{data.section_path}</Badge> : null}
+            {data.section_path && data.section_path !== data.symbol_name ? (
+              <Badge tone="info">{data.section_path}</Badge>
+            ) : null}
             {data.symbol_name ? <Badge tone="violet">{data.symbol_name}</Badge> : null}
           </div>
 
@@ -92,10 +106,19 @@ export function CitationPreview({
               code={data.content || "// 该片段没有可展示的正文"}
               language={data.language}
               startLine={data.start_line ?? 1}
+              highlightIndex={highlightLine}
             />
           ) : (
             <pre className="max-h-[52vh] overflow-auto whitespace-pre-wrap break-words rounded-[10px] border border-line bg-surface2 px-4 py-3 text-[12.5px] leading-[1.9] text-ink2">
-              {data.content || "（该片段没有可展示的正文）"}
+              {offset >= 0 && excerpt ? (
+                <>
+                  {data.content.slice(0, offset)}
+                  <mark data-evidence className="rounded-sm bg-accent-soft text-accent underline decoration-accent/40 underline-offset-4">
+                    {data.content.slice(offset, offset + excerpt.length)}
+                  </mark>
+                  {data.content.slice(offset + excerpt.length)}
+                </>
+              ) : data.content || "（该片段没有可展示的正文）"}
             </pre>
           )}
 

@@ -20,7 +20,8 @@ function renderAnswer(
   citations: Citation[],
   onCitation: (citation: Citation) => void,
 ) {
-  const segments = content.split(/(\[\d+\])/g);
+  // 只解析每条结论末尾的角标，保留源码中的数组下标和原文自带的编号。
+  const segments = content.split(/(\[[1-9]\d{0,3}\])(?=(?:\[[1-9]\d{0,3}\])*[。.!！]?[ \t]*$)/gm);
   return segments.map((segment, index) => {
     const match = /^\[(\d+)\]$/.exec(segment);
     if (!match) return <span key={index}>{segment}</span>;
@@ -35,6 +36,7 @@ function renderAnswer(
         type="button"
         onClick={() => onCitation(citation)}
         title={`${citation.project} · ${citation.path}`}
+        aria-label={`查看引用 ${citationIndex} 的原文`}
         className="mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-accent/35 bg-accent-soft px-1 align-super font-mono text-[10px] leading-none text-accent transition-colors duration-150 hover:bg-accent hover:text-white"
       >
         {citationIndex}
@@ -54,7 +56,12 @@ export function MessageBubble({
 
   return (
     <article className={cn("flex flex-col gap-2", isUser ? "items-end" : "items-start")}>
-      <div className="label-mono">{isUser ? "YOU · 提问" : "析源 · 回答"}</div>
+      <div className="label-mono max-w-full truncate">
+        {isUser ? "YOU · 提问" : "析源 · 回答"}
+        {message.followUp && message.citations.length > 0 ? (
+          <span className="ml-3 text-ink2">接续提问 · {message.citations[0].project}</span>
+        ) : null}
+      </div>
 
       <div
         className={cn(
@@ -104,20 +111,23 @@ export function MessageBubble({
             >
               <span className="font-mono text-[10px] text-accent">[{citation.index}]</span>
               <span className="truncate text-[11.5px] text-ink2">{citation.path}</span>
-              {citation.page_start ? (
+              {citation.page_start || citation.page_num ? (
                 <span className="shrink-0 font-mono text-[10px] text-ink3">
-                  {citation.page_end && citation.page_end !== citation.page_start
+                  {citation.page_start && citation.page_end && citation.page_end !== citation.page_start
                     ? `P${citation.page_start}-${citation.page_end}`
-                    : `P${citation.page_start}`}
+                    : `P${citation.page_start ?? citation.page_num}`}
                 </span>
+              ) : citation.line_range ? (
+                <span className="shrink-0 font-mono text-[10px] text-ink3">{citation.line_range}</span>
+              ) : citation.section_path ? (
+                <span className="max-w-[42%] truncate text-[10.5px] text-ink3">{citation.section_path}</span>
               ) : null}
-              <span className="font-mono text-[10px] text-ink3">{citation.score.toFixed(2)}</span>
             </button>
           ))}
         </div>
       ) : null}
 
-      {message.latency_ms ? (
+      {message.latency_ms != null ? (
         <div className="label-mono">
           {message.citations.length} 条引用 · {(message.latency_ms / 1000).toFixed(2)}s
         </div>

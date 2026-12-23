@@ -16,6 +16,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ def pg(tool: str, *args: object) -> None:
                    stderr=subprocess.DEVNULL if tool == "pg_ctl" else None, stdin=subprocess.DEVNULL)
 
 
-def run() -> None:
+def run(suite: Callable[[Path, int], Awaitable[None]] | None = None) -> None:
     """先固定隔离地址，再导入应用，避免复用开发库的连接池和文件目录。"""
     with tempfile.TemporaryDirectory(prefix="myrag_check_") as tmp:
         root = Path(tmp)
@@ -52,7 +53,7 @@ def run() -> None:
         try:
             pg("psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", port,
                "-U", "fixture", "-d", "postgres", "-f", ROOT / "db/schema.sql")
-            asyncio.run(checks(root, port))
+            asyncio.run((suite or checks)(root, port))
         finally:
             pg("pg_ctl", "-D", db, "-w", "-m", "fast", "stop")
 

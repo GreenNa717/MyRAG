@@ -27,14 +27,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Protocol
 
 from app.core.config import settings
+from app.core.lexical import lexical_score, terms
 
 logger = logging.getLogger("myrag.ai")
 
-# 中文按字、英文按词切分，用于 mock 的词面重合度计算
+# 保持已有 Mock 向量的分词方式，检索词面分析独立演进。
 _TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*|\d+|[\u4e00-\u9fff]")
 # 流式响应结束哨兵
 _SENTINEL = object()
@@ -116,21 +117,9 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 def _lexical_rerank(query: str, documents: Sequence[str]) -> list[float]:
-    """轻量词面重排：查询词覆盖率 + 精确子串奖励。"""
-    q_tokens = set(_tokenize(query))
-    if not q_tokens:
-        return [0.0 for _ in documents]
-
-    scores: list[float] = []
-    for doc in documents:
-        d_tokens = set(_tokenize(doc))
-        if not d_tokens:
-            scores.append(0.0)
-            continue
-        hit = len(q_tokens & d_tokens) / len(q_tokens)
-        bonus = 0.15 if query.strip() and query.strip() in doc else 0.0
-        scores.append(min(1.0, hit + bonus))
-    return scores
+    """正文匹配优先。只在文件路径或项目名出现的词不能单独支撑回答。"""
+    words = terms(query)
+    return [lexical_score(words, doc) for doc in documents]
 
 
 class MockAIClient:
@@ -156,45 +145,16 @@ class MockAIClient:
             yield answer[i : i + 6]
 
     def _compose_answer(self, messages: Sequence[dict[str, str]]) -> str:
-        """从最后一条 user 消息里取出问题与检索上下文，拼出带引用角标的回答。"""
-        user_text = ""
-        for msg in reversed(list(messages)):
-            if msg.get("role") == "user":
-                user_text = msg.get("content", "")
-                break
-
-        question = _extract_section(user_text, "【用户问题】") or user_text.strip()
-        context = _extract_section(user_text, "【检索资料】")
-        citation_count = len(re.findall(r"(?m)^\[\d+\] ", context)) if context else 0
-
-        if not question:
-            return "请先告诉我想查什么，例如「哪个项目做过堆优化的 Dijkstra」。"
-        if citation_count == 0:
-            return (
-                f"关于「{question}」，我在已入库的资料里没有找到足够相关的片段。\n\n"
-                "建议先把对应项目的报告或源码投递到审核台，等管理员批准入库后再问一次。"
-            )
-
-        head = f"关于「{question}」，从已入库资料里可以这样回答：\n\n"
-        body = []
-        for idx in range(1, min(citation_count, 3) + 1):
-            body.append(f"{idx}. 相关资料片段已命中，详见引用 [{idx}]。")
-        tail = "\n\n以上结论均来自引用片段，未使用库外信息；如需细节可点击角标查看原文。"
-        return head + "\n".join(body) + tail
+        """离线模式返回本轮原文摘录。正文或提问中的 [n] 不参与资料编号。"""
+        user_text = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+        try:
+            docs = json.loads(user_text)["资料"]
+            return "\n".join(f"{doc['摘录']} [{doc['编号']}]" for doc in docs[:2]) or "NO_EVIDENCE"
+        except (ValueError, TypeError, KeyError):
+            return "NO_EVIDENCE"
 
     async def ocr(self, path: str) -> str:
         return ""
-
-
-def _extract_section(text: str, marker: str) -> str:
-    """从提示词模板里取出某个小节的内容，取不到返回空串。"""
-    if marker not in text:
-        return ""
-    rest = text.split(marker, 1)[1]
-    for stop in ("【用户问题】", "【检索资料】", "【回答要求】"):
-        if stop in rest:
-            rest = rest.split(stop, 1)[0]
-    return rest.strip()
 
 
 class OpenAICompatibleClient:
@@ -633,8 +593,3 @@ def build_client(provider: str | None = None) -> AIClient:
 
 
 ai_client: AIService = build_ai_service()
-
-
-def join_documents(docs: Iterable[str]) -> str:
-    """把多个片段拼成带编号的上下文字符串，供 mock 回答模板解析引用。"""
-    return "\n".join(f"[{i}] {d}" for i, d in enumerate(docs, start=1))

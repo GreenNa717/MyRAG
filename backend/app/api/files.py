@@ -26,14 +26,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.db import get_session
+from app.core.lexical import chunk_body
 from app.models.entities import (
     DocumentChunk,
     FileAsset,
+    Project,
     ReviewTask,
     UploadBatch,
     User,
 )
 from app.services.permissions import allowed_source_ids
+from app.services.retrieval import SEARCHABLE_PROJECT_STATUS
 from app.services.review import build_suggestion
 from app.services.scanner import ScanIssue, scan_directory
 from app.services.sources.registry import get_upload_source
@@ -390,7 +393,9 @@ async def preview_chunk(
         await session.execute(
             select(DocumentChunk, FileAsset)
             .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.id == chunk_id, FileAsset.index_status == "READY", FileAsset.is_deleted.is_(False))
+            .join(Project, Project.id == DocumentChunk.project_id)
+            .where(DocumentChunk.id == chunk_id, FileAsset.index_status == "READY",
+                   FileAsset.is_deleted.is_(False), Project.status.in_(SEARCHABLE_PROJECT_STATUS))
         )
     ).first()
     if row is None:
@@ -401,7 +406,7 @@ async def preview_chunk(
     if allowed is not None and file.source_id is not None and str(file.source_id) not in allowed:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该片段")
 
-    body = chunk.content.split("-" * 40, 1)[-1].strip()
+    body = chunk_body(chunk.content)
     return {
         "chunk_id": str(chunk.id),
         "file_name": file.file_name,

@@ -57,6 +57,7 @@ export function CodeBlock({
   code,
   language,
   startLine = 1,
+  highlightIndex,
   className,
 }: {
   code: string;
@@ -64,6 +65,8 @@ export function CodeBlock({
   language?: string | null;
   /** 片段第一行在原始文件里的行号。 */
   startLine?: number | null;
+  /** 相对当前分块的零起点行号。 */
+  highlightIndex?: number;
   className?: string;
 }) {
   const prismLanguage = language ? (PRISM_LANGUAGE[language] ?? "text") : "text";
@@ -84,7 +87,12 @@ export function CodeBlock({
                 <div
                   key={lineIndex}
                   {...lineProps}
-                  className={cn("flex gap-3 px-4", lineProps.className)}
+                  data-evidence={lineIndex === highlightIndex ? "" : undefined}
+                  className={cn(
+                    "flex gap-3 px-4",
+                    lineProps.className,
+                    lineIndex === highlightIndex && "bg-accent-soft ring-1 ring-inset ring-accent/30",
+                  )}
                 >
                   <span className="w-[42px] shrink-0 select-none text-right text-ink3">
                     {(startLine ?? 1) + lineIndex}

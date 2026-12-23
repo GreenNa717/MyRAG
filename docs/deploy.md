@@ -197,6 +197,22 @@ curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Beare
 
 **大文档相关配置**：`UPLOAD_MAX_BYTES`（默认 2GB）、`UPLOAD_CHUNK_SIZE`（默认 8MB）、`INDEX_PAGE_BATCH`（检查点间隔，默认 16 个解析单元）、`INDEX_EMBED_BATCH`（默认 32 条）、`INDEX_UNITS_PER_CLAIM`（单次让出阈值）、`TEMP_ROOT`（S3 落地与压缩包成员抽取临时目录）、`APP_SECRET_KEY`（数据源凭据加密密钥，生产务必更换）。
 
+### 5.1 多轮问答与引用
+
+调用 `POST /api/chat/stream` 时，首问省略 `session_id`，追问带上 `session` 事件返回的 ID。服务最多使用最近四轮有效对话理解指代，每次重新核对当前用户、数据源、项目、年份和文件类型范围。可问“它的阈值是多少？”或“解释一下引用 [2]”。多个项目难以区分时，系统会提示指定项目或引用。历史引用失效后，重新打开会话时会隐藏相应回答。
+
+中文关键词召回保留完整词组、重叠短语和源码标识符，结合 PostgreSQL 的 `ILIKE`、`pg_trgm` 和已有 `tsv` 全文索引。关键词与向量结果经 RRF 融合、重排和正文核对。旧 Markdown 分块在提取原句时按标题区分不同小节。本次升级无需迁移数据库或重建向量，历史分块的行号仍取自原索引。
+
+`mock` 对话模型直接摘录原文。接入其他模型时，每行输出一个结论，末尾空一格再写 `[1]` 或 `[1][2]`，缺少依据时只输出 `NO_EVIDENCE`。服务按完整结论核对角标、关键词、数值、单位和变化方向后才推流，因此第一段要等该行完成。自由改写幅度过大可能被拦下。检索未找到正文依据时跳过回答生成，返回提示和空引用列表，向量和重排请求仍可能发生。
+
+客户端依次处理 `session`、`status`、`citations` 和 `delta`。每次新增引用时都会先发送完整的 `citations` 快照，客户端用它替换上一份列表。角标按本轮实际出现顺序从 1 编号。`done` 包含 `message_id` 和本轮检索问题 `rewritten_query`。`error` 或未收到终态就断流时，界面会提示回答未正常完成。
+
+在项目根目录使用后端虚拟环境运行问答回归。将 PostgreSQL 的 `bin` 目录加入 `PATH` 或设置 `PGBIN`。脚本用 `mock_nas` 副本、本地模拟模型和临时 PostgreSQL 实例验证追问、引用定位与拒答，结束后自动回收临时库。
+
+```powershell
+& '.\backend\.venv\Scripts\python.exe' -X utf8 -B 'scripts\check_chat.py'
+```
+
 ---
 
 ## 6. 常见问题

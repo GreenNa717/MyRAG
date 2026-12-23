@@ -145,13 +145,21 @@ export interface ChatStreamRequest {
   filters?: ChatFilters | null;
 }
 
-/** 流式问答的增量回调。每个事件只会触发其中一个。 */
+/** 问答完成时的元数据，旧版服务无检索改写。 */
+interface ChatDone {
+  message_id: string;
+  session_id: string;
+  latency_ms: number;
+  rewritten_query?: string;
+}
+
+/** citations 是累计快照，同一条回答可能随新结论更新多次。 */
 export interface ChatStreamHandlers {
   onSession?: (sessionId: string) => void;
   onStatus?: (payload: { step: string; message: string }) => void;
   onCitations?: (citations: Citation[]) => void;
   onDelta?: (text: string) => void;
-  onDone?: (payload: { message_id: string; session_id: string; latency_ms: number }) => void;
+  onDone?: (payload: ChatDone) => void;
   onError?: (message: string) => void;
 }
 
@@ -224,9 +232,7 @@ export async function streamChat(
         break;
       case "done":
         finished = true;
-        handlers.onDone?.(
-          data as { message_id: string; session_id: string; latency_ms: number },
-        );
+        handlers.onDone?.(data as ChatDone);
         break;
       case "error":
         finished = true;

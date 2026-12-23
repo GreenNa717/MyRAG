@@ -5,7 +5,7 @@
  *
  * 结构：顶部模式切换 → 中部消息流 → 底部固定输入框。
  * 交互要点：
- *   * 走 SSE 逐字接收回答，检索阶段先显示状态文案；
+ *   * 走 SSE 逐条接收已核对的结论，检索阶段先显示状态文案；
  *   * 回答里的 [n] 角标与下方引用条都可点击，弹出原文片段；
  *   * 支持停止生成、新对话、载入历史会话。
  */
@@ -27,9 +27,9 @@ import type { ChatMessage, ChatSessionSummary, Citation, DataSource } from "@/li
 /** 空状态展示的示例问题，点一下即可填入输入框。 */
 const EXAMPLES: string[] = [
   "2024 省赛 B 题的图像识别方案用了哪些算法？",
-  "智慧调度平台的调度算法复杂度是多少？",
-  "Dijkstra 的两份实现有什么差异？",
-  "帮我总结一下技术报告里的测试结论。",
+  "智慧调度平台单次取最小值的复杂度是多少？",
+  "build_path 在目标不可达时返回什么？",
+  "小目标召回率提升了多少个百分点？",
 ];
 
 /** 生成消息 id；优先用浏览器原生 UUID，老环境退回时间戳。 */
@@ -47,7 +47,7 @@ export default function ChatPage() {
   const [streaming, setStreaming] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [previewChunkId, setPreviewChunkId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Citation | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   // 数据源过滤：只检索某个数据源下的资料，空串表示全部可见数据源
@@ -63,6 +63,12 @@ export default function ChatPage() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const historyRequest = useRef(0);
+
+  useEffect(() => () => {
+    historyRequest.current += 1;
+    abortRef.current?.abort();
+  }, []);
 
   /** 按 id 局部更新某条消息，避免整个列表重建。 */
   const patchMessage = useCallback((id: string, patch: Partial<ChatMessage>) => {
@@ -95,7 +101,7 @@ export default function ChatPage() {
   const send = useCallback(
     async (raw: string) => {
       const query = raw.trim();
-      if (!query || streaming) return;
+      if (!query || streaming || historyLoading || abortRef.current) return;
 
       setLoadError(null);
       setInput("");
@@ -132,8 +138,11 @@ export default function ChatPage() {
             filters: sourceFilter ? { source_ids: [sourceFilter] } : undefined,
           },
           {
-            onSession: (sid) => setSessionId(sid),
+            onSession: (sid) => {
+              if (!controller.signal.aborted) setSessionId(sid);
+            },
             onStatus: (payload) => {
+              if (controller.signal.aborted) return;
               setStatusText(payload.message);
               patchMessage(assistantId, { status: payload.message });
             },
@@ -144,6 +153,7 @@ export default function ChatPage() {
                 pending: false,
                 status: undefined,
                 latency_ms: payload.latency_ms,
+                followUp: Boolean(payload.rewritten_query && payload.rewritten_query !== query),
               }),
             onError: (message) =>
               patchMessage(assistantId, { pending: false, status: undefined, error: message }),
@@ -151,6 +161,7 @@ export default function ChatPage() {
           controller.signal,
         );
       } catch (err) {
+        if (abortRef.current !== controller) return;
         if (err instanceof DOMException && err.name === "AbortError") {
           // 用户主动停止：保留已经生成的内容，仅收尾
           setMessages((prev) =>
@@ -160,7 +171,7 @@ export default function ChatPage() {
                     ...item,
                     pending: false,
                     status: undefined,
-                    error: item.content ? undefined : "已停止生成",
+                    error: item.content ? "已停止生成，以上为部分回答" : "已停止生成",
                   }
                 : item,
             ),
@@ -171,12 +182,14 @@ export default function ChatPage() {
           setLoadError(message);
         }
       } finally {
-        setStreaming(false);
-        setStatusText("");
-        abortRef.current = null;
+        if (abortRef.current === controller) {
+          setStreaming(false);
+          setStatusText("");
+          abortRef.current = null;
+        }
       }
     },
-    [appendDelta, patchMessage, sessionId, sourceFilter, streaming],
+    [appendDelta, historyLoading, patchMessage, sessionId, sourceFilter, streaming],
   );
 
   /** 点击示例问题：填入输入框并聚焦，不直接发送。 */
@@ -187,7 +200,13 @@ export default function ChatPage() {
 
   /** 开始新对话：中止当前流并清空上下文。 */
   function startNewChat() {
+    historyRequest.current += 1;
+    setHistoryLoading(false);
     abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setStatusText("");
+    setPreview(null);
     setMessages([]);
     setSessionId(null);
     setLoadError(null);
@@ -196,30 +215,30 @@ export default function ChatPage() {
 
   /** 载入某条历史会话。 */
   async function loadSession(session: ChatSessionSummary) {
+    const request = ++historyRequest.current;
     setHistoryOpen(false);
     setHistoryLoading(true);
     setLoadError(null);
     try {
       const stored = await listChatMessages(session.id);
+      if (request !== historyRequest.current) return;
       setMessages(
-        stored.map((item) => ({
+        stored.map((item, index) => ({
           id: item.id,
           role: item.role,
           content: item.content,
           citations: item.citations ?? [],
+          followUp: Boolean(item.rewritten_query && item.rewritten_query !== stored[index - 1]?.content),
         })),
       );
       setSessionId(session.id);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "会话载入失败");
+      if (request === historyRequest.current) {
+        setLoadError(err instanceof Error ? err.message : "会话载入失败");
+      }
     } finally {
-      setHistoryLoading(false);
+      if (request === historyRequest.current) setHistoryLoading(false);
     }
-  }
-
-  /** 点击引用角标：打开原文预览。 */
-  function openCitation(citation: Citation) {
-    setPreviewChunkId(citation.chunk_id);
   }
 
   /** 表单提交：发送输入框内容。 */
@@ -253,7 +272,7 @@ export default function ChatPage() {
               <Select
                 value={sourceFilter}
                 onChange={(event) => setSourceFilter(event.target.value)}
-                disabled={streaming}
+                disabled={streaming || historyLoading}
                 aria-label="限定数据源"
               >
                 <option value="">全部数据源</option>
@@ -264,7 +283,7 @@ export default function ChatPage() {
                 ))}
               </Select>
             </div>
-            <Button variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>
+            <Button variant="outline" size="sm" disabled={streaming || historyLoading} onClick={() => setHistoryOpen(true)}>
               <IconHistory size={15} />
               历史
             </Button>
@@ -306,12 +325,12 @@ export default function ChatPage() {
               </div>
 
               <p className={cn("mt-8 text-center text-[11.5px] text-ink3")}>
-                示例问题可以直接改，替换成你想查的关键词即可。
+                可以接着问“它的耗时呢？”，也可以指定上一轮的引用编号继续问。
               </p>
             </div>
           ) : (
             messages.map((message) => (
-              <MessageBubble key={message.id} message={message} onCitation={openCitation} />
+              <MessageBubble key={message.id} message={message} onCitation={setPreview} />
             ))
           )}
 
@@ -322,7 +341,7 @@ export default function ChatPage() {
             </div>
           ) : null}
 
-          {loadError && !empty ? <Alert tone="danger">{loadError}</Alert> : null}
+          {loadError ? <Alert tone="danger">{loadError}</Alert> : null}
         </div>
       </div>
 
@@ -339,7 +358,8 @@ export default function ChatPage() {
                 onKeyDown={handleKeyDown}
                 placeholder="问代码、问报告、问赛题…（Enter 发送，Shift+Enter 换行）"
                 className="max-h-[160px] min-h-[40px] resize-none border-0 bg-transparent px-3 py-2 text-[13.5px] focus:border-0"
-                disabled={streaming}
+                disabled={streaming || historyLoading}
+                maxLength={2000}
               />
 
               {streaming ? (
@@ -356,7 +376,7 @@ export default function ChatPage() {
                 <Button
                   type="submit"
                   size="md"
-                  disabled={!input.trim()}
+                  disabled={historyLoading || !input.trim()}
                   className="mb-[1px] shrink-0 px-4"
                   aria-label="发送"
                 >
@@ -376,7 +396,7 @@ export default function ChatPage() {
         </div>
       </div>
 
-      <CitationPreview chunkId={previewChunkId} onClose={() => setPreviewChunkId(null)} />
+      <CitationPreview chunkId={preview?.chunk_id ?? null} excerpt={preview?.snippet} onClose={() => setPreview(null)} />
       <HistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} onPick={loadSession} />
     </div>
   );
