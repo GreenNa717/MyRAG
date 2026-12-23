@@ -213,6 +213,12 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       root.setAttribute("data-theme", theme);
       const label = themeBtn?.querySelector("span");
       if (label) label.textContent = theme === "night" ? "◐ 宣纸" : "◐ 夜幕";
+      // 同步主题展示区的选中状态
+      $$("[data-theme-option]").forEach((btn) => {
+        const active = btn.dataset.themeOption === theme;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       if (persist) {
         try {
           localStorage.setItem("myrag_theme", theme);
@@ -230,6 +236,12 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     applyTheme(root.getAttribute("data-theme") === "paper" ? "paper" : "night", false);
     listen(themeBtn, "click", () => {
       applyTheme(root.getAttribute("data-theme") === "night" ? "paper" : "night", true);
+    });
+    $$("[data-theme-option]").forEach((btn) => {
+      listen(btn, "click", () => {
+        const theme = btn.dataset.themeOption === "paper" ? "paper" : "night";
+        applyTheme(theme, true);
+      });
     });
 
     /* =============================================================
@@ -793,6 +805,14 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
        滚动触发：区块进入视口后由光标勾勒轮廓，再逐字缓慢显示内容
        ============================================================= */
     const SECTIONS: SectionConfig[] = [];
+    const metricsEl = $("#metrics");
+    if (metricsEl) {
+      SECTIONS.push({ el: metricsEl, agent: "bm25", boxes: [".mode-switch", ".metrics-grid"] });
+    }
+    const capabilitiesEl = $("#capabilities");
+    if (capabilitiesEl) {
+      SECTIONS.push({ el: capabilitiesEl, agent: "embed", boxes: [".bento"] });
+    }
     const pipelineEl = $("#pipeline");
     if (pipelineEl) {
       SECTIONS.push({
@@ -802,13 +822,13 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         stage: true,
       });
     }
-    const metricsEl = $("#metrics");
-    if (metricsEl) {
-      SECTIONS.push({ el: metricsEl, agent: "bm25", boxes: [".mode-switch", ".metrics-grid"] });
+    const themesEl = $("#themes");
+    if (themesEl) {
+      SECTIONS.push({ el: themesEl, agent: "chunk", boxes: [".theme-layout"] });
     }
-    const capabilitiesEl = $("#capabilities");
-    if (capabilitiesEl) {
-      SECTIONS.push({ el: capabilitiesEl, agent: "embed", boxes: [".bento"] });
+    const startEl = $("#start");
+    if (startEl) {
+      SECTIONS.push({ el: startEl, agent: "verify", boxes: [".cta-card"] });
     }
     const footerEl = $("footer");
     if (footerEl) {
@@ -823,7 +843,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
      */
     const typeSectionAsync = (sectionEl: Element, token: number) => {
       const claimed: HTMLElement[] = [];
-      const groups = $$(".node, .metric, .bcard", sectionEl);
+      const groups = $$(".node, .metric, .bcard, .step", sectionEl);
       groups.forEach((group, groupIndex) => {
         $$(".tw", group).forEach((el, itemIndex) => {
           claimed.push(el);
