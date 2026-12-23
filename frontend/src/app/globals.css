@@ -36,6 +36,18 @@
   --info-soft: rgba(94, 234, 212, 0.2);
   --violet: #6d4fd1;
   --violet-soft: rgba(167, 139, 250, 0.2);
+  /* 首页展示专用的扩展色板 */
+  --window: #e8eef6;
+  --yellow: #8a6d1a;
+  --pink: #be4b78;
+  --orange: #b45309;
+  --green-soft: rgba(110, 231, 168, 0.2);
+  --amber-soft: rgba(245, 194, 107, 0.24);
+  --red-soft: rgba(217, 79, 56, 0.14);
+  --blue-soft: rgba(37, 99, 235, 0.1);
+  --hatch: rgba(18, 32, 51, 0.05);
+  --mark-bg: rgba(245, 194, 107, 0.32);
+  --glass: rgba(241, 244, 248, 0.92);
 }
 
 /* ---------- 夜幕主题（深海蓝图） ---------- */
@@ -63,6 +75,18 @@
   --info-soft: rgba(94, 234, 212, 0.14);
   --violet: #a78bfa;
   --violet-soft: rgba(167, 139, 250, 0.14);
+  /* 首页展示专用的扩展色板 */
+  --window: #0c1829;
+  --yellow: #f0dc8a;
+  --pink: #f9a8d4;
+  --orange: #fdba74;
+  --green-soft: rgba(110, 231, 168, 0.14);
+  --amber-soft: rgba(245, 194, 107, 0.14);
+  --red-soft: rgba(255, 122, 92, 0.14);
+  --blue-soft: rgba(90, 169, 255, 0.14);
+  --hatch: rgba(185, 210, 240, 0.055);
+  --mark-bg: rgba(245, 194, 107, 0.22);
+  --glass: rgba(9, 19, 33, 0.9);
 }
 
 /* ---------- 把令牌映射成 Tailwind 语义类 ---------- */

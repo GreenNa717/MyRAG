@@ -10,7 +10,7 @@
 
 import type { User } from "./types";
 
-/** 登录标记 Cookie 名，与 app/route.ts 中的常量保持一致。 */
+/** 登录标记 Cookie 名，与 app/page.tsx 中的常量保持一致。 */
 export const SESSION_COOKIE = "myrag_session";
 
 const TOKEN_KEY = "myrag_token";
