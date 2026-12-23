@@ -90,10 +90,13 @@
   --color-violet: var(--violet);
   --color-violet-soft: var(--violet-soft);
 
-  --font-sans: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system,
-    "Segoe UI", sans-serif;
-  --font-serif: "Noto Serif SC", "Songti SC", Georgia, "Times New Roman", serif;
-  --font-mono: "JetBrains Mono", Menlo, Consolas, "Courier New", monospace;
+  /* Windows 优先微软雅黑 UI；衬线字体缺失时回退到带真实粗体的字体，避免浏览器假粗发虚 */
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+    system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong",
+    "Microsoft YaHei", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Menlo, Consolas,
+    "Courier New", monospace;
 
   --radius-card: 14px;
   --radius-control: 10px;
@@ -120,8 +123,10 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
+  font-synthesis: none;
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  text-rendering: auto;
 }
 
 * {
