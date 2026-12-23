@@ -1,6 +1,7 @@
 "use client";
 
 import { CSSProperties, useRef } from "react";
+import DraftingMargins from "./DraftingMargins";
 import { useLandingAnimation } from "./useLandingAnimation";
 
 /** 节点颜色通过 CSS 自定义属性传入 */
@@ -22,16 +23,7 @@ export default function LandingPage() {
         <line x1="80%" y1="0" x2="80%" y2="100%" />
       </svg>
 
-      {/* 左右两侧背景几何图形：精简为少量低对比形状 */}
-      <div className="geo-bg" aria-hidden="true">
-        <span className="shape ring accent-ring g-l1" />
-        <span className="shape square g-l2" />
-        <span className="shape tri g-l3" />
-        <span className="shape hex accent-hex g-r1" />
-        <span className="shape ring g-r2" />
-        <span className="shape square accent-square g-r3" />
-      </div>
-
+      <DraftingMargins />
       <div className="box-layer" id="box-layer" aria-hidden="true" />
       <div className="cursor-layer" id="cursor-layer" aria-hidden="true" />
 

@@ -324,7 +324,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     });
 
     // 重播只复位展示状态，不替换整个工作台的 DOM，保留重播按钮和引用的事件绑定。
-    const start = () => {
+    const start = (replay = false) => {
       window.clearTimeout(simulation);
       $$(".is-linked").forEach(el => el.classList.remove("is-linked"));
       const foot = $("#preview-status");
@@ -334,11 +334,11 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       if (status) status.textContent = "IDLE";
       selectStage(0, true);
       setMetricMode("hybrid");
-      motion.start();
+      motion.start(replay);
     };
     listen($("#btn-replay"), "click", () => {
       window.scrollTo({ top: 0, behavior: "instant" });
-      start();
+      start(true);
     });
     start();
 

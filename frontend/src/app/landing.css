@@ -3,8 +3,11 @@
    全部限定在 .landing-page 下，主题色与字体复用 globals.css 的令牌，
    避免与后台应用样式互相污染。
    ============================================================= */
-html:has(.landing-page) {
-  scroll-behavior: smooth;
+/* 首次定位和历史位置恢复由浏览器直接完成，只有页面内点击锚点才平滑滚动。 */
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.landing-page a[href^="#"]:focus) {
+    scroll-behavior: smooth;
+  }
 }
 
 .landing-page {
@@ -211,20 +214,19 @@ html:has(.landing-page) {
   }
 
   /* =============================================================
-     图纸骨架：斜线导轨、参考线、蓝色选框、光标
+     图纸骨架：刻度、几何作图、参考线、选框与光标
      ============================================================= */
   .rail {
     position: fixed;
     top: 0;
     bottom: 0;
-    width: 28px;
+    width: 13px;
     z-index: 20;
     pointer-events: none;
-    background-image: repeating-linear-gradient(
-      135deg,
-      var(--hatch) 0 1px,
-      transparent 1px 7px
-    );
+    opacity: 0.56;
+    background:
+      repeating-linear-gradient(to bottom, var(--line-2) 0 1px, transparent 1px 80px) 0 0 / 12px 100% no-repeat,
+      repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 10px) 100% 0 / 5px 100% no-repeat;
     transform: scaleY(0);
     transition: transform 0.9s cubic-bezier(0.2, 0.75, 0.2, 1);
   }
@@ -237,7 +239,8 @@ html:has(.landing-page) {
 
   .rail-r {
     right: 0;
-    border-left: 1px solid var(--line);
+    border-right: 1px solid var(--line);
+    scale: -1 1;
     transform-origin: bottom;
   }
 
@@ -265,237 +268,106 @@ html:has(.landing-page) {
   }
 
   &.is-drawing .geometry line {
-    opacity: 0.55;
+    opacity: 0.24;
     stroke-dashoffset: 0;
   }
 
-  /* 两侧背景几何图形：低对比装饰，不拦截交互，窄屏隐藏避免拥挤 */
-  .geo-bg {
+  /* 正文最大宽度为 1140px 减去两边各 56px 的内边距，图形只用剩余留白。 */
+  .drafting {
+    --margin: max(56px, (100% - 1028px) / 2);
     position: fixed;
-    inset: 0;
+    inset: 60px 0 0;
     z-index: 1;
     pointer-events: none;
     overflow: hidden;
+    color: var(--accent);
 
-    .shape {
+    &::before {
+      content: "";
       position: absolute;
-      display: block;
-      opacity: 0.55;
-      animation: landing-geo-drift 16s ease-in-out infinite alternate;
-    }
-
-    .ring {
-      width: 340px;
-      height: 340px;
-      border: 1px solid var(--line-2);
-      border-radius: 50%;
-
-      &::before {
-        content: "";
-        position: absolute;
-        inset: 36px;
-        border: 1px dashed var(--line);
-        border-radius: 50%;
-      }
-
-      &::after {
-        content: "";
-        position: absolute;
-        left: 50%;
-        top: -14px;
-        width: 1px;
-        height: calc(100% + 28px);
-        background: var(--line);
-        opacity: 0.7;
-      }
-    }
-
-    .square {
-      width: 190px;
-      height: 190px;
-      border: 1px solid var(--line-2);
-      transform: rotate(22deg);
-
-      &::after {
-        content: "";
-        position: absolute;
-        inset: 24px;
-        border: 1px solid var(--line);
-      }
-    }
-
-    .tri {
-      width: 230px;
-      height: 230px;
-      background: var(--line);
-      clip-path: polygon(50% 0, 100% 100%, 0 100%);
-    }
-
-    .hex {
-      width: 220px;
-      height: 250px;
-      background: var(--line);
-      clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%);
-    }
-
-    .dots {
-      width: 190px;
-      height: 230px;
-      background-image: radial-gradient(var(--line-2) 1.3px, transparent 1.3px);
-      background-size: 22px 22px;
-      opacity: 0.42;
-    }
-
-    .line {
-      width: 1px;
-      height: 280px;
-      background: linear-gradient(180deg, transparent, var(--line-2), transparent);
-      opacity: 0.7;
-    }
-
-    .line-h {
-      width: 240px;
-      height: 1px;
-      background: linear-gradient(90deg, transparent, var(--line-2), transparent);
-      opacity: 0.6;
-    }
-
-    .cross {
-      width: 74px;
-      height: 74px;
-
-      &::before,
-      &::after {
-        content: "";
-        position: absolute;
-        background: var(--line-2);
-      }
-
-      &::before {
-        left: 50%;
-        top: 0;
-        width: 1px;
-        height: 100%;
-      }
-
-      &::after {
-        top: 50%;
-        left: 0;
-        height: 1px;
-        width: 100%;
-      }
-    }
-
-    .accent-ring {
-      border-color: var(--blue);
-      opacity: 0.22;
-    }
-
-    .accent-tri {
-      background: var(--blue);
-      opacity: 0.1;
-    }
-
-    .accent-hex {
-      background: var(--geometry);
-      opacity: 0.1;
-    }
-
-    .accent-square {
-      border-color: var(--geometry);
-      opacity: 0.24;
-    }
-
-    .g-l1 {
-      left: -130px;
-      top: 9%;
-    }
-
-    .g-l2 {
-      left: -64px;
-      top: 39%;
-      animation-delay: -4s;
-    }
-
-    .g-l3 {
-      left: 18px;
-      bottom: 7%;
-      animation-delay: -8s;
-    }
-
-    .g-l4 {
-      left: 26px;
-      top: 22%;
-      opacity: 0.38;
-      animation-delay: -2s;
-    }
-
-    .g-l5 {
-      left: 56px;
-      bottom: 27%;
-      animation-delay: -6s;
-    }
-
-    .g-l6 {
-      left: 40px;
-      top: 56%;
-      opacity: 0.45;
-    }
-
-    .g-l7 {
-      left: -10px;
-      top: 31%;
-      opacity: 0.5;
-    }
-
-    .g-r1 {
-      right: -120px;
-      top: 14%;
-      animation-delay: -5s;
-    }
-
-    .g-r2 {
-      right: -56px;
-      top: 44%;
-      animation-delay: -9s;
-    }
-
-    .g-r3 {
-      right: 22px;
-      bottom: 8%;
-      animation-delay: -3s;
-    }
-
-    .g-r4 {
-      right: 30px;
-      top: 26%;
-      opacity: 0.36;
-      animation-delay: -7s;
-    }
-
-    .g-r5 {
-      right: 48px;
-      bottom: 30%;
-      animation-delay: -1s;
-    }
-
-    .g-r6 {
-      right: 42px;
-      top: 58%;
-      opacity: 0.45;
-    }
-
-    .g-r7 {
-      right: -10px;
-      top: 34%;
-      opacity: 0.5;
+      inset: 0;
+      background-image: radial-gradient(var(--line) 0.8px, transparent 1px);
+      background-size: 18px 18px;
+      mask-image: linear-gradient(to right, black, transparent var(--margin), transparent calc(100% - var(--margin)), black);
     }
   }
 
-  @media (max-width: 1100px) {
-    .geo-bg {
-      display: none;
+  &[data-build="idle"] .drafting {
+    visibility: hidden;
+  }
+
+  .study {
+    position: absolute;
+    top: 23%;
+    width: min(var(--margin), 34vh, 300px);
+    aspect-ratio: 1;
+    overflow: visible;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    opacity: 0.56;
+
+    [data-guide] {
+      stroke: var(--ink-3);
+      stroke-width: 1.1;
     }
+
+    [data-trace] {
+      stroke-width: 1.8;
+      stroke-dasharray: 1;
+      stroke-dashoffset: 1;
+    }
+
+    [data-tool] {
+      opacity: 0;
+      stroke-width: 1.8;
+      stroke: var(--ink);
+    }
+
+    .instrument {
+      fill: color-mix(in srgb, var(--surface) 75%, var(--accent));
+    }
+
+    .pencil, .pin {
+      stroke: var(--bg);
+      fill: var(--orange);
+    }
+
+    .pencil { stroke-width: 0.6; }
+    .wash { fill: var(--accent-soft); }
+    .accent-stroke { stroke: var(--orange); }
+    [data-needle] { stroke-width: 2.8; }
+  }
+
+  .study-left {
+    left: calc(var(--margin) / 2);
+    translate: -50% -50%;
+  }
+
+  .study-right {
+    right: calc(var(--margin) / 2);
+    translate: 50% -50%;
+  }
+
+  .study-low { top: 68%; }
+  [data-study="ruler"], [data-study="square"] { color: var(--info); }
+
+  @media (max-width: 1230px) {
+    .study { stroke-width: 2.4; }
+    .study [data-trace] { stroke-width: 2.8; }
+    .study [data-guide] { stroke-width: 1.8; }
+  }
+
+  /* 窄屏的绘图放在导航和标题之间，随正文滚走，给阅读和触控让出空间。 */
+  @media (max-width: 980px) {
+    .drafting {
+      --margin: 96px;
+      position: absolute;
+      height: 78px;
+    }
+    .study { width: 68px; top: 50%; }
+    .study-low { display: none; }
+    &.js .hero { padding-top: 86px; }
   }
 
   .box-layer,
@@ -508,6 +380,23 @@ html:has(.landing-page) {
     contain: strict;
   }
 
+  /* 底部标尺只在开场短暂出现，光标飞离后即消退。 */
+  &.is-drawing .cursor-layer::before {
+    content: "";
+    position: absolute;
+    bottom: calc(clamp(54px, 7.5vh, 72px) - 35px);
+    left: 50%;
+    translate: -50% 0;
+    width: min(980px, 100% - 48px);
+    height: 10px;
+    border-top: 1px solid var(--line-2);
+    background:
+      repeating-linear-gradient(90deg, var(--line-2) 0 1px, transparent 1px 50px),
+      repeating-linear-gradient(90deg, var(--line) 0 1px, transparent 1px 10px) 0 0 / 100% 4px no-repeat;
+    mask-image: linear-gradient(to right, transparent, black 10%, black 90%, transparent);
+    animation: landing-scale 920ms ease both;
+  }
+
   .agent {
     position: absolute;
     left: 0;
@@ -515,6 +404,9 @@ html:has(.landing-page) {
     opacity: 0;
     color: var(--c);
     will-change: transform;
+    transform-origin: 1px 1px;
+
+    &[data-launch] .tag { visibility: hidden; }
 
     svg {
       display: block;
@@ -1428,6 +1320,15 @@ html:has(.landing-page) {
     padding: 76px 0 86px;
   }
 
+  @media (min-width: 981px) {
+    .hero {
+      display: grid;
+      align-items: center;
+      /* 60px 导航和 36px 分隔带，较矮的视口仍按自然内容高度撑开。 */
+      min-height: calc(100svh - 96px);
+    }
+  }
+
   .hero-grid {
     display: grid;
     grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
@@ -1456,6 +1357,7 @@ html:has(.landing-page) {
       text-align: left;
       font-size: 16px;
       line-height: 1.9;
+      text-wrap: balance;
     }
 
     .cta {
@@ -2263,44 +2165,11 @@ html:has(.landing-page) {
       justify-content: flex-start;
     }
   }
-
-  /* =============================================================
-     降低背景装饰对比度，突出当前绘制的内容
-     ============================================================= */
-  .geo-bg .shape {
-    opacity: 0.3;
-  }
-
-  .geo-bg .accent-ring {
-    opacity: 0.16;
-  }
-
-  .geo-bg .accent-hex {
-    opacity: 0.07;
-  }
-
-  .geo-bg .accent-square {
-    opacity: 0.16;
-  }
-
-  .rail {
-    background-image: none;
-    opacity: 0.55;
-  }
-
-  &.is-drawing .geometry line {
-    opacity: 0.28;
-  }
-
 }
 
-@keyframes landing-geo-drift {
-  from {
-    translate: 0 -8px;
-  }
-  to {
-    translate: 0 10px;
-  }
+@keyframes landing-scale {
+  0%, 100% { opacity: 0; }
+  18%, 50% { opacity: 1; }
 }
 
 @keyframes landing-appear {

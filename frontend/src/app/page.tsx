@@ -19,7 +19,7 @@ const SESSION_COOKIE = "myrag_session";
 const THEME_FALLBACK_SCRIPT = `(function(){try{var t=localStorage.getItem("myrag_theme");var r=document.documentElement;if(t!=="paper"&&t!=="night"){r.setAttribute("data-theme","night");}}catch(e){}})();`;
 
 /** 禁用 JavaScript 时直接显示所有内容，避免首屏文字一直隐藏 */
-const NOSCRIPT_CSS = `.landing-page.js *{opacity:1!important;pointer-events:auto!important}.landing-page.js .cursor-layer,.landing-page.js .selbox,.landing-page.js .box-layer{display:none!important}`;
+const NOSCRIPT_CSS = `.landing-page.js [data-draw],.landing-page.js .progress{opacity:1!important;pointer-events:auto!important}.landing-page.js .cursor-layer,.landing-page.js .box-layer,.landing-page.js .drafting{display:none!important}`;
 
 export default async function HomePage() {
   const cookieStore = await cookies();
