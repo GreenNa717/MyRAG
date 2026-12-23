@@ -29,8 +29,8 @@ interface Stage {
 
 interface SectionConfig {
   el: Element;
-  agent: string;
-  boxes: string[];
+  targets: string[];
+  agents: string[];
   stage?: boolean;
 }
 
@@ -386,7 +386,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     };
 
     /* =============================================================
-       单一引导光标：跟随浏览缓慢移动，一次只勾勒一个轮廓
+       多角色光标：每个区块按浏览进度派出对应角色，一次只服务当前视口
        ============================================================= */
     const agentById: Record<string, HTMLElement> = {};
     const cursorLayer = $("#cursor-layer");
@@ -395,16 +395,17 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
 
     const buildCursors = () => {
       cursorLayer.innerHTML = "";
-      const el = document.createElement("div");
-      el.className = "agent";
-      el.style.setProperty("--c", "#5aa9ff");
-      el.innerHTML =
-        '<svg viewBox="0 0 16 20" width="16" height="20" aria-hidden="true">' +
-        '<path d="M1 1l13 8.6-6.2 1.2 3.5 7.2-2.7 1.3-3.4-7.2-4.2 4.7z" fill="currentColor" stroke="rgba(0,0,0,.28)" stroke-width=".6"/>' +
-        '</svg><span class="tag">析源</span>';
-      cursorLayer.appendChild(el);
-      // 所有角色 id 都指向同一个引导光标，避免多光标同时抢画面
       AGENTS.forEach((agent) => {
+        const el = document.createElement("div");
+        el.className = "agent";
+        el.style.setProperty("--c", agent.color);
+        el.innerHTML =
+          '<svg viewBox="0 0 16 20" width="16" height="20" aria-hidden="true">' +
+          '<path d="M1 1l13 8.6-6.2 1.2 3.5 7.2-2.7 1.3-3.4-7.2-4.2 4.7z" fill="currentColor" stroke="rgba(0,0,0,.28)" stroke-width=".6"/>' +
+          '</svg><span class="tag">' +
+          agent.label +
+          "</span>";
+        cursorLayer.appendChild(el);
         agentById[agent.id] = el;
       });
     };
@@ -417,51 +418,48 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       $$(".selbox").forEach((box) => box.remove());
     };
 
-    /** 把光标放到指定位置（无动画） */
-    const placeGuide = (x: number, y: number, visible = false) => {
-      const el = agentById.ingest;
+    /** 把所有光标立即收起，避免上一区块的光标残留在新视口 */
+    const resetCursors = () => {
+      AGENTS.forEach((agent) => {
+        const el = agentById[agent.id];
+        if (!el) return;
+        el.style.transition = "none";
+        el.style.opacity = "0";
+      });
+    };
+
+    /** 把某个角色光标放到指定位置（无动画） */
+    const placeAgent = (agentId: string, x: number, y: number, visible = false) => {
+      const el = agentById[agentId];
       if (!el) return;
       el.style.transition = "none";
       el.style.transform = `translate3d(${x}px,${y}px,0)`;
       el.style.opacity = visible ? "1" : "0";
     };
 
-    /** 光标在视口底部缓慢浮现 */
-    const standby = () => {
-      if (reduceMotion || isMobile()) return;
-      showCursors(true);
-      const x = Math.min(window.innerWidth - 90, Math.max(60, window.innerWidth * 0.62));
-      const y = window.innerHeight - 64;
-      const el = agentById.ingest;
-      if (!el) return;
-      placeGuide(x, y + 24, false);
-      later(() => {
-        el.style.transition = "opacity 800ms ease";
-        el.style.opacity = "1";
-      }, 120);
-    };
-
-    const pointTo = (_agentId: string, x: number, y: number, duration?: number) => {
-      const el = agentById.ingest;
+    const pointTo = (agentId: string, x: number, y: number, duration?: number) => {
+      const el = agentById[agentId];
       if (!el) return;
       el.style.opacity = "1";
-      el.style.transition = `transform ${duration || 1100}ms cubic-bezier(.25,.7,.2,1), opacity 700ms ease`;
+      el.style.transition = `transform ${duration || 900}ms cubic-bezier(.25,.7,.2,1), opacity 650ms ease`;
       el.style.transform = `translate3d(${x}px,${y}px,0)`;
     };
 
     const hideAgents = () => {
-      const el = agentById.ingest;
-      if (!el) return;
-      el.style.transition = "opacity 1200ms ease";
-      el.style.opacity = "0";
+      AGENTS.forEach((agent) => {
+        const el = agentById[agent.id];
+        if (!el) return;
+        el.style.transition = "opacity 1100ms ease";
+        el.style.opacity = "0";
+      });
     };
 
     /** 光标勾勒完轮廓后缓慢淡出 */
-    const fadeAgent = (_agentId: string, delay?: number) => {
-      const el = agentById.ingest;
+    const fadeAgent = (agentId: string, delay?: number) => {
+      const el = agentById[agentId];
       if (!el) return;
       later(() => {
-        el.style.transition = "opacity 1200ms ease";
+        el.style.transition = "opacity 1100ms ease";
         el.style.opacity = "0";
       }, delay || 0);
     };
@@ -565,7 +563,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     listen(page, "keydown", handleKeyDown);
 
     /* =============================================================
-       首屏构建：单光标只勾勒产品工作台，文案按顺序缓慢出现
+       首屏构建：两个角色光标分别勾勒标题与工作台，文案缓慢出现
        ============================================================= */
     const buildHero = () => {
       const token = ++buildToken;
@@ -584,7 +582,8 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
       }
 
       clearBoxes();
-      standby();
+      resetCursors();
+      showCursors(true);
 
       later(() => {
         if (token !== buildToken) return;
@@ -596,7 +595,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
           page.setAttribute("data-build", "done");
         }, 1700);
 
-        // 首屏文案逐段缓慢出现，不再用多个光标分别抢框
+        // 首屏文案逐段缓慢出现
         typeInto($("#build-eyebrow"), 22, () => {
           if (token !== buildToken) return;
           typeInto($("#build-title"), 62, () => {
@@ -610,43 +609,86 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         });
       }, 380);
 
-      const target = $("#build-window");
-      if (!target) return;
-      const rect = target.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) {
-        revealEl(target);
-        typeInto(target, 9);
-        return;
-      }
-
-      const pad = 10;
-      const box = createBox({ left: rect.left - pad, top: rect.top - pad });
-      later(() => {
-        if (token !== buildToken || cursorToken !== guideToken) {
-          box.remove();
+      const runHeroGuide = (
+        agentId: string,
+        selector: string,
+        startRatio: number,
+        delay: number,
+        speed: number,
+        onDone?: () => void
+      ) => {
+        const target = $(selector);
+        if (!target) {
+          onDone?.();
           return;
         }
-        pointTo("ingest", rect.left - 4, rect.top - 4, 1300);
+        const rect = target.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) {
+          revealEl(target);
+          if (speed > 0) typeInto(target, speed, onDone);
+          else onDone?.();
+          return;
+        }
+        const pad = 10;
+        const box = createBox({ left: rect.left - pad, top: rect.top - pad });
+        const startX = Math.min(
+          window.innerWidth - 80,
+          Math.max(40, rect.left + rect.width * startRatio)
+        );
+        const startY = Math.min(window.innerHeight - 60, rect.bottom + 70);
+        placeAgent(agentId, startX, startY, false);
+
+        // 被用户滚动打断时，直接显示内容，不留空白
+        const finishWithoutGuide = () => {
+          box.remove();
+          revealEl(target);
+          if (speed > 0) typeInto(target, speed, onDone);
+          else onDone?.();
+        };
+
         later(() => {
           if (token !== buildToken || cursorToken !== guideToken) {
-            box.remove();
+            finishWithoutGuide();
             return;
           }
-          drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 1000, () => {
+          const el = agentById[agentId];
+          if (el) {
+            el.style.transition = "opacity 650ms ease";
+            el.style.opacity = "1";
+          }
+          later(() => {
             if (token !== buildToken || cursorToken !== guideToken) {
-              box.remove();
+              finishWithoutGuide();
               return;
             }
-            revealEl(target);
-            dismissBox(box);
-            fadeAgent("ingest", 260);
-            typeInto(target, 9, () => {
-              if (token !== buildToken) return;
-              $$(".evidence").forEach((el) => el.classList.add("is-typed"));
-            });
-          });
-        }, 520);
-      }, 700);
+            pointTo(agentId, rect.left - 4, rect.top - 4, 850);
+            later(() => {
+              if (token !== buildToken || cursorToken !== guideToken) {
+                finishWithoutGuide();
+                return;
+              }
+              drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 750, () => {
+                if (token !== buildToken || cursorToken !== guideToken) {
+                  finishWithoutGuide();
+                  return;
+                }
+                revealEl(target);
+                dismissBox(box);
+                fadeAgent(agentId, 220);
+                if (speed > 0) typeInto(target, speed, onDone);
+                else onDone?.();
+              });
+            }, 400);
+          }, 120);
+        }, delay);
+      };
+
+      // 两个光标分头缓慢勾勒标题与工作台，其余角色留给下方区块
+      runHeroGuide("rerank", "#build-title", 0.68, 360, 0);
+      runHeroGuide("embed", "#build-window", 0.72, 620, 9, () => {
+        if (token !== buildToken) return;
+        $$(".evidence").forEach((el) => el.classList.add("is-typed"));
+      });
     };
 
     /* =============================================================
@@ -770,32 +812,56 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     const SECTIONS: SectionConfig[] = [];
     const metricsEl = $("#metrics");
     if (metricsEl) {
-      SECTIONS.push({ el: metricsEl, agent: "bm25", boxes: [".metrics-grid"] });
+      SECTIONS.push({
+        el: metricsEl,
+        targets: [".metric"],
+        agents: ["bm25", "verify", "cite", "ingest"],
+      });
     }
     const capabilitiesEl = $("#capabilities");
     if (capabilitiesEl) {
-      SECTIONS.push({ el: capabilitiesEl, agent: "embed", boxes: [".bento"] });
+      SECTIONS.push({
+        el: capabilitiesEl,
+        targets: [".bcard"],
+        agents: ["embed", "chunk", "bm25", "rerank", "verify", "cite"],
+      });
     }
     const pipelineEl = $("#pipeline");
     if (pipelineEl) {
       SECTIONS.push({
         el: pipelineEl,
-        agent: "ingest",
-        boxes: [".flow"],
+        targets: [".node"],
+        agents: ["ingest", "chunk", "embed", "bm25", "rerank", "verify", "cite"],
         stage: true,
       });
     }
     const themesEl = $("#themes");
     if (themesEl) {
-      SECTIONS.push({ el: themesEl, agent: "chunk", boxes: [".theme-layout"] });
+      SECTIONS.push({
+        el: themesEl,
+        targets: [
+          ".theme-option[data-theme-option='night']",
+          ".theme-option[data-theme-option='paper']",
+          ".theme-preview",
+        ],
+        agents: ["chunk", "verify", "cite"],
+      });
     }
     const startEl = $("#start");
     if (startEl) {
-      SECTIONS.push({ el: startEl, agent: "verify", boxes: [".cta-card"] });
+      SECTIONS.push({
+        el: startEl,
+        targets: [".step"],
+        agents: ["ingest", "verify", "cite"],
+      });
     }
     const footerEl = $("footer");
     if (footerEl) {
-      SECTIONS.push({ el: footerEl, agent: "cite", boxes: ["footer .wrap"] });
+      SECTIONS.push({
+        el: footerEl,
+        targets: ["footer .wrap"],
+        agents: ["cite"],
+      });
     }
 
     /**
@@ -862,9 +928,18 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         return;
       }
       const sectionConfig = config;
-      const visual = sectionConfig.boxes
-        .map((selector) => $(selector, sectionEl))
-        .find((el): el is HTMLElement => Boolean(el));
+      const tasks = sectionConfig.targets
+        .map((selector, index) => ({
+          target: $(selector, sectionEl),
+          agent:
+            sectionConfig.agents[
+              index % Math.max(1, sectionConfig.agents.length)
+            ],
+        }))
+        .filter(
+          (task): task is { target: HTMLElement; agent: string } =>
+            Boolean(task.target) && Boolean(task.agent)
+        );
 
       if (reduceMotion) {
         revealSkeletons();
@@ -879,58 +954,85 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
         return;
       }
 
-      if (isMobile() || !visual) {
-        revealSkeletons();
-        startTyping();
-        return;
-      }
-      const rect = visual.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) {
+      if (isMobile() || !tasks.length) {
         revealSkeletons();
         startTyping();
         return;
       }
 
-      // 用户滚动到该区块时，单一光标才缓慢滑过来勾勒当前主块；一次只画一个框
+      // 用户滚动到该区块时，按当前区块派出对应数量的光标，缓慢勾勒各自主块
       clearBoxes();
+      resetCursors();
       showCursors(true);
-      const guide = agentById.ingest;
-      const startX = Math.min(window.innerWidth - 90, Math.max(60, rect.left + rect.width * 0.72));
-      const startY = Math.min(window.innerHeight - 64, rect.bottom + 60);
-      if (guide) {
-        placeGuide(startX, startY, false);
-        later(() => {
-          if (token !== buildToken || cursorToken !== guideToken) return;
-          guide.style.transition = "opacity 700ms ease";
-          guide.style.opacity = "1";
-        }, 80);
-      }
 
-      const pad = 10;
-      const box = createBox({ left: rect.left - pad, top: rect.top - pad });
-      later(() => {
-        if (token !== buildToken || cursorToken !== guideToken) {
-          box.remove();
+      let completed = 0;
+      let typingStarted = false;
+      const finishTask = () => {
+        completed += 1;
+        if (completed < tasks.length || typingStarted) return;
+        typingStarted = true;
+        revealSkeletons();
+        later(startTyping, 420);
+      };
+
+      tasks.forEach((task, index) => {
+        const rect = task.target.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) {
+          finishTask();
           return;
         }
-        pointTo("ingest", rect.left - 4, rect.top - 4, 1100);
+        const pad = 10;
+        const box = createBox({ left: rect.left - pad, top: rect.top - pad });
+        const startX = Math.min(
+          window.innerWidth - 80,
+          Math.max(40, rect.left + rect.width * (0.62 + (index % 3) * 0.1))
+        );
+        const startY = Math.min(
+          window.innerHeight - 60,
+          rect.bottom + 54 + (index % 2) * 26
+        );
+        placeAgent(task.agent, startX, startY, false);
+        const delay = 120 + index * 85;
+
+        const abort = () => {
+          box.remove();
+          finishTask();
+        };
+
         later(() => {
           if (token !== buildToken || cursorToken !== guideToken) {
-            box.remove();
+            abort();
             return;
           }
-          drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 900, () => {
+          const el = agentById[task.agent];
+          if (el) {
+            el.style.transition = "opacity 650ms ease";
+            el.style.opacity = "1";
+          }
+          later(() => {
             if (token !== buildToken || cursorToken !== guideToken) {
-              box.remove();
+              abort();
               return;
             }
-            revealSkeletons();
-            dismissBox(box);
-            fadeAgent("ingest", 240);
-            later(startTyping, 420);
-          });
-        }, 560);
-      }, 500);
+            pointTo(task.agent, rect.left - 4, rect.top - 4, 900);
+            later(() => {
+              if (token !== buildToken || cursorToken !== guideToken) {
+                abort();
+                return;
+              }
+              drawBox(box, rect.width + pad * 2, rect.height + pad * 2, 800, () => {
+                if (token !== buildToken || cursorToken !== guideToken) {
+                  abort();
+                  return;
+                }
+                dismissBox(box);
+                fadeAgent(task.agent, 220);
+                finishTask();
+              });
+            }, 460);
+          }, 120);
+        }, delay);
+      });
     };
 
     const observer = new IntersectionObserver(
@@ -1009,12 +1111,11 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     setMetricMode("hybrid");
     buildHero();
 
-    // 横竖屏切换后重新摆一次停机坪，避免光标跑出视口
+    // 横竖屏切换后清掉旧选框，避免轮廓停在不正确的位置
     listen(window, "resize", () => {
-      if (reduceMotion || isMobile()) return;
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
-        if (page.getAttribute("data-build") === "build") standby();
+        clearBoxes();
       }, 220);
     });
 
