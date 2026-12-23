@@ -286,18 +286,18 @@ export default function DashboardPage() {
 
             {/* 04 检索质量 */}
             <Card className="p-6">
-              <CardTitle label="04 · RETRIEVAL · 近 7 天" title="检索质量" align="center" />
+              <CardTitle label="04 · RETRIEVAL · 近 7 天" title="问答与引用" align="center" />
               <div className="mt-6 grid grid-cols-2 gap-y-6">
                 <Metric label="提问次数" value={String(data.retrieval.asked_7d)} unit="次" />
-                <Metric label="已回答" value={String(data.retrieval.answered_7d)} unit="次" />
+                <Metric label="已完成回复" value={String(data.retrieval.answered_7d)} unit="次" />
                 <Metric
-                  label="无答案率"
-                  value={formatPercent(data.retrieval.no_answer_rate, 0)}
-                  hint="回答未带引用即视为未命中"
+                  label="无引用率"
+                  value={data.retrieval.answered_7d ? formatPercent(data.retrieval.no_answer_rate, 1) : "暂无"}
+                  hint="含拒答和澄清，不能据此判断回答对错"
                 />
                 <Metric
                   label="平均首字"
-                  value={formatMs(data.retrieval.avg_latency_ms)}
+                  value={data.retrieval.answered_7d ? formatMs(data.retrieval.avg_latency_ms) : "暂无"}
                   hint="从提问到第一个字"
                 />
               </div>

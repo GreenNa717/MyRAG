@@ -1,281 +1,215 @@
 "use client";
 
-/**
- * 备赛军师页。
- *
- * 输入一段新赛题（粘贴文字或上传文件），输出《备赛开局清单》：
- * 相似项目 → 可复用片段 → 避坑指南 → 分阶段清单。
- * 所有引用都带 chunk_id，点击可直接看原文，和问答页共用同一套预览弹窗。
- */
-
+import Link from "next/link";
 import { useRef, useState } from "react";
 
+import { EvidenceLink } from "@/components/archive/evidence-link";
 import { CitationPreview } from "@/components/chat/citation-preview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardTitle, EmptyState, PageHeader } from "@/components/ui/card";
+import { Card, CardTitle, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { Textarea } from "@/components/ui/form";
-import { IconCompass, IconFile, IconUpload } from "@/components/ui/icons";
+import { IconCompass, IconUpload } from "@/components/ui/icons";
 import { planStrategy, planStrategyFromFile } from "@/lib/api";
-import { formatPercent } from "@/lib/format";
-import type { StrategyPlan } from "@/lib/types";
+import type { ProjectCitation, StrategyPlan } from "@/lib/types";
 
-/** 一键填入的示例赛题，方便首次体验。 */
-const SAMPLE = `2026 年省赛 A 题：智慧校园能耗调度平台
-给定全校 30 栋楼宇过去一年的用电数据，要求：
-1. 预测未来 24 小时的用电曲线，误差需低于 8%；
-2. 在不超过总功率上限的前提下给出空调与照明的最优调度方案；
-3. 输出可视化看板与调度前后能耗对比报告；
-4. 提交完整源码、技术报告与答辩 PPT。`;
+const SAMPLE = `校园道路应急调度
+在带权路网上规划车辆到目标点的最短路径，比较 Dijkstra 和其他算法的运行耗时。
+给定终点时应提前终止搜索，单次查询不超过 1 秒。
+提交可运行源码、路径示例和性能测试报告。`;
+
+/** 在当前清单中记录完成状态。切换题目时随组件卸载，导出的纯文本可离线使用。 */
+function Checklist({ plan }: { plan: StrategyPlan }) {
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const total = plan.checklist.reduce((n, group) => n + group.items.length, 0);
+
+  function toggle(id: string) {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function download() {
+    const lines = ["备赛开局清单", plan.problem_summary, ...plan.warnings];
+    plan.checklist.forEach((group, i) => {
+      lines.push("", group.title);
+      group.items.forEach((item, j) => lines.push(`[${checked.has(`${i}-${j}`) ? "x" : " "}] ${item}`));
+    });
+    if (plan.citations.length) lines.push("", "参考原文");
+    for (const ref of plan.citations) {
+      const at = ref.line ? `L${ref.line}` : ref.page_start ? `第 ${ref.page_start} 页` : ref.section_path;
+      lines.push(`[${ref.index}] ${ref.project} · ${ref.path} ${at ?? ""}`, ref.snippet);
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob(["\ufeff", lines.join("\r\n")], { type: "text/plain;charset=utf-8" }));
+    link.download = "备赛开局清单.txt";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
+  return (
+    <Card>
+      <CardTitle label="CHECKLIST · 行动计划" title="备赛开局清单" align="center" />
+      <div className="my-4 flex flex-wrap items-center justify-center gap-4">
+        <span aria-live="polite" className="font-mono text-xs text-accent">已完成 {checked.size} / {total}</span>
+        <Button size="sm" variant="outline" onClick={download}>导出清单与出处</Button>
+      </div>
+      {plan.checklist.map((group, i) => (
+        <section key={group.title} className="hairline grid gap-2 py-4 md:grid-cols-[190px_1fr]">
+          <h3 className="pt-1 font-serif text-[14px] font-semibold text-ink">
+            <span className="mr-2 font-mono text-[11px] text-accent">0{i + 1}</span>{group.title}
+          </h3>
+          <div className="min-w-0">
+            {group.items.map((item, j) => {
+              const id = `${i}-${j}`;
+              return (
+                <label key={j} className="flex cursor-pointer items-start gap-2 py-1 text-[13px] leading-relaxed text-ink2">
+                  <input type="checkbox" className="mt-1 shrink-0 accent-accent" checked={checked.has(id)} onChange={() => toggle(id)} />
+                  <span className={checked.has(id) ? "text-ink3 line-through" : ""}>{item}</span>
+                </label>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </Card>
+  );
+}
+
+/** 军师和档案共用原文预览。编号只指向实际展示的摘录，同一分块内不同句子可分别高亮。 */
+function PlanResult({ plan, name }: { plan: StrategyPlan; name: string }) {
+  const [preview, setPreview] = useState<ProjectCitation | null>(null);
+  const source = (index: number) => plan.citations[index - 1];
+  const ids = plan.similar_projects.map((p) => p.project_id);
+  return (
+    <div className="mt-5 flex min-w-0 flex-col gap-4 [overflow-wrap:anywhere]">
+      {plan.warnings.map((warning) => <Alert key={warning} tone="warn">{warning}</Alert>)}
+      <Card>
+        <CardTitle label={name || "本次赛题"} title={ids.length ? `匹配到 ${ids.length} 个往届项目` : "没有找到相关往届资料"} align="center" />
+        <p className="mx-auto mt-2 max-w-[650px] text-center text-[13px] leading-relaxed text-ink2">{plan.problem_summary}</p>
+        {!ids.length && <p className="mt-4 text-center text-[13px] text-ink2">下方仅根据题面整理行动建议。可补充技术名词、函数名或具体指标后重试。</p>}
+        {ids.length >= 2 && (
+          <div className="mt-4 text-center">
+            <Link className="text-[13px] font-medium text-accent hover:underline" target="_blank" rel="noopener" href={`/compare?ids=${ids.join(",")}`}>
+              对比这 {ids.length} 个项目 ↗
+            </Link>
+          </div>
+        )}
+        {plan.similar_projects.map((item, i) => {
+          const ref = source(item.citation_index);
+          return (
+            <section key={item.project_id} className="hairline mt-5 grid gap-2 pt-4 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] md:gap-6">
+              <div>
+                <Link href={`/archive/${item.project_id}`} className="font-serif text-[15px] font-semibold text-ink hover:text-accent">
+                  <span className="mr-2 font-mono text-xs text-accent">0{i + 1}</span>{item.name}
+                </Link>
+                <p className="mt-1.5 text-xs leading-relaxed text-ink2">{item.reason}</p>
+              </div>
+              <div className="border-l-2 border-line pl-4">
+                <p className="text-[13px] leading-relaxed text-ink2">{ref.snippet}</p>
+                <EvidenceLink source={ref} open={setPreview} numbered />
+              </div>
+            </section>
+          );
+        })}
+      </Card>
+
+      {ids.length > 0 && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardTitle label="REFERENCE · 复用前核对接口" title="源码与参考资料" align="center" />
+            {!plan.reusable.some((item) => item.doc_type === "code") && <p className="mt-3 text-center text-xs text-ink3">没有匹配的源码，以下为文档依据。</p>}
+            {plan.reusable.map((item) => (
+              <section key={item.chunk_id} className="hairline mt-4 pt-3 text-[12.5px] leading-relaxed">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={item.doc_type === "code" ? "accent" : "neutral"}>{item.doc_type === "code" ? "源码" : "文档"}</Badge>
+                  <span className="text-ink2">{item.project}</span>
+                </div>
+                {item.symbol && <p className="mt-2 font-mono font-medium text-ink">{item.symbol}</p>}
+                <p className="mt-2 text-ink2">{item.snippet}</p>
+                <EvidenceLink source={source(item.citation_index)} open={setPreview} numbered />
+              </section>
+            ))}
+          </Card>
+          <Card>
+            <CardTitle label="REVIEW · 历史原文" title="往年避坑指南" align="center" />
+            {!plan.pitfalls.length && <p className="mt-4 text-center text-[13px] text-ink3">匹配资料中未发现明确的风险或复盘记录。</p>}
+            {plan.pitfalls.map((item) => (
+              <section key={item.citation_index} className="hairline mt-4 pt-3 text-[12.5px] leading-relaxed">
+                <p className="font-medium text-ink">{source(item.citation_index).project} · {item.title}</p>
+                <p className="mt-2 text-ink2">{item.detail}</p>
+                <EvidenceLink source={source(item.citation_index)} open={setPreview} numbered />
+              </section>
+            ))}
+          </Card>
+        </div>
+      )}
+      <Checklist plan={plan} />
+      <CitationPreview chunkId={preview?.chunk_id ?? null} excerpt={preview?.snippet} onClose={() => setPreview(null)} />
+    </div>
+  );
+}
 
 export default function StrategyPage() {
   const [problem, setProblem] = useState("");
   const [plan, setPlan] = useState<StrategyPlan | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [previewChunkId, setPreviewChunkId] = useState<string | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
-  /** 粘贴文本生成清单。 */
-  async function handlePlan() {
-    if (problem.trim().length < 10) {
-      setError("至少粘贴一段赛题描述（10 字以上）");
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      setPlan(await planStrategy(problem.trim()));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "生成失败");
-    } finally {
-      setLoading(false);
-    }
+  /** 编辑、换文件或请求失败后清除上一个题目的结果。 */
+  function edit(value: string) {
+    setProblem(value);
+    setError("");
+    setPlan(null);
+    setFileName("");
   }
 
-  /** 上传赛题文件生成清单。文件只读解析，不进入审核队列。 */
-  async function handleFile(file: File | null) {
-    if (!file) return;
-    setUploading(true);
-    setError(null);
+  async function generate(file?: File) {
+    if (busy) return;
+    setPlan(null);
+    setError("");
+    setFileName(file?.name ?? "");
+    if (file && file.size > 20 * 1024 * 1024) return setError("文件超过 20 MB 上限");
+    if (!file && (problem.trim().length < 10 || problem.trim().length > 20000)) return setError("请输入 10 到 20000 字有效赛题正文");
+    setBusy(true);
     try {
-      setPlan(await planStrategyFromFile(file));
+      const result = file ? await planStrategyFromFile(file) : await planStrategy(problem.trim());
+      setPlan(result);
+      if (file) setProblem("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "文件解析失败");
+      setError(err instanceof Error ? err.message : "生成失败，请稍后重试");
     } finally {
-      setUploading(false);
+      setBusy(false);
     }
   }
-
-  const busy = loading || uploading;
 
   return (
     <div className="page-wrap pb-16">
-      <PageHeader
-        kicker="STRATEGY · 备赛军师"
-        title="新赛题，先出开局清单"
-        description="把赛题丢进来，军师会从往届资料里找出最相似的方案、能直接复用的代码，以及当年踩过的坑。"
-        actions={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setProblem(SAMPLE)}>
-              填入示例赛题
-            </Button>
-            <Button size="sm" onClick={() => void handlePlan()} disabled={busy}>
-              <IconCompass size={14} />
-              {loading ? "正在分析…" : "生成开局清单"}
-            </Button>
-          </>
-        }
-      />
-
-      {error ? <Alert tone="danger" className="mb-4">{error}</Alert> : null}
-
+      <PageHeader kicker="STRATEGY · 备赛军师" title="备赛开局清单" description="从往届方案里找技术依据，核对源码、复盘记录和本届评分条件。" />
       <Card>
-        <div className="label-mono text-center">STEP 01 · 赛题输入</div>
-        <div className="mt-4 flex flex-col gap-3">
-          <Textarea
-            rows={7}
-            value={problem}
-            onChange={(event) => setProblem(event.target.value)}
-            placeholder="把赛题要求、评分点、数据说明直接粘进来…"
-            disabled={busy}
-            className="min-h-[150px]"
-          />
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}>
-              <IconUpload size={14} />
-              {uploading ? "正在解析文件…" : "上传赛题文件"}
-            </Button>
-            <span className="label-mono">支持 PDF / Word / PPT / 纯文本，最大 20MB</span>
-          </div>
-          <input
-            ref={fileRef}
-            type="file"
-            className="hidden"
-            accept=".pdf,.docx,.doc,.pptx,.ppt,.md,.txt"
-            onChange={(event) => {
-              void handleFile(event.target.files?.[0] ?? null);
-              event.target.value = "";
-            }}
-          />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-1">
+          <label className="label-mono" htmlFor="problem">赛题正文 · {problem.length} / 20000</label>
+          <Button variant="ghost" size="sm" onClick={() => edit(SAMPLE)} disabled={busy}>填入示例赛题</Button>
         </div>
+        <Textarea id="problem" rows={5} value={problem} onChange={(e) => edit(e.target.value)} disabled={busy}
+          placeholder="粘贴题目、约束与交付要求，或直接上传赛题文件…" className="leading-relaxed" />
+        <div className="mt-4 flex flex-wrap justify-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}><IconUpload size={14} />上传赛题文件</Button>
+          <Button size="sm" onClick={() => void generate()} disabled={busy}><IconCompass size={14} />生成开局清单</Button>
+        </div>
+        <p className="mt-3 text-center text-[11.5px] text-ink3">上传后自动分析，不入库。支持 PDF、DOCX、PPTX、MD、TXT，最大 20 MB。</p>
+        <input ref={fileRef} type="file" className="hidden" accept=".pdf,.docx,.pptx,.md,.txt" disabled={busy}
+          onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void generate(file); }} />
       </Card>
-
-      {busy ? <LoadingBlock label={uploading ? "正在解析赛题文件" : "正在比对往届项目"} /> : null}
-
-      {!busy && !plan ? (
-        <Card className="mt-4">
-          <EmptyState
-            title="还没有生成清单"
-            description="粘贴赛题正文，或上传赛题原件，点上方按钮即可。"
-          />
-        </Card>
-      ) : null}
-
-      {plan ? (
-        <div className="mt-4 flex flex-col gap-4">
-          {/* 赛题摘要 */}
-          <Card className="p-6">
-            <CardTitle label="PROBLEM · 赛题速览" title="本次赛题" align="center" />
-            <p className="mx-auto mt-4 max-w-[640px] text-center text-[12.5px] leading-relaxed text-ink2">
-              {plan.problem_summary}
-            </p>
-            <div className="hairline mt-5 flex flex-wrap items-center justify-center gap-2 pt-4">
-              <Badge tone="info">{plan.similar_projects.length} 个相似项目</Badge>
-              <Badge tone="violet">{plan.reusable.length} 段可复用片段</Badge>
-              <Badge tone="warn">{plan.pitfalls.length} 条避坑提示</Badge>
-              <Badge>{plan.citations.length} 条引用</Badge>
-            </div>
-          </Card>
-
-          {/* 相似项目 */}
-          <Card className="p-6">
-            <CardTitle label="01 · SIMILAR PROJECTS" title="最相似往届项目" align="center" />
-            <div className="mt-5 flex flex-col gap-2.5">
-              {plan.similar_projects.map((item) => (
-                <div
-                  key={item.project_id}
-                  className="flex flex-col gap-1.5 rounded-[10px] border border-line bg-surface px-4 py-3 text-center"
-                >
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <span className="font-serif text-[14px] font-semibold text-ink">{item.name}</span>
-                    {item.year ? <Badge>{item.year}</Badge> : null}
-                    {item.track ? <Badge tone="warn">{item.track}</Badge> : null}
-                    <Badge tone="accent">相似度 {formatPercent(item.score, 0)}</Badge>
-                  </div>
-                  <p className="text-[12px] leading-relaxed text-ink2">{item.reason}</p>
-                </div>
-              ))}
-            </div>
-          </Card>
-
-          {/* 可复用片段 */}
-          <Card className="p-6">
-            <CardTitle label="02 · REUSABLE ASSETS" title="可直接复用的代码与资料" align="center" />
-            <div className="mt-5 flex flex-col gap-2.5">
-              {plan.reusable.length === 0 ? (
-                <p className="text-center text-[12.5px] text-ink3">库里没有可用于复用的片段。</p>
-              ) : null}
-              {plan.reusable.map((item) => (
-                <button
-                  key={item.chunk_id}
-                  type="button"
-                  onClick={() => setPreviewChunkId(item.chunk_id)}
-                  className="flex flex-col gap-1.5 rounded-[10px] border border-line bg-surface px-4 py-3 text-left transition-colors duration-150 hover:border-line2 hover:bg-surface2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex min-w-0 items-center gap-1.5">
-                      <IconFile size={13} />
-                      <span className="truncate font-mono text-[11px] text-ink2">{item.path}</span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      {item.symbol ? <Badge tone="violet">{item.symbol}</Badge> : null}
-                      {item.line_range ? <Badge>{item.line_range}</Badge> : null}
-                    </span>
-                  </div>
-                  <p className="line-clamp-2 text-[11.5px] leading-relaxed text-ink3">{item.snippet}</p>
-                  <span className="font-mono text-[10px] text-ink3">
-                    {item.project} · 相关度 {formatPercent(item.score, 0)}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </Card>
-
-          {/* 避坑指南 */}
-          <Card className="p-6">
-            <CardTitle label="03 · PITFALLS" title="往年避坑指南" align="center" />
-            <ul className="mt-5 flex flex-col gap-2.5">
-              {plan.pitfalls.map((item, index) => (
-                <li key={`${item.title}-${index}`} className="rounded-[10px] bg-surface2 px-4 py-3">
-                  <div className="flex items-center justify-center gap-2 text-center">
-                    <span className="font-mono text-[10px] text-danger">
-                      {String(index + 1).padStart(2, "0")}
-                    </span>
-                    <span className="text-[12.5px] font-medium text-ink">{item.title}</span>
-                  </div>
-                  <p className="mt-1 text-center text-[11.5px] leading-relaxed text-ink2">{item.detail}</p>
-                  {item.source ? (
-                    <p className="mt-1 text-center font-mono text-[10px] text-ink3">来源：{item.source}</p>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </Card>
-
-          {/* 行动清单 */}
-          <Card className="p-6">
-            <CardTitle label="04 · CHECKLIST" title="备赛开局清单" align="center" />
-            <div className="mt-5 flex flex-col gap-4">
-              {plan.checklist.map((group) => (
-                <div key={group.title}>
-                  <div className="flex items-center justify-center gap-2">
-                    <span className="font-serif text-[13.5px] font-semibold text-ink">{group.title}</span>
-                  </div>
-                  <ul className="mt-2 flex flex-col gap-1.5">
-                    {group.items.map((item, index) => (
-                      <li
-                        key={index}
-                        className="flex items-start gap-2 rounded-[8px] bg-surface2 px-3 py-2 text-[12px] leading-relaxed text-ink2"
-                      >
-                        <span className="mt-[2px] shrink-0 font-mono text-[10px] text-ink3">
-                          {String(index + 1).padStart(2, "0")}
-                        </span>
-                        <span>{item}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          </Card>
-
-          {/* 引用条 */}
-          {plan.citations.length > 0 ? (
-            <Card className="p-6">
-              <CardTitle label="05 · CITATIONS" title="引用来源" align="center" />
-              <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                {plan.citations.map((citation) => (
-                  <button
-                    key={citation.chunk_id}
-                    type="button"
-                    onClick={() => setPreviewChunkId(citation.chunk_id)}
-                    title={citation.snippet}
-                    className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-[3px] transition-colors duration-150 hover:border-line2 hover:bg-surface2"
-                  >
-                    <span className="font-mono text-[10px] text-accent">[{citation.index}]</span>
-                    <span className="truncate text-[11.5px] text-ink2">{citation.path}</span>
-                  </button>
-                ))}
-              </div>
-            </Card>
-          ) : null}
-        </div>
-      ) : null}
-
-      <CitationPreview chunkId={previewChunkId} onClose={() => setPreviewChunkId(null)} />
+      {error && <Alert tone="danger" className="mt-4">{error}</Alert>}
+      {busy && <LoadingBlock label={fileName ? "正在提取题面并查找往届资料" : "正在比对往届项目"} />}
+      {plan && <PlanResult plan={plan} name={fileName} />}
     </div>
   );
 }

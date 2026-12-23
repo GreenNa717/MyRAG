@@ -464,6 +464,16 @@ export interface CompareRow {
   values: string[];
   /** 各项目取值是否不同，用于前端高亮差异行。 */
   diff: boolean;
+  incomplete: boolean;
+  sources: (ProjectCitation | null)[] | null;
+}
+
+/** 对比和军师均以可在预览中查到的连续原句定位。 */
+export interface ProjectCitation extends Citation {
+  project_id: string;
+  file_name: string;
+  line: number | null;
+  symbol_name: string | null;
 }
 
 /** 单个项目的对比素材。 */
@@ -496,6 +506,7 @@ export interface CompareResult {
 /** 相似往届项目。 */
 export interface StrategyProject {
   project_id: string;
+  citation_index: number;
   name: string;
   year: number | null;
   track: string | null;
@@ -506,6 +517,8 @@ export interface StrategyProject {
 /** 可复用代码或资料片段。 */
 export interface StrategyReuse {
   project: string;
+  project_id: string;
+  citation_index: number;
   path: string;
   doc_type: string;
   symbol: string | null;
@@ -518,6 +531,8 @@ export interface StrategyReuse {
 /** 历史踩坑点。 */
 export interface StrategyPitfall {
   title: string;
+  project_id: string;
+  citation_index: number;
   detail: string;
   source: string | null;
 }
@@ -531,9 +546,10 @@ export interface StrategyChecklistGroup {
 /** 《备赛开局清单》完整结构。 */
 export interface StrategyPlan {
   problem_summary: string;
+  warnings: string[];
   similar_projects: StrategyProject[];
   reusable: StrategyReuse[];
   pitfalls: StrategyPitfall[];
   checklist: StrategyChecklistGroup[];
-  citations: Citation[];
+  citations: ProjectCitation[];
 }

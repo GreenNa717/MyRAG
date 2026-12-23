@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -18,6 +19,7 @@ from app.services.file_links import related_files
 from app.services.file_versions import latest_version, source_scope, version_group
 from app.services.ingest import enqueue_project_ingest
 from app.services.permissions import allowed_source_ids
+from app.services.project_evidence import comparable_project
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -70,12 +72,18 @@ async def list_projects(
     track: str | None = None,
     project_status: str | None = Query(default=None, alias="status"),
     q: str | None = None,
-    limit: int = Query(default=100, le=500),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    comparable: bool = False,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
     """项目卡片列表，支持年份 / 赛道 / 状态 / 关键词筛选。"""
-    stmt = select(Project).order_by(Project.year.desc().nullslast(), Project.created_at.desc())
+    # 同一批次的项目可能有相同时间戳，用主键固定分页顺序。
+    stmt = select(Project).order_by(Project.year.desc().nullslast(), Project.created_at.desc(), Project.id)
+    allowed = await allowed_source_ids(session, user)
+    if comparable:
+        stmt = stmt.where(comparable_project(allowed))
     if year is not None:
         stmt = stmt.where(Project.year == year)
     if track:
@@ -84,12 +92,11 @@ async def list_projects(
         stmt = stmt.where(Project.status == project_status)
     if q:
         stmt = stmt.where(Project.name.ilike(f"%{q}%"))
-    projects = (await session.execute(stmt.limit(limit))).scalars().all()
+    projects = (await session.execute(stmt.offset(offset).limit(limit))).scalars().all()
 
     # 一次聚合所有项目的文件数，避免逐行查询
     counts: dict[uuid.UUID, int] = {}
     if projects:
-        allowed = await allowed_source_ids(session, user)
         rows = (
             await session.execute(
                 select(FileAsset.project_id, func.count(FileAsset.id))

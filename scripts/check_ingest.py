@@ -31,7 +31,7 @@ def pg(tool: str, *args: object) -> None:
                    stderr=subprocess.DEVNULL if tool == "pg_ctl" else None, stdin=subprocess.DEVNULL)
 
 
-def run(suite: Callable[[Path, int], Awaitable[None]] | None = None) -> None:
+def run(suite: Callable[[Path, int], Awaitable[None]] | None = None, *, live_models: bool = False) -> None:
     """先固定隔离地址，再导入应用，避免复用开发库的连接池和文件目录。"""
     with tempfile.TemporaryDirectory(prefix="myrag_check_") as tmp:
         root = Path(tmp)
@@ -42,12 +42,16 @@ def run(suite: Callable[[Path, int], Awaitable[None]] | None = None) -> None:
         os.environ.update(
             DATABASE_URL=f"postgresql+asyncpg://fixture@127.0.0.1:{port}/postgres",
             NAS_ROOT=str(root / "data"), UPLOAD_ROOT=str(root / "uploads"), TEMP_ROOT=str(root / "tmp"),
-            PGCLIENTENCODING="UTF8", VECTOR_BACKEND="fallback", AI_PROVIDER="mock",
-            AI_EMBED_PROVIDER="mock", AI_EMBED_MODEL="fixture", AI_EMBED_DIM="64",
-            AI_CHAT_PROVIDER="mock", AI_RERANK_PROVIDER="mock", AI_FALLBACK_TO_MOCK="true",
+            PGCLIENTENCODING="UTF8", VECTOR_BACKEND="fallback", AI_RERANK_PROVIDER="mock",
             INDEX_WORKER_ENABLED="false", INDEX_PAGE_BATCH="1", INDEX_JOB_MAX_ATTEMPTS="2",
             INDEX_UNITS_PER_CLAIM="1", INDEX_MAX_UNITS_PER_FILE="0", UPLOAD_CHUNK_SIZE="8",
         )
+        # 日常回归始终离线。只有评测脚本的显式 --live 才读取对话和向量模型配置。
+        if live_models:
+            os.environ['AI_FALLBACK_TO_MOCK'] = 'false'
+        else:
+            os.environ.update(AI_PROVIDER="mock", AI_EMBED_PROVIDER="mock", AI_EMBED_MODEL="fixture",
+                              AI_EMBED_DIM="64", AI_CHAT_PROVIDER="mock", AI_FALLBACK_TO_MOCK="true")
         pg("initdb", "-D", db, "-U", "fixture", "--locale=C", "-E", "UTF8", "--no-sync")
         pg("pg_ctl", "-D", db, "-o", f"-p {port} -h 127.0.0.1 -F", "-w", "-l", root / "db.log", "start")
         try:

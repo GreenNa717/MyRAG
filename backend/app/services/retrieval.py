@@ -115,6 +115,7 @@ class RetrievalHit:
 def _apply_filters(stmt: Select, filters: SearchFilters) -> Select:
     """把结构化条件拼到查询上。项目状态与软删除在这里统一把关。"""
     stmt = stmt.where(
+        FileAsset.project_id == DocumentChunk.project_id,
         latest_version(ready=True),
         Project.status.in_(SEARCHABLE_PROJECT_STATUS),
     )
@@ -325,7 +326,8 @@ def rrf_fuse(pools: list[list[RetrievalHit]], weights: list[float]) -> list[Retr
 
 
 async def hybrid_retrieve(
-    session: AsyncSession, query: str, filters: SearchFilters | None = None, *, focus: str | None = None
+    session: AsyncSession, query: str, filters: SearchFilters | None = None, *, focus: str | None = None,
+    limit: int | None = None, min_score: float | None = None, require_vector: bool = False,
 ) -> list[RetrievalHit]:
     """完整检索流程，返回已过滤低分噪音、可直接用于拼 Prompt 的命中列表。"""
     filters = filters or SearchFilters()
@@ -335,6 +337,8 @@ async def hybrid_retrieve(
     # 追问时向量使用补全了主题的问题，关键词和精排聚焦本轮新增条件。
     keyword_hits = await keyword_search(session, focus or query, filters, settings.retrieval_top_k_keyword)
     vector_hits = await vector_search(session, query, filters, settings.retrieval_top_k_vector)
+    if require_vector and not vector_hits:
+        raise RuntimeError("查询向量没有返回候选，无法验证向量通道")
 
     fused = rrf_fuse(
         [vector_hits, keyword_hits],
@@ -351,7 +355,8 @@ async def hybrid_retrieve(
         score = rerank_scores[i] if i < len(rerank_scores) else 0.0
         hit.score = min(1.0, score) if math.isfinite(score) else 0.0
 
-    kept = [h for h in candidates if h.score > 0 and h.score >= settings.retrieval_rerank_min_score]
+    threshold = settings.retrieval_rerank_min_score if min_score is None else min_score
+    kept = [h for h in candidates if h.score > 0 and h.score >= threshold]
     kept.sort(key=lambda h: h.score, reverse=True)
     # 历史副本可能由不同版本的切分器生成。按文件选代表，保留该文件的多个不同片段。
     representatives: dict[tuple[str | None, str], str] = {}
@@ -360,7 +365,7 @@ async def hybrid_retrieve(
         key = (hit.source_id, hit.file_hash or hit.file_id)
         if representatives.setdefault(key, hit.file_id) == hit.file_id:
             unique.append(hit)
-    return unique[: settings.retrieval_final_top_n]
+    return unique[: settings.retrieval_final_top_n if limit is None else limit]
 
 
 def _escape_like(token: str) -> str:

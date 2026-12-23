@@ -1,453 +1,289 @@
-"""备赛军师：根据新赛题生成《备赛开局清单》。
-
-输入是一段赛题文字（粘贴或上传文件解析后的正文），输出固定包含四块：
-  1. 最相似往届项目（含理由）
-  2. 可复用代码 / 报告片段（含引用角标）
-  3. 往年避坑指南（数据检查 + 历史报告里的原话）
-  4. 分阶段的行动清单
-
-检索直接复用 `retrieval.hybrid_retrieve`，因此和问答页看到的是同一批资料；
-检索完全没命中时退回到「最近归档项目」，保证清单永远有内容可看。
-所有结论都是确定性的规则生成，不依赖模型，mock 阶段也能演示。
-"""
+"""按赛题筛选已有资料。项目推荐、源码和历史风险均保留逐条可复查的原句。"""
 
 from __future__ import annotations
 
 import re
+from collections import Counter, defaultdict
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import DocumentChunk, FileAsset, Project
-from app.services.file_versions import latest_version, source_scope
+from app.core.lexical import match_word, normalize, terms
+from app.models.entities import Project
+from app.services.project_evidence import (
+    citation,
+    code_excerpt,
+    comparable_project,
+    passages,
+    project_samples,
+)
 from app.services.retrieval import RetrievalHit, SearchFilters, hybrid_retrieve
 
-# 推荐的项目数量上限
 MAX_SIMILAR_PROJECTS = 3
-# 可复用片段上限
 MAX_REUSABLE_ITEMS = 6
-# 避坑条目上限
 MAX_PITFALLS = 5
+# 时间、交付格式和通用动词保留在清单中，不用于证明技术相似性。
+_BOILERPLATE = re.compile(
+    r"比赛|竞赛|省赛|国赛|赛题|题目|请设计|设计|请实现|实现|根据|基于|请使用|提出|采用|使用|利用|给定|"
+    r"要求|需要|完成|构建|开发|输入|输出|给出|提交|完整|技术报告|报告|源码|代码|答辩|文档|评分|数据集|"
+    r"数据|系统|平台|算法|方案|模型|优化|进行|支持|提供|包括|格式|结果|以下|任务是|解决|并对|并用|并|用于"
+)
+_GENERIC = {
+    "时间",
+    "单位",
+    "分析",
+    "运行",
+    "训练",
+    "测试",
+    "误差",
+    "问题",
+    "任务",
+    "说明",
+    "处理",
+    "计算",
+    "展示",
+    "性能",
+    "准确率",
+    "速度",
+    "耗时",
+    "目标",
+    "控制",
+    "达到",
+    "最高",
+    "不得",
+    "不超过",
+    "ppt",
+    "pptx",
+    "pdf",
+    "docx",
+    "zip",
+    "txt",
+    "ms",
+    "python",
+    "java",
+    "cpp",
+    "from",
+    "with",
+    "for",
+}
+_REQUIREMENT = re.compile(
+    r"至少|至多|不低于|不高于|不得|不超过|小于|大于|低于|高于|必须|禁止|评分|分值|满分|\d+\s*%"
+)
+_DELIVERY = re.compile(r"提交|交付|答辩|演示|附件|格式")
 
-# 报告里出现这些词，认为这一句可能在讲问题或风险
-PITFALL_RE = re.compile(r"注意|问题|失败|坑|教训|不足|改进|风险|缺陷|误差|局限", re.IGNORECASE)
-# 中文句子切分（够用即可，不追求完整分词）
-_SENTENCE_RE = re.compile(r"[^。；;\n]+[。；;]?")
 
-
-def _body_of(hit: RetrievalHit) -> str:
-    """去掉上下文头，只留片段正文。"""
-    return hit.content.split("-" * 40, 1)[-1].strip()
-
-
-async def _profile_projects(session: AsyncSession, project_ids: list[str], source_ids: list[str] | None) -> dict[str, dict]:
-    """批量取项目的资料构成，用于生成理由与避坑条目。
-
-    返回 {project_id: {files, by_type, failed, chunks, code_files}}。
-    """
-    if not project_ids:
-        return {}
-
-    file_rows = (
-        await session.execute(
-            select(FileAsset.project_id, FileAsset.doc_type, func.count(FileAsset.id))
-            .where(FileAsset.project_id.in_(project_ids), latest_version(), source_scope(source_ids))
-            .group_by(FileAsset.project_id, FileAsset.doc_type)
+def _topics(text: str) -> tuple[str, ...]:
+    """从全文挑选技术词。保留标识符和靠后的要求，避免长题面前言占满检索词数。"""
+    tokens = terms(_BOILERPLATE.sub(" ", text), limit=len(text))
+    words = [w for w in tokens if w not in _GENERIC and not w[0].isdigit()]
+    if len(words) > 20:
+        # 高频术语优先，再均匀取样。只统计一次正文，防止超长输入逐词全表扫描。
+        count = Counter(
+            re.findall(r"[a-z_][a-z0-9_]*|[\u3400-\u9fff]+", normalize(_BOILERPLATE.sub(" ", text)))
         )
-    ).all()
-    failed_rows = (
-        await session.execute(
-            select(FileAsset.project_id, func.count(FileAsset.id))
-            .where(
-                FileAsset.project_id.in_(project_ids),
-                latest_version(), source_scope(source_ids),
-                FileAsset.index_status == "FAILED",
+        important = sorted(words, key=lambda w: (count[w], w.isascii(), len(w)), reverse=True)[:10]
+        words = list(dict.fromkeys(important + [words[round(i * (len(words) - 1) / 9)] for i in range(10)]))
+    return tuple(words)
+
+
+def _matched(words: tuple[str, ...], text: str) -> tuple[str, ...]:
+    """只接受正文中的完整技术词或连续中文短语，不把路径和项目名当证据。"""
+    body = normalize(text)
+    matches = []
+    for word in words:
+        if match_word(word, body) == 1 and (word.isascii() or word in body or len(word) <= 5):
+            matches.append(word)
+        elif not word.isascii() and len(word) > 3:
+            # 中文没有空格时从长到短找实际重合片段，至少连续三字。
+            fragment = next(
+                (
+                    word[i : i + n]
+                    for n in range(min(8, len(word) - 1), 2, -1)
+                    for i in range(len(word) - n + 1)
+                    if word[i : i + n] in body and word[i : i + n] not in _GENERIC
+                ),
+                None,
             )
-            .group_by(FileAsset.project_id)
-        )
-    ).all()
-    chunk_rows = (
-        await session.execute(
-            select(DocumentChunk.project_id, func.count(DocumentChunk.id))
-            .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(DocumentChunk.project_id.in_(project_ids), latest_version(ready=True), source_scope(source_ids))
-            .group_by(DocumentChunk.project_id)
-        )
-    ).all()
-
-    profiles: dict[str, dict] = {
-        pid: {"files": 0, "by_type": {}, "failed": 0, "chunks": 0} for pid in project_ids
-    }
-    for pid, doc_type, count in file_rows:
-        key = str(pid)
-        if key in profiles:
-            profiles[key]["by_type"][doc_type] = count
-            profiles[key]["files"] += count
-    for pid, count in failed_rows:
-        key = str(pid)
-        if key in profiles:
-            profiles[key]["failed"] = count
-    for pid, count in chunk_rows:
-        key = str(pid)
-        if key in profiles:
-            profiles[key]["chunks"] = count
-    return profiles
+            if fragment:
+                matches.append(fragment)
+    return tuple(dict.fromkeys(matches))
 
 
-def _similar_from_hits(hits: list[RetrievalHit], projects: dict[str, Project]) -> list[dict]:
-    """把命中按项目聚合，按最高分排序。"""
-    best: dict[str, dict] = {}
+def _best_excerpt(hit: RetrievalHit, words: tuple[str, ...]) -> str:
+    """定位到真实匹配的行或句子，长段只保留命中附近的连续上下文。"""
+    if hit.doc_type == "code":
+        return code_excerpt(hit, words)
+    sentence = max(passages(hit), key=lambda s: len(_matched(words, s)), default="")
+    if len(sentence) <= 200:
+        return sentence
+    body = normalize(sentence)
+    first = min((body.index(w) for w in words if w in body), default=0)
+    return sentence[max(first - 50, 0) : max(first - 50, 0) + 200]
+
+
+async def _ranked_hits(session: AsyncSession, words: tuple[str, ...], allowed: list[str] | None):
+    """一次混合检索后按项目聚合。长赛题的要求可能由不同文档覆盖，逐段重新核对技术词。"""
+    if not words or allowed == []:
+        return []
+    filters = SearchFilters(source_ids=allowed)
+    hits = await hybrid_retrieve(session, " ".join(words), filters, limit=30, min_score=0)
+    groups = defaultdict(list)
     for hit in hits:
-        item = best.get(hit.project_id)
-        if item is None:
-            best[hit.project_id] = {
-                "project_id": hit.project_id,
-                "name": hit.project_name,
-                "score": hit.score,
-                "paths": [hit.relative_path],
-                "symbols": [hit.symbol_name] if hit.symbol_name else [],
-            }
-        else:
-            item["score"] = max(item["score"], hit.score)
-            if hit.relative_path not in item["paths"]:
-                item["paths"].append(hit.relative_path)
-            if hit.symbol_name and hit.symbol_name not in item["symbols"]:
-                item["symbols"].append(hit.symbol_name)
+        matched = _matched(words, hit.body)
+        if not matched:
+            continue
+        quote = _best_excerpt(hit, matched)
+        actual = _matched(words, quote)
+        if not actual:
+            continue
+        # 单个宽泛短词不足以支撑整份长赛题。强标识符和多项一致的原句优先。
+        if len(actual) == 1 and len(actual[0]) == 2 and len(words) > 2:
+            continue
+        weight = sum(min(len(t), 6) for t in actual)
+        groups[hit.project_id].append((weight, hit, quote, actual))
+    for items in groups.values():
+        items.sort(key=lambda row: (-row[0], -row[1].score, row[1].relative_path, row[1].start_line or 0))
 
-    ranked = sorted(best.values(), key=lambda item: item["score"], reverse=True)
-    result: list[dict] = []
-    for item in ranked[:MAX_SIMILAR_PROJECTS]:
-        project = projects.get(item["project_id"])
-        reasons = [f"命中 {len(item['paths'])} 份文件"]
-        if item["symbols"]:
-            reasons.append(f"相关代码/章节：{'、'.join(item['symbols'][:3])}")
-        if project and project.tags:
-            reasons.append(f"技术标签：{'、'.join(list(project.tags)[:3])}")
-        result.append(
-            {
-                "project_id": item["project_id"],
-                "name": item["name"],
-                "year": project.year if project else None,
-                "track": project.track if project else None,
-                "score": round(item["score"], 3),
-                "reason": "；".join(reasons),
-            }
-        )
-    return result
+    def rank(pid):
+        items = groups[pid]
+        coverage = len({word for _, _, _, matches in items for word in matches})
+        return -coverage, -items[0][0], -items[0][1].score, pid
+
+    return [(pid, groups[pid]) for pid in sorted(groups, key=rank)[:MAX_SIMILAR_PROJECTS]]
 
 
-async def _fallback_projects(session: AsyncSession) -> list[dict]:
-    """检索完全没命中时的兜底：按年份/创建时间取最近的几个可检索项目。"""
-    rows = (
-        await session.execute(
-            select(Project)
-            .where(Project.status.in_(("draft", "archived")))
-            .order_by(Project.year.desc().nullslast(), Project.created_at.desc())
-            .limit(MAX_SIMILAR_PROJECTS)
-        )
-    ).scalars().all()
-
+def _checklist(text: str, similar: list[dict], assets: list[dict], risks: list[dict]) -> list[dict]:
+    """分开列出题面硬约束、历史参考和建议动作，避免把往年参数误作本届要求。"""
+    sentences = list(dict.fromkeys(s.strip() for s in re.split(r"[\n。；;]", text) if s.strip()))
+    criteria = [s for s in sentences if _REQUIREMENT.search(s) and len(s) <= 260][:5]
+    delivery = [s for s in sentences if _DELIVERY.search(s) and len(s) <= 260][:4]
+    reuse = [
+        f"验证 {item['path']} 的 {item['symbol'] or item['line_range'] or '代码片段'} 能否处理本题样例。"
+        for item in assets
+        if item["doc_type"] == "code"
+    ][:3]
+    plan = [f"对照《{item['name']}》的原文，核对适用条件与本题的区别。" for item in similar[:2]]
     return [
         {
-            "project_id": str(project.id),
-            "name": project.name,
-            "year": project.year,
-            "track": project.track,
-            "score": 0.0,
-            "reason": "本次赛题没有命中已有资料，先按最近整理的同类项目推荐，仅供参考。",
-        }
-        for project in rows
+            "title": "核对题面与评分条件",
+            "items": criteria or ["从题面确认输入、输出和验收指标，补齐未写明的约束。"],
+        },
+        {"title": "选择技术路线", "items": plan + ["先用一组样例跑通输入到输出，记录耗时和结果作为基线。"]},
+        {"title": "验证可复用部分", "items": reuse or ["尚无匹配源码。先定义接口，用最小样例验证实现。"]},
+        {
+            "title": "安排联调和复盘",
+            "items": ["明确数据、实现、测试和答辩分工，预留一次完整演练。"]
+            + [f"为往年记录设计回归样例“{r['detail']}”" for r in risks[:2]],
+        },
+        {"title": "交付前复核", "items": delivery + ["按本届要求核对文件格式、命名、运行步骤和截止时间。"]},
     ]
-
-
-def _reusable_from_hits(hits: list[RetrievalHit]) -> list[dict]:
-    """优先给代码片段，其次给报告/赛题片段。"""
-    ordered = sorted(
-        hits,
-        key=lambda hit: (0 if hit.doc_type == "code" else 1, -hit.score),
-    )
-    result: list[dict] = []
-    for hit in ordered[:MAX_REUSABLE_ITEMS]:
-        body = _body_of(hit)
-        result.append(
-            {
-                "project": hit.project_name,
-                "path": hit.relative_path,
-                "doc_type": hit.doc_type,
-                "symbol": hit.symbol_name,
-                "line_range": (
-                    f"L{hit.start_line}-L{hit.end_line}"
-                    if hit.start_line and hit.end_line
-                    else (f"第{hit.page_num}页" if hit.page_num else None)
-                ),
-                "chunk_id": hit.chunk_id,
-                "snippet": body[:180] + ("…" if len(body) > 180 else ""),
-                "score": round(hit.score, 3),
-            }
-        )
-    return result
-
-
-async def _reusable_fallback(
-    session: AsyncSession, project_ids: list[str], source_ids: list[str] | None
-) -> list[dict]:
-    """没有命中时，直接从推荐项目里挑几段代码，保证清单不空。"""
-    if not project_ids:
-        return []
-    rows = (
-        await session.execute(
-            select(DocumentChunk, Project.name, FileAsset.relative_path)
-            .join(Project, Project.id == DocumentChunk.project_id)
-            .join(FileAsset, FileAsset.id == DocumentChunk.file_id)
-            .where(
-                DocumentChunk.project_id.in_(project_ids),
-                DocumentChunk.doc_type == "code",
-                latest_version(ready=True), source_scope(source_ids),
-            )
-            .order_by(DocumentChunk.project_id, DocumentChunk.chunk_index)
-            .limit(MAX_REUSABLE_ITEMS)
-        )
-    ).all()
-
-    result: list[dict] = []
-    for chunk, project_name, relative_path in rows:
-        body = chunk.content.split("-" * 40, 1)[-1].strip()
-        result.append(
-            {
-                "project": project_name,
-                "path": relative_path,
-                "doc_type": "code",
-                "symbol": chunk.symbol_name,
-                "line_range": (
-                    f"L{chunk.start_line}-L{chunk.end_line}"
-                    if chunk.start_line and chunk.end_line
-                    else None
-                ),
-                "chunk_id": str(chunk.id),
-                "snippet": body[:180] + ("…" if len(body) > 180 else ""),
-                "score": 0.0,
-            }
-        )
-    return result
-
-
-def _pitfalls_from_hits(hits: list[RetrievalHit]) -> list[dict]:
-    """从命中的报告/文档里抽一句「像在讲坑」的原话。"""
-    result: list[dict] = []
-    for hit in hits:
-        if hit.doc_type == "code":
-            continue
-        for sentence in _SENTENCE_RE.findall(_body_of(hit)):
-            text = sentence.strip()
-            if 10 <= len(text) <= 120 and PITFALL_RE.search(text):
-                result.append(
-                    {
-                        "title": hit.symbol_name or hit.file_name,
-                        "detail": text,
-                        "source": f"{hit.project_name} · {hit.relative_path}",
-                    }
-                )
-                break  # 每条命中只取一句，避免清单被同一份报告刷屏
-        if len(result) >= MAX_PITFALLS:
-            break
-    return result
-
-
-def _pitfalls_from_data(
-    similar: list[dict], profiles: dict[str, dict]
-) -> list[dict]:
-    """用资料现状反推可能踩的坑：缺报告、索引失败、无分块等。"""
-    result: list[dict] = []
-    for item in similar:
-        profile = profiles.get(item["project_id"])
-        if not profile:
-            continue
-        name = item["name"]
-
-        if profile["failed"]:
-            result.append(
-                {
-                    "title": f"{name} 有 {profile['failed']} 个文件索引失败",
-                    "detail": "说明当年资料存在加密 PDF、旧版 Office 或损坏文件；复用前先确认原件能打开。",
-                    "source": name,
-                }
-            )
-        if profile["by_type"].get("report", 0) == 0:
-            result.append(
-                {
-                    "title": f"{name} 没有技术报告",
-                    "detail": "设计思路只能从代码反推，答辩前需要自己补写方案说明，别照抄代码却讲不清原理。",
-                    "source": name,
-                }
-            )
-        if profile["by_type"].get("rule", 0) == 0:
-            result.append(
-                {
-                    "title": f"{name} 没有入库赛题原件",
-                    "detail": "缺少原始题面，容易把当年方案套到不一样的评分点上；建议先补一份赛题说明。",
-                    "source": name,
-                }
-            )
-        if profile["chunks"] == 0 and profile["files"] > 0:
-            result.append(
-                {
-                    "title": f"{name} 有文件但没有检索分块",
-                    "detail": "文件可能还在待审或解析阶段，问答引用不到；先在项目详情里重跑索引。",
-                    "source": name,
-                }
-            )
-    return result
-
-
-def _dedupe_pitfalls(items: list[dict]) -> list[dict]:
-    """按 title 去重并截断，保证清单不重复。"""
-    seen: set[str] = set()
-    result: list[dict] = []
-    for item in items:
-        key = item["title"]
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(item)
-        if len(result) >= MAX_PITFALLS:
-            break
-    return result
-
-
-def _build_checklist(
-    problem_text: str,
-    similar: list[dict],
-    reusable: list[dict],
-    pitfalls: list[dict],
-) -> list[dict]:
-    """生成分阶段行动清单。
-
-    清单只依赖前面三段的结构化结论，因此新增推荐逻辑时这里会自动变丰富。
-    """
-    code_items = [item for item in reusable if item["doc_type"] == "code"]
-    doc_items = [item for item in reusable if item["doc_type"] != "code"]
-
-    # ① 赛题拆解
-    understand = [
-        "把赛题拆成「输入 / 输出 / 评分点」三列，先写清哪些是硬性指标。",
-        f"赛题正文约 {len(problem_text)} 字，先通读两遍再决定技术路线，避免做到一半才发现方向不对。",
-    ]
-    if similar:
-        understand.append(
-            f"对照《{similar[0]['name']}》的当年做法，判断哪些指标可以沿用。"
-        )
-    if doc_items:
-        understand.append(f"先读 {len(doc_items)} 段历史赛题/报告片段，确认评分口径。")
-
-    # ② 可复用资产
-    reuse_items: list[str] = []
-    if code_items:
-        reuse_items.append(
-            f"直接复用 {len(code_items)} 段代码："
-            + "、".join(f"{item['path']}" for item in code_items[:3])
-        )
-    for item in code_items[:3]:
-        reuse_items.append(
-            f"{item['project']} · {item['path']}"
-            + (f"（{item['symbol']}）" if item["symbol"] else "")
-            + " 可作为起点改写。"
-        )
-    if not reuse_items:
-        reuse_items.append("暂无高置信度可复用代码，建议从零搭骨架，边写边补文档。")
-
-    # ③ 技术方案
-    techniques: list[str] = []
-    for item in similar[:2]:
-        detail = f"参考《{item['name']}》"
-        if item["track"]:
-            detail += f"（{item['track']}）"
-        techniques.append(detail + f" 的整体架构，命中依据：{item['reason']}。")
-    techniques.append("先跑通最小闭环（读数据 → 出结果 → 可演示），再补优化，别一开始就追求满分方案。")
-
-    # ④ 分工与节奏
-    plan = [
-        "第 1 步：搭环境与目录结构，明确谁负责数据、算法、界面、文档。",
-        "第 2 步：复用历史模块跑通主干，每天留出固定时间做联调。",
-        "第 3 步：留出至少一轮完整演练，按评分点逐条自查。",
-    ]
-
-    # ⑤ 交付物与避坑
-    delivery = [f"必查：{item['title']}。" for item in pitfalls[:3]]
-    delivery.append("交付物至少包含：可运行代码、技术报告、答辩 PPT、赛题原件存档。")
-    delivery.append("代码提交前跑一遍项目自身的测试，避免演示现场因环境问题翻车。")
-
-    return [
-        {"title": "① 赛题理解", "items": understand},
-        {"title": "② 可复用资产", "items": reuse_items},
-        {"title": "③ 技术方案", "items": techniques},
-        {"title": "④ 分工与节奏", "items": plan},
-        {"title": "⑤ 交付物与避坑", "items": delivery},
-    ]
-
-
-def summarize_problem(problem_text: str) -> str:
-    """把赛题正文压成一句摘要，用于页面顶部展示。"""
-    collapsed = re.sub(r"\s+", " ", problem_text).strip()
-    return collapsed[:120] + ("…" if len(collapsed) > 120 else "")
 
 
 async def build_strategy_plan(
     session: AsyncSession, problem_text: str, *, source_ids: list[str] | None = None
 ) -> dict:
-    """生成《备赛开局清单》。这是本模块唯一对外入口。
-
-    source_ids 为当前用户可见的数据源；None 表示不限制（管理员）。
-    """
+    """没有匹配时仅返回题面清单。实际显示的每条历史摘录按首次出现顺序分配角标。"""
     text = problem_text.strip()
-
-    # 1) 混合检索，尽量从真实资料里找依据
-    hits = await hybrid_retrieve(session, text, SearchFilters(source_ids=source_ids))
-
-    # 2) 相似项目
-    project_ids = [hit.project_id for hit in hits]
-    projects: dict[str, Project] = {}
-    if project_ids:
-        rows = (
-            await session.execute(select(Project).where(Project.id.in_(set(project_ids))))
-        ).scalars().all()
-        projects = {str(project.id): project for project in rows}
-
-    similar = _similar_from_hits(hits, projects) if hits else []
-    if not similar:
-        similar = await _fallback_projects(session)
-
-    # 3) 可复用片段
-    reusable = _reusable_from_hits(hits) if hits else []
-    if not reusable:
-        reusable = await _reusable_fallback(
-            session, [item["project_id"] for item in similar], source_ids
+    groups = await _ranked_hits(session, _topics(text), source_ids)
+    ids = [pid for pid, _ in groups]
+    projects = {}
+    if ids:
+        rows = await session.scalars(
+            select(Project).where(Project.id.in_(ids), comparable_project(source_ids))
         )
+        projects = {str(p.id): p for p in rows}
+    matched_files = {
+        hit.file_id
+        for pid, matches in groups
+        if pid in projects
+        for _, hit, _, _ in matches
+        if hit.doc_type != "code"
+    }
+    samples = await project_samples(session, list(projects), source_ids, risk_file_ids=matched_files)
+    similar, assets, risks = [], [], []
+    refs: dict[tuple[str, str], dict] = {}
 
-    # 4) 避坑指南：资料现状 + 报告原话
-    profiles = await _profile_projects(session, [item["project_id"] for item in similar], source_ids)
-    pitfalls = _dedupe_pitfalls(
-        _pitfalls_from_data(similar, profiles) + _pitfalls_from_hits(hits)
-    )
-    if not pitfalls:
-        pitfalls = [
+    def reference(hit: RetrievalHit, quote: str) -> dict:
+        key = (hit.chunk_id, quote)
+        if key not in refs:
+            refs[key] = citation(hit, quote, len(refs) + 1)
+        return refs[key]
+
+    for pid, matches in groups:
+        project = projects.get(pid)
+        if project is None:
+            continue
+        _, best, excerpt, matched = matches[0]
+        ref = reference(best, excerpt)
+        only_code = all(hit.doc_type == "code" for _, hit, _, _ in matches)
+        similar.append(
             {
-                "title": "历史资料不足以给出具体避坑点",
-                "detail": "建议先投递近两届的报告与赛题原件，军师才能按真实案例给建议。",
-                "source": None,
+                "project_id": pid,
+                "name": project.name,
+                "year": project.year,
+                "track": project.track,
+                "score": round(best.score, 3),
+                "reason": ("仅源码命中" if only_code else "原文涉及") + "、".join(matched[:4]),
+                "citation_index": ref["index"],
             }
-        ]
+        )
+        # 项目复盘通常位于单独小节，优先选中命中文档的风险，标明真实出处。
+        for hit, quote in samples[pid]["risk"]:
+            if any(item["detail"] == quote for item in risks):
+                continue
+            if len(risks) >= MAX_PITFALLS or sum(item["project_id"] == pid for item in risks) >= 3:
+                break
+            ref = reference(hit, quote)
+            risks.append(
+                {
+                    "title": hit.section_path or hit.file_name,
+                    "detail": quote,
+                    "project_id": pid,
+                    "source": f"{project.name} · {hit.file_name}",
+                    "citation_index": ref["index"],
+                }
+            )
 
-    # 5) 行动清单
-    checklist = _build_checklist(text, similar, reusable, pitfalls)
-
-    # 6) 引用角标：与问答页共用同一套结构
-    citations = [hit.to_citation(index) for index, hit in enumerate(hits, start=1)]
-
+    # 只在入选项目中取候选，先按源码、再按不同项目轮流展示，避免一个项目挤满列表。
+    pool = [
+        (hit.doc_type != "code", not hit.symbol_name, rank, order, hit, quote)
+        for order, (pid, matches) in enumerate(groups)
+        if pid in projects
+        for rank, (_, hit, quote, _) in enumerate(matches)
+    ]
+    seen = set()
+    for _, _, _, _, hit, quote in sorted(pool):
+        key = (hit.file_hash or hit.file_id, hit.symbol_name if hit.doc_type == "code" else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        ref = reference(hit, quote)
+        location = ref["line_range"] or (
+            f"第 {ref['page_start'] or ref['page_num']} 页" if ref["page_start"] or ref["page_num"] else None
+        )
+        assets.append(
+            {
+                "project": hit.project_name,
+                "project_id": hit.project_id,
+                "path": hit.relative_path,
+                "doc_type": hit.doc_type,
+                "symbol": hit.symbol_name,
+                "line_range": location,
+                "chunk_id": hit.chunk_id,
+                "snippet": quote,
+                "score": ref["score"],
+                "citation_index": ref["index"],
+            }
+        )
+        if len(assets) == MAX_REUSABLE_ITEMS:
+            break
+    summary = re.sub(r"\s+", " ", text)
     return {
-        "problem_summary": summarize_problem(text),
+        "problem_summary": summary[:160] + ("…" if len(summary) > 160 else ""),
+        "warnings": [],
         "similar_projects": similar,
-        "reusable": reusable,
-        "pitfalls": pitfalls,
-        "checklist": checklist,
-        "citations": citations,
+        "reusable": assets,
+        "pitfalls": risks,
+        "checklist": _checklist(text, similar, assets, risks),
+        "citations": list(refs.values()),
     }

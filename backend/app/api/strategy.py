@@ -1,38 +1,76 @@
-"""备赛军师接口。
-
-两个入口共用同一套生成逻辑（`services.strategy.build_strategy_plan`）：
-  * POST /api/strategy/plan        —— 粘贴赛题文字
-  * POST /api/strategy/plan/file   —— 直接传赛题文件（PDF / Word / PPT / 纯文本）
-
-文件入口只做「解析出正文」，不生成审核单、不落库，属于纯只读分析。
-"""
+"""赛题分析只读取输入，不登记文件或写入索引。"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from pydantic import BaseModel, Field
+import asyncio
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.db import get_session
 from app.models.entities import User
-from app.services.classify import decode_text
-from app.services.parsers import DocumentParseError, parse_document
+from app.services.parsers import DocumentParseError, LEGACY_OFFICE_EXTS, iter_units
 from app.services.permissions import allowed_source_ids
 from app.services.strategy import build_strategy_plan
 
 router = APIRouter(prefix="/api/strategy", tags=["strategy"])
-
-# 赛题正文长度上限，防止误贴整本手册
 MAX_PROBLEM_CHARS = 20000
-# 上传解析后截断长度，避免超长赛题把清单算爆
 MAX_FILE_BYTES = 20 * 1024 * 1024
+FORMATS = {".pdf", ".docx", ".pptx", ".md", ".txt"}
 
 
 class StrategyRequest(BaseModel):
-    """粘贴赛题文本的入参。"""
+    """先去除首尾空白，再按有效正文长度校验。"""
 
     problem_text: str = Field(min_length=10, max_length=MAX_PROBLEM_CHARS)
+
+    @field_validator("problem_text", mode="before")
+    @classmethod
+    def clean_problem(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+def _extract(name: str, raw: bytes) -> tuple[str, list[str]]:
+    """在工作线程逐页提取，显式告知跳过的页和截断范围，避免误以为分析了全文。"""
+    if Path(name).suffix.lower() in (".txt", ".md") and b"\x00" in raw:
+        raise DocumentParseError("文件不是可读的纯文本，请另存为 UTF-8 文件")
+    parts, warnings = [], []
+    length = skipped = 0
+    reason = ""
+    continued = False
+    for unit in iter_units(name, raw):
+        if unit.status in ("FAILED", "OCR_NEEDED"):
+            skipped += 1
+            reason = (
+                reason
+                or unit.error
+                or ("扫描页需要启用 OCR" if unit.status == "OCR_NEEDED" else "无法提取文字")
+            )
+            continue
+        # 文本解析器会切开超长单行。接续时保留分界处的空格，不额外插入换行或占用字数。
+        joiner = "\n" if parts and not continued else ""
+        text = unit.text if continued else unit.text.lstrip()
+        continued = bool(unit.text_cursor and unit.text_cursor.get("continued"))
+        if not continued:
+            text = text.rstrip()
+        if not text:
+            continue
+        remaining = MAX_PROBLEM_CHARS - length
+        part = joiner + text
+        parts.append(part[:remaining])
+        length += len(parts[-1])
+        if len(part) > remaining:
+            warnings.append(f"正文较长，只分析了前 {MAX_PROBLEM_CHARS} 字。请核对末尾要求。")
+            break
+    if skipped:
+        warnings.append(f"有 {skipped} 页未能提取，首个原因是{reason[:120]}。")
+    text = "".join(parts).strip()
+    if len(text) < 10:
+        raise DocumentParseError("未读到至少 10 字赛题正文。" + "".join(warnings))
+    return text, warnings
 
 
 @router.post("/plan")
@@ -41,40 +79,35 @@ async def create_plan(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """根据粘贴的赛题文字生成《备赛开局清单》。"""
-    allowed = await allowed_source_ids(session, user)
-    return await build_strategy_plan(session, body.problem_text, source_ids=allowed)
+    """根据粘贴的赛题生成清单。"""
+    return await build_strategy_plan(
+        session, body.problem_text, source_ids=await allowed_source_ids(session, user)
+    )
 
 
 @router.post("/plan/file")
 async def create_plan_from_file(
-    file: UploadFile = File(..., description="赛题文件：pdf / docx / pptx / md / txt"),
+    file: UploadFile = File(...),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """上传赛题文件生成清单。文件只在内存里解析，不写入磁盘。"""
-    raw = await file.read()
+    """限定格式和读取字节数，复用与粘贴一致的分析流程。"""
+    name = file.filename or ""
+    ext = Path(name).suffix.lower()
+    if ext not in FORMATS:
+        raise HTTPException(415, LEGACY_OFFICE_EXTS.get(ext, "仅支持 PDF、DOCX、PPTX、MD 和 TXT"))
+    if file.size is not None and file.size > MAX_FILE_BYTES:
+        raise HTTPException(413, "文件超过 20 MB 上限")
+    raw = await file.read(MAX_FILE_BYTES + 1)
     if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "文件是空的")
+        raise HTTPException(400, "文件是空的")
     if len(raw) > MAX_FILE_BYTES:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "文件超过 20MB 上限")
-
-    name = file.filename or "problem.txt"
+        raise HTTPException(413, "文件超过 20 MB 上限")
     try:
-        parsed = parse_document(name, raw)
+        text, warnings = await asyncio.to_thread(_extract, name, raw)
     except DocumentParseError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-
-    if parsed is None:
-        problem_text = decode_text(raw)
-    else:
-        problem_text = "\n\n".join(block.text for block in parsed)
-
-    problem_text = problem_text.strip()[:MAX_PROBLEM_CHARS]
-    if len(problem_text) < 10:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, "没能从文件里读到足够的赛题文字"
-        )
-
-    allowed = await allowed_source_ids(session, user)
-    return await build_strategy_plan(session, problem_text, source_ids=allowed)
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, "赛题解析失败，请检查格式、加密或损坏情况") from exc
+    plan = await build_strategy_plan(session, text, source_ids=await allowed_source_ids(session, user))
+    return {**plan, "warnings": warnings}

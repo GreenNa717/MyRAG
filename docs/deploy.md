@@ -241,6 +241,54 @@ docker compose exec -T backend python -m app.services.file_links
 
 **大文档续跑**。文本及超限源码从检查点恢复流位置、行号和章节，旧任务兼容顺序跳过。PDF 可按页读取，DOCX 按段落和表格行释放节点，恢复时仍需顺序解析前面的 XML。`INDEX_EMBED_BATCH` 同时约束超长单页产生的每批分块数。运行 `scripts/check_documents.py` 可在临时 PostgreSQL 集群验证，先设置 `PGBIN` 或将 PostgreSQL 工具加入 `PATH`。默认模拟识别，设置 `MYRAG_OCR_FONT` 为中文字体文件路径后使用真实 Tesseract。
 
+### 5.3 备赛军师、技术对比与模型评测
+
+#### 从赛题到开局清单
+
+在 `/strategy` 粘贴 10 到 20000 字有效正文，或上传不超过 20 MiB 的 PDF、DOCX、PPTX、MD、TXT。旧版 `.doc`、`.ppt` 需要先转换。上传仅用于本次解析，不登记文件、不创建审核单、不写入索引。文件正文超长时仅分析前 20000 字，界面会提示截断。扫描 PDF 依赖第 5.2 节的 OCR 配置，跳过的扫描页或解析失败页会显示数量和首个原因。请核对题末的评分条件和交付要求。
+
+粘贴使用 `POST /api/strategy/plan` 的 `problem_text` 字段，上传使用 `POST /api/strategy/plan/file` 的 `file` 表单字段。军师从当前账号可见的已发布原文中筛选最多 3 个项目、6 条可复用资料和 5 条风险记录。每条历史记录的 `citation_index` 对应 `citations` 中从 1 开始的编号。只有源码命中时会单独标明。未找到相关资料时，历史推荐和引用为空，仍会生成基于题面的行动建议。
+
+清单的勾选状态只保存在当前页面。切换题目或刷新前，可导出带 UTF-8 BOM 的 TXT，保留勾选状态、解析提示、原文和位置。命中至少两个项目时，可在新标签页打开对比，原清单保留在原标签页。
+
+#### 核对技术差异
+
+`GET /api/projects?comparable=true&limit=500&offset=0` 分页列出当前账号有可见文件的整理中或归档项目。`GET /api/compare?project_ids=a,b,c` 接收 2 到 3 个不同的项目 UUID，去重后按选择顺序排列。可见范围变化后请刷新列表。
+
+文件数和文件构成按每条版本链中最新批准的版本统计。技术方案、源码实现、效果和风险从当前 `READY` 版本抽取，每个维度展示一条代表性摘录，可点击文件名定位。缺少记录的列不参与差异判断。高亮表示已有记录的文字存在差异，测试条件不同时不宜据此给项目排名。规则抽取可能漏掉非典型表述，重要结论请回到原文核实。
+
+#### 在隔离库评测
+
+从仓库根目录运行。后端虚拟环境需装好项目依赖，`initdb`、`pg_ctl` 和 `psql` 需在 `PATH` 或 `PGBIN` 指向的目录内。脚本创建独立临时 PostgreSQL 实例，复制 `mock_nas`，依次执行扫描、审批、索引、问答事件流、原文预览、军师与项目对比，退出时回收临时库。保留仓库自带的示例文件和路径，标注用例依赖这些内容。
+
+```powershell
+& '.\backend\.venv\Scripts\python.exe' -B -X utf8 'scripts\evaluate.py'
+```
+
+默认离线模式固定使用模拟对话模型和 64 维模拟向量。真实模型模式读取进程环境或仓库根目录的 `.env`。将对话和向量模型分别配置为非 `mock` 供应商，例如 `openai-compatible`。Key 只放在本机未跟踪的配置文件或进程环境中，不写入代码、日志或评测报告。
+
+| 用途 | 供应商与地址 | 模型和凭据 | 额外配置 |
+| --- | --- | --- | --- |
+| 对话 | `AI_CHAT_PROVIDER`、`AI_CHAT_BASE_URL` | `AI_CHAT_MODEL`、`AI_CHAT_API_KEY` | 需支持流式回答 |
+| 向量 | `AI_EMBED_PROVIDER`、`AI_EMBED_BASE_URL` | `AI_EMBED_MODEL`、`AI_EMBED_API_KEY` | `AI_EMBED_DIM` 须与实际输出一致 |
+
+**只有确认资料可发送后再运行下条命令。** `--live` 会把 `mock_nas` 中的资料分块、评测问题和检索到的上下文发送给配置的模型服务，可能产生费用。请先确认该目录没有被替换成团队私有资料。评测进程会关闭模拟降级，问答检索的向量通道未返回候选时评测失败。两种模式都使用 `fallback` 向量存储和本地词面重排，未覆盖 pgvector、浏览器网络耗时及生产并发。
+
+```powershell
+& '.\backend\.venv\Scripts\python.exe' -B -X utf8 'scripts\evaluate.py' --live
+```
+
+| 输出 | 口径 |
+| --- | --- |
+| `coverage` | 当前向量档案的分块总数、已嵌入数、缺失数与覆盖率 |
+| `hits`、`top_k`、`mrr` | 在有依据的问题中，检查前 K 条候选是否包含标注路径和原文锚点。MRR 取首次命中名次倒数的平均值，未命中记 0 |
+| `answer_with_expected_source` | 同一条结论含标注要点，且其角标指向标注来源与原文锚点 |
+| `correct_refusals` | 无依据问题返回约定的拒答文本且引用为空 |
+| `verified_excerpts`、`citations` | 逐条通过预览核对摘录、路径、页码和行号范围，分别统计通过数和总数 |
+| `p95_ms` | 按 SSE `done` 事件的服务端本轮问答耗时计算第 95 百分位，包含检索和生成 |
+
+评测按标注要点检查 12 道有依据问题和 5 道无依据问题。遇到索引缺失、未通过的用例或引用不符会以非零状态退出。离线成绩只描述该样本的回归结果。仪表盘的「无引用率」沿用 API 字段 `no_answer_rate`，包括拒答和澄清，不能用来推算回答正确率。
+
 ---
 
 ## 6. 常见问题

@@ -6,7 +6,8 @@
 - **管** 在项目详情查看文件履历、历史原文和当前检索版本。新版索引失败时，上一份已就绪版本仍可检索。项目可一键归档锁定，成员毕业后保留历史署名。
 - **查** 可在同一会话中接着问，也可指定上一轮的引用，如“解释一下引用 [2]”。点击角标查看高亮的报告原句或源码行。资料不足时会提示无法确认，并留空引用列表。
 - **溯源** 在报告和源码之间双向跳转，定位到章节、页码、函数和行号。扫描件识别默认关闭，启用方式和旧库升级见[部署手册](docs/deploy.md#52-ocr版本和源码互指)。
-- **用** 多项目横向对比，粘贴新赛题生成包含相似项目、可复用代码和往年经验的《备赛开局清单》。
+- **备赛** 粘贴或上传赛题，按题面要求生成可勾选、可导出的《备赛开局清单》。推荐项目、源码和复盘都附原文。缺少依据时只提供题面建议。
+- **对比** 可从军师带入项目，也可手选 2 到 3 个项目，并排查看技术方案、源码实现、效果记录和风险。可只看差异，点文件名核对原句。
 
 技术栈：FastAPI + PostgreSQL（pgvector 默认，缺失时自动回退）+ Next.js 16 / React 19 / Tailwind 4。默认 `AI_PROVIDER=mock`，不配 Key 也能跑通全链路；embed / chat / rerank 三套模型可独立配置。
 
@@ -61,17 +62,27 @@ npm start
 | :--- | :--- | :--- | :--- |
 | 首页 | `/` | 所有人 | 产品介绍、七步链路、指标演示 |
 | 对话 | `/chat` | 登录用户 | 中文混合检索、多轮追问、按结论核对引用、原文定位与高亮 |
-| 仪表盘 | `/dashboard` | 登录用户 | 资产、待审、索引健康（含失败重试）、检索质量 |
+| 仪表盘 | `/dashboard` | 登录用户 | 资产、待审、索引健康、问答量与无引用率 |
 | 审核台 | `/review` | 管理员 | 建议单批准入库 / 退回 / 扫描数据源 |
 | 数据源 | `/sources` | 全员可读，管理员可编辑 | 本地目录 / S3 / 外部数据库 / 网页投递；测试、扫描、ACL |
 | 档案馆 | `/archive` | 登录用户 | 项目卡片筛选、投递资料、项目详情、归档锁死 |
-| 项目对比 | `/compare` | 登录用户 | 选 2~3 个项目看结构化差异表 |
-| 备赛军师 | `/strategy` | 登录用户 | 粘贴或上传赛题，生成《备赛开局清单》 |
+| 项目对比 | `/compare` | 登录用户 | 并排核对 2 到 3 个项目的技术原文和档案差异 |
+| 备赛军师 | `/strategy` | 登录用户 | 按题面查找往届资料，勾选并导出开局清单与出处 |
 | 成员管理 | `/members` | 管理员 | 建号、改角色、毕业归档、重置密码 |
 
 主要接口：`POST /api/auth/login`、`POST /api/files/upload`（及分片上传 `init/chunk/complete`）、`POST /api/reviews/{id}/approve`、`GET/POST /api/sources`、`POST /api/sources/{id}/scan`（默认异步入队）、`GET /api/sources/scan-jobs/{job_id}`（扫描进度）、`GET/POST /api/system/embedding-profiles`、`POST /api/system/embedding-profiles/{id}/switch`（向量模型平滑切换）、`POST /api/chat/stream`（SSE）、`GET /api/chunks/{id}/preview`、`GET /api/compare`、`POST /api/strategy/plan`、`POST /api/projects/{id}/reindex`、`GET /api/dashboard/summary`、`GET /api/system/status`、`GET /api/tools`。
 
 ---
+
+## 问答与备赛评测
+
+在仓库根目录运行 `scripts/evaluate.py`。先将 PostgreSQL 工具加入 `PATH` 或设置 `PGBIN`。脚本在临时库扫描、审核并索引 `mock_nas` 的示例资料，核对 17 道标注问题的检索排名、答案要点、引用和拒答，同时检查军师、项目对比与来源权限。
+
+```powershell
+& '.\backend\.venv\Scripts\python.exe' -B -X utf8 'scripts\evaluate.py'
+```
+
+默认使用离线模拟模型。配置好对话与向量模型、确认允许将演示资料发给对应服务后，可追加 `--live`。调用可能产生费用。配置和评测口径见[部署手册](docs/deploy.md#53-备赛军师技术对比与模型评测)。
 
 ## 文档
 

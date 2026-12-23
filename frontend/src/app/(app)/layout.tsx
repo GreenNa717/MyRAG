@@ -9,11 +9,24 @@
 
 import { AppShell } from "@/components/app-shell";
 import { SessionProvider } from "@/components/session-provider";
+import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/feedback";
 import { useSession } from "@/lib/use-session";
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
-  const { user, loading, logout } = useSession();
+  const { user, loading, unavailable, retry, logout } = useSession();
+
+  if (unavailable) {
+    return (
+      <div className="flex h-dvh flex-col items-center justify-center gap-4 bg-bg px-5 text-center">
+        <p role="alert" className="text-sm text-ink2">暂时无法连接服务，请检查网络后重试。</p>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={logout}>退出登录</Button>
+          <Button onClick={retry}>重新连接</Button>
+        </div>
+      </div>
+    );
+  }
 
   // 校验期间给一个安静的占位，避免未授权页面内容闪现
   if (loading || !user) {

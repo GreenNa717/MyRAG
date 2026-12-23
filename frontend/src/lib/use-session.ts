@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { fetchMe } from "@/lib/api";
+import { ApiError, fetchMe } from "@/lib/api";
 import { clearSession, getToken } from "@/lib/session";
 import type { User } from "@/lib/types";
 
@@ -24,6 +24,8 @@ interface UseSessionOptions {
 interface SessionState {
   user: User | null;
   loading: boolean;
+  unavailable: boolean;
+  retry: () => void;
   logout: () => void;
 }
 
@@ -32,12 +34,15 @@ export function useSession(options: UseSessionOptions = {}): SessionState {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
 
     async function bootstrap() {
-      if (!getToken()) {
+      const token = getToken();
+      if (!token) {
         if (!alive) return;
         setLoading(false);
         if (redirectTo) router.replace(redirectTo);
@@ -47,10 +52,23 @@ export function useSession(options: UseSessionOptions = {}): SessionState {
       try {
         const me = await fetchMe();
         if (!alive) return;
+        if (getToken() !== token) {
+          setAttempt((current) => current + 1);
+          return;
+        }
         setUser(me);
-      } catch {
-        clearSession();
+      } catch (err) {
+        // 快速换页会中止旧请求。网络故障不能删除有效登录状态，也不能放行受保护内容。
         if (!alive) return;
+        if (getToken() && getToken() !== token) {
+          setAttempt((current) => current + 1);
+          return;
+        }
+        if (!(err instanceof ApiError) || ![401, 403].includes(err.status)) {
+          setUnavailable(true);
+          return;
+        }
+        clearSession();
         if (redirectTo) router.replace(redirectTo);
       } finally {
         if (alive) setLoading(false);
@@ -61,7 +79,13 @@ export function useSession(options: UseSessionOptions = {}): SessionState {
     return () => {
       alive = false;
     };
-  }, [router, redirectTo]);
+  }, [router, redirectTo, attempt]);
+
+  function retry() {
+    setUnavailable(false);
+    setLoading(true);
+    setAttempt((current) => current + 1);
+  }
 
   /** 退出登录：清空本地状态并回到登录页。 */
   const logout = useCallback(() => {
@@ -69,5 +93,5 @@ export function useSession(options: UseSessionOptions = {}): SessionState {
     router.replace("/login");
   }, [router]);
 
-  return { user, loading, logout };
+  return { user, loading, unavailable, retry, logout };
 }

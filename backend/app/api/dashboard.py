@@ -4,7 +4,7 @@
   1. 资产总览：项目数、文件数、分块数、占用空间
   2. 待审队列：待批批次数量与最久等待时长
   3. 索引健康：各 index_status 的文件数，失败数单独提示
-  4. 检索质量：近 7 天提问数、无答案率、平均首字延迟
+  4. 问答与引用，统计近 7 天提问数、无引用率和平均首字延迟
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ async def summary(
     ).all()
     index_status = {status: count for status, count in status_rows}
 
-    # 4) 检索质量（近 7 天）
+    # 4) 问答与引用（近 7 天）
     since = datetime.now(UTC) - timedelta(days=7)
     asked = (
         await session.execute(
@@ -101,7 +101,7 @@ async def summary(
             )
         )
     ).scalar_one()
-    # 没有引用的回答视为「未命中资料」，用于估算无答案率
+    # 保留旧接口字段 no_answer_rate。空引用也包含拒答和澄清，不能据此判断回答对错。
     no_citation = (
         await session.execute(
             select(func.count(ChatMessage.id)).where(

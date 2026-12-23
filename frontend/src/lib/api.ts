@@ -93,7 +93,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
 
   if (response.status === 401) {
-    clearSession();
+    if (getToken() === token) clearSession();
     throw new ApiError("登录已失效，请重新登录", 401);
   }
   if (!response.ok) {
@@ -299,6 +299,8 @@ export function fetchDashboard(): Promise<DashboardSummary> {
 
 /** 项目列表筛选条件。 */
 export interface ProjectQuery {
+  comparable?: boolean;
+  offset?: number;
   q?: string;
   year?: number;
   status?: string;
@@ -309,6 +311,8 @@ export interface ProjectQuery {
 /** 查询项目卡片列表。 */
 export function listProjects(query: ProjectQuery = {}): Promise<ProjectCard[]> {
   const params = new URLSearchParams();
+  if (query.comparable) params.set("comparable", "true");
+  if (query.offset) params.set("offset", String(query.offset));
   if (query.q) params.set("q", query.q);
   if (query.year) params.set("year", String(query.year));
   if (query.status) params.set("status", query.status);

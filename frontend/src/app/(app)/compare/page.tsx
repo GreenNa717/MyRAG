@@ -1,240 +1,210 @@
 "use client";
 
-/**
- * 多项目对比页。
- *
- * 交互：从档案馆里勾选 2~3 个项目 → 后端返回「维度行 + 差异点」→ 前端渲染表格。
- * 表格行完全由后端 `rows` 驱动，后续新增对比维度不需要改这一页。
- */
+import Link from "next/link";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-
-import { Badge, projectTone } from "@/components/ui/badge";
+import { EvidenceLink } from "@/components/archive/evidence-link";
+import { CitationPreview } from "@/components/chat/citation-preview";
 import { Button } from "@/components/ui/button";
-import { Card, EmptyState, PageHeader } from "@/components/ui/card";
+import { Card, CardTitle, EmptyState, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
+import { Input, Segmented } from "@/components/ui/form";
 import { IconCompare, IconRefresh } from "@/components/ui/icons";
 import { compareProjects, listProjects } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { PROJECT_STATUS_LABEL, truncate } from "@/lib/format";
-import type { CompareResult, ProjectCard } from "@/lib/types";
+import type { CompareResult, ProjectCard, ProjectCitation } from "@/lib/types";
 
-/** 对比数量的上下限，与后端保持一致。 */
-const MIN_PICK = 2;
 const MAX_PICK = 3;
+const PAGE_SIZE = 500;
 
+/** 静态构建时仅把 URL 选项留到客户端读取。 */
 export default function ComparePage() {
+  return <Suspense fallback={<LoadingBlock label="正在加载对比页" />}><CompareWorkspace /></Suspense>;
+}
+
+function CompareWorkspace() {
+  const ids = useSearchParams().get("ids") ?? "";
   const [projects, setProjects] = useState<ProjectCard[]>([]);
   const [picked, setPicked] = useState<string[]>([]);
+  const [query, setQuery] = useState("");
   const [result, setResult] = useState<CompareResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [comparing, setComparing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"list" | "compare" | null>("list");
+  const [error, setError] = useState("");
+  const generation = useRef(0);
 
-  /** 拉取可选项目列表。 */
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  /** 刷新时重新核验选项。过期请求不得覆盖新选择或保留已不可见的原文。 */
+  const load = useCallback(async (initial: string[], auto: boolean) => {
+    const seq = ++generation.current;
+    setBusy("list");
+    setResult(null);
+    setError("");
     try {
-      setProjects(await listProjects({ limit: 500 }));
+      // 军师可能推荐很早的项目，不能只在最新一页里校验选中项。
+      const list = new Map<string, ProjectCard>();
+      for (let offset = 0; ; offset += PAGE_SIZE) {
+        const page = await listProjects({ limit: PAGE_SIZE, offset, comparable: true });
+        if (seq !== generation.current) return;
+        const previous = list.size;
+        for (const project of page) list.set(project.id, project);
+        if (page.length < PAGE_SIZE) break;
+        if (list.size === previous) throw new Error("项目分页未更新，请刷新列表重试。");
+      }
+      setProjects([...list.values()]);
+      const selected = initial.filter((id) => list.has(id));
+      setPicked(selected);
+      if (selected.length !== initial.length) {
+        setError("部分项目已不在可选列表中，请重新选择。");
+      } else if (auto && selected.length >= 2) {
+        setBusy("compare");
+        const data = await compareProjects(selected);
+        if (seq === generation.current) setResult(data);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "项目列表读取失败");
+      if (seq === generation.current) {
+        setProjects([]);
+        setPicked([]);
+        setError(err instanceof Error ? err.message : "项目读取失败");
+      }
     } finally {
-      setLoading(false);
+      if (seq === generation.current) setBusy(null);
     }
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    const initial = [...new Set(ids.split(",").filter(Boolean))].slice(0, MAX_PICK);
+    void load(initial, true);
+    return () => { generation.current++; };
+  }, [load, ids]);
 
-  /** 勾选 / 取消勾选，超过上限时不再追加。 */
-  function toggle(projectId: string) {
-    setPicked((prev) => {
-      if (prev.includes(projectId)) return prev.filter((item) => item !== projectId);
-      if (prev.length >= MAX_PICK) return prev;
-      return [...prev, projectId];
-    });
+  function toggle(id: string) {
+    setPicked((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id].slice(0, MAX_PICK));
     setResult(null);
+    setError("");
   }
 
-  /** 执行对比。 */
-  async function runCompare() {
-    if (picked.length < MIN_PICK) {
-      setError("至少选择 2 个项目");
-      return;
-    }
-    setComparing(true);
-    setError(null);
+  async function compare() {
+    if (busy || picked.length < 2) return;
+    const seq = ++generation.current;
+    setBusy("compare");
+    setResult(null);
+    setError("");
     try {
-      setResult(await compareProjects(picked));
+      const data = await compareProjects(picked);
+      if (seq === generation.current) setResult(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "对比失败");
+      if (seq === generation.current) setError(err instanceof Error ? err.message : "对比失败");
     } finally {
-      setComparing(false);
+      if (seq === generation.current) setBusy(null);
     }
   }
 
-  /** 按勾选顺序排出参与对比的项目，保证表头顺序与用户选择一致。 */
-  const pickedProjects = useMemo(
-    () =>
-      picked
-        .map((id) => projects.find((project) => project.id === id))
-        .filter((project): project is ProjectCard => Boolean(project)),
-    [picked, projects],
-  );
+  const matches = projects.filter((p) => picked.includes(p.id) ||
+    [p.name, p.year, p.track, p.competition, ...p.tags].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
 
   return (
     <div className="page-wrap pb-16">
-      <PageHeader
-        kicker="COMPARE · 横向对比"
-        title="项目对比"
-        description="挑 2~3 个往届项目，把年份、技术标签、资料构成与关键文件放在一张表里看。"
-        actions={
+      <PageHeader kicker="COMPARE · 横向对比" title="项目对比" description="按选择顺序并排查看 2 到 3 个项目，点击文件名可核对原文。" />
+      {error && <Alert tone="danger" className="mb-4">{error}</Alert>}
+      <Card>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="label-mono">已选 {picked.length} / {MAX_PICK} · 序号即列顺序</span>
+          <Button size="sm" variant="ghost" onClick={() => void load(picked, false)} disabled={!!busy}><IconRefresh size={14} />刷新列表</Button>
+        </div>
+        {projects.length > 0 && (
           <>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <IconRefresh size={14} />
-              刷新列表
-            </Button>
-            <Button size="sm" onClick={() => void runCompare()} disabled={comparing || picked.length < MIN_PICK}>
-              <IconCompare size={14} />
-              {comparing ? "对比中…" : `开始对比（${picked.length}/${MAX_PICK}）`}
-            </Button>
+            <Input aria-label="筛选项目" placeholder="按项目、年份、赛道或标签筛选" className="mt-3" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <div className="mt-3 grid max-h-[280px] grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+              {matches.map((p) => {
+                const order = picked.indexOf(p.id);
+                return (
+                  <button key={p.id} type="button" aria-pressed={order >= 0} disabled={!!busy || (order < 0 && picked.length === MAX_PICK)}
+                    onClick={() => toggle(p.id)} className={cn("flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border px-3 py-3 text-left transition-colors duration-150 disabled:cursor-default disabled:opacity-60",
+                      order >= 0 ? "border-accent/60 bg-accent-soft" : "border-line bg-surface hover:border-line2")}>
+                    <span className="w-6 shrink-0 text-center font-mono text-xs text-accent">{order >= 0 ? `0${order + 1}` : "+"}</span>
+                    <span className="min-w-0">
+                      <span className="block break-all font-serif text-[14px] font-medium text-ink">{p.name}</span>
+                      <span className="mt-1 block truncate text-[11.5px] text-ink2">{[p.year, p.track, `${p.file_count} 份文件`].filter(Boolean).join(" · ")}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {!matches.length && <p className="py-4 text-center text-sm text-ink3">没有匹配的项目</p>}
+            <div className="mt-5 flex justify-center gap-2">
+              <Button size="sm" variant="outline" disabled={!picked.length || !!busy} onClick={() => { setPicked([]); setResult(null); setError(""); }}>清空选择</Button>
+              <Button size="sm" disabled={picked.length < 2 || !!busy} onClick={() => void compare()}><IconCompare size={14} />开始对比</Button>
+            </div>
           </>
-        }
-      />
-
-      {error ? <Alert tone="danger" className="mb-4">{error}</Alert> : null}
-
-      {loading && projects.length === 0 ? <LoadingBlock label="正在读取项目" /> : null}
-
-      {!loading && projects.length === 0 ? (
-        <Card>
-          <EmptyState
-            title="还没有可对比的项目"
-            description="等管理员在审核台批准第一批资料后，这里就会出现项目卡片。"
-          />
-        </Card>
-      ) : null}
-
-      {projects.length > 0 ? (
-        <Card>
-          <div className="flex flex-col items-center gap-1 text-center">
-            <div className="label-mono">STEP 01 · 选择项目</div>
-            <h2 className="font-serif text-[16px] font-semibold text-ink">
-              已选 {picked.length} / {MAX_PICK}
-            </h2>
-            <p className="text-[12px] text-ink3">点一下选中，再点一下取消；顺序即表格列顺序。</p>
-          </div>
-
-          <div className="mt-5 flex flex-wrap justify-center gap-2">
-            {projects.map((project) => {
-              const active = picked.includes(project.id);
-              return (
-                <button
-                  key={project.id}
-                  type="button"
-                  onClick={() => toggle(project.id)}
-                  className={cn(
-                    "flex max-w-full items-center gap-2 rounded-full border px-3 py-1.5 text-[12.5px] transition-colors duration-150",
-                    active
-                      ? "border-accent/60 bg-accent-soft text-ink"
-                      : "border-line bg-surface text-ink2 hover:border-line2 hover:text-ink",
-                  )}
-                >
-                  <span className="font-mono text-[10px] text-ink3">{project.year ?? "----"}</span>
-                  <span className="truncate">{truncate(project.name, 22)}</span>
-                  <Badge tone={projectTone(project.status)}>
-                    {PROJECT_STATUS_LABEL[project.status] ?? project.status}
-                  </Badge>
-                </button>
-              );
-            })}
-          </div>
-        </Card>
-      ) : null}
-
-      {/* 对比结果 */}
-      {comparing ? <LoadingBlock label="正在对齐两个项目的资料" /> : null}
-
-      {result ? (
-        <>
-          <Card className="mt-4 overflow-x-auto">
-            <div className="label-mono text-center">STEP 02 · 对比表</div>
-            <table className="mt-4 w-full min-w-[640px] border-collapse text-[12.5px]">
-              <thead>
-                <tr>
-                  <th className="w-[110px] border-b border-line px-3 py-2 text-left font-mono text-[10.5px] font-normal tracking-wide text-ink3">
-                    维度
-                  </th>
-                  {result.projects.map((project) => (
-                    <th
-                      key={project.id}
-                      className="border-b border-line px-3 py-2 text-center font-serif text-[13.5px] font-semibold text-ink"
-                    >
-                      {project.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {result.rows.map((row) => (
-                  <tr
-                    key={row.key}
-                    className={cn(row.diff ? "bg-surface2/60" : "bg-transparent")}
-                  >
-                    <th
-                      className={cn(
-                        "border-b border-line px-3 py-2.5 text-left align-top font-normal",
-                        row.diff ? "text-ink" : "text-ink2",
-                      )}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {row.label}
-                        {row.diff ? <span className="h-1 w-1 rounded-full bg-accent" title="存在差异" /> : null}
-                      </span>
-                    </th>
-                    {row.values.map((value, index) => (
-                      <td
-                        key={index}
-                        className="whitespace-pre-wrap break-words border-b border-line px-3 py-2.5 text-center align-top leading-relaxed text-ink2"
-                      >
-                        {value}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="mt-4 text-center font-mono text-[10.5px] text-ink3">
-              带点的行表示各项目存在差异 · 共 {result.projects.length} 个项目
-            </p>
-          </Card>
-
-          <Card className="mt-4">
-            <div className="label-mono text-center">STEP 03 · 差异点</div>
-            <ul className="mt-4 flex flex-col gap-2.5">
-              {result.differences.map((item, index) => (
-                <li
-                  key={index}
-                  className="flex items-start gap-2 rounded-[10px] bg-surface2 px-4 py-3 text-[12.5px] leading-relaxed text-ink2"
-                >
-                  <span className="mt-[2px] shrink-0 font-mono text-[10px] text-accent">
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
-                  <span>{item}</span>
-                </li>
-              ))}
-            </ul>
-          </Card>
-        </>
-      ) : null}
-
-      {pickedProjects.length > 0 && !result ? (
-        <p className="mt-6 text-center font-mono text-[10.5px] text-ink3">
-          候选中：{pickedProjects.map((project) => project.name).join(" / ")}
-        </p>
-      ) : null}
+        )}
+        {!busy && !error && projects.length < 2 && <EmptyState title="可选项目不足两个" description="请先确认项目已通过审核，且有当前账号可见的文件。" />}
+      </Card>
+      {busy && <LoadingBlock label={busy === "list" ? "正在读取项目" : `正在对齐 ${picked.length} 个项目的原文`} />}
+      {result && <Comparison result={result} />}
     </div>
+  );
+}
+
+/** 手机端在表格内部横滑，首列固定。没有原文的格子保持空缺，不将缺失标成技术差异。 */
+function Comparison({ result }: { result: CompareResult }) {
+  const [filter, setFilter] = useState<"all" | "diff">("all");
+  const [preview, setPreview] = useState<ProjectCitation | null>(null);
+  const differences = result.rows.filter((row) => row.diff);
+  const rows = filter === "diff" ? differences : result.rows;
+  return (
+    <>
+      <Card className="mt-4 min-w-0 overflow-hidden" padded={false}>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-5">
+          <CardTitle label="EVIDENCE · 当前检索版本" title="方案与实现" />
+          <Segmented<"all" | "diff"> value={filter} onChange={setFilter} options={[
+            { value: "all", label: `全部 ${result.rows.length}` }, { value: "diff", label: `只看差异 ${differences.length}` },
+          ]} />
+        </div>
+        <div className="overflow-x-auto" role="region" aria-label="项目对比表" tabIndex={0}>
+          <table className={cn("w-full table-fixed border-separate border-spacing-0 text-[13px] leading-relaxed", result.projects.length === 3 ? "min-w-[840px]" : "min-w-[600px]")}>
+            <thead>
+              <tr>
+                <th scope="col" className="sticky left-0 w-[106px] border-y border-line bg-surface2 py-3 text-xs font-normal text-ink2">维度</th>
+                {result.projects.map((p, i) => (
+                  <th scope="col" key={p.id} className="break-all border-y border-line bg-surface2 px-4 py-3 font-serif text-[14px] text-ink">
+                    <Link href={`/archive/${p.id}`} className="hover:text-accent"><span className="mr-2 font-mono text-[11px] text-accent">0{i + 1}</span>{p.name}</Link>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.key} className={row.diff ? "bg-accent-soft/40" : ""}>
+                  <th scope="row" className={cn("sticky left-0 border-b border-line px-2 py-3 align-top text-xs font-medium", row.diff ? "bg-surface2 text-accent" : "bg-surface text-ink2")}>
+                    {row.diff && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-accent" title="存在差异" />}{row.label}
+                  </th>
+                  {row.values.map((value, i) => {
+                    const source = row.sources?.[i];
+                    return (
+                      <td key={result.projects[i].id} className={cn("border-b border-line px-4 py-3 align-top text-ink2 [overflow-wrap:anywhere]", !source && "text-center")}>
+                        <p className={cn("whitespace-pre-wrap", source?.doc_type === "code" && "font-mono text-xs", value === "暂无记录" && "text-ink3")}>{value}</p>
+                        {source && <EvidenceLink source={source} open={setPreview} />}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {!rows.length && <p className="p-4 text-center text-sm text-ink2">已有记录中未发现可对比的差异。</p>}
+        <p className="p-4 text-center text-[11.5px] leading-relaxed text-ink3">圆点表示记录内容有差异。缺失项不参与判断，不同测试条件下的指标不宜直接排名。</p>
+      </Card>
+      <Card className="mt-4">
+        <CardTitle label="NOTES · 对比摘要" title="差异点" align="center" />
+        {result.differences.map((note, i) => (
+          <p key={i} className="hairline mt-3 flex items-start gap-3 pt-3 text-[13px] leading-relaxed text-ink2 [overflow-wrap:anywhere]">
+            <span className="font-mono text-xs text-accent">{String(i + 1).padStart(2, "0")}</span>{note}
+          </p>
+        ))}
+        {!result.differences.length && <p className="mt-3 text-center text-sm text-ink3">暂无可归纳的技术或资料构成差异。</p>}
+      </Card>
+      <CitationPreview chunkId={preview?.chunk_id ?? null} excerpt={preview?.snippet} onClose={() => setPreview(null)} />
+    </>
   );
 }

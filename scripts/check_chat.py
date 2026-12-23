@@ -19,7 +19,7 @@ def citation_numbers(answer: str) -> set[int]:
             for n in re.findall(r"\[(\d+)\]", suffix)}
 
 
-async def seed(root: Path, port: int):
+async def seed(root: Path, port: int, *, live_models: bool = False):
     from sqlalchemy import select
 
     from app.api import reviews
@@ -30,7 +30,13 @@ async def seed(root: Path, port: int):
     from app.services.sources.registry import ensure_builtin_sources
 
     assert engine.url.port == port and settings.nas_root_path == root / "data"
-    assert settings.ai_chat_provider_resolved == settings.ai_rerank_provider_resolved == "mock"
+    providers = (settings.ai_chat_provider_resolved, settings.ai_embed_provider_resolved)
+    if live_models:
+        if "mock" in providers or settings.ai_fallback_to_mock or not all((settings.ai_chat_model, settings.ai_embed_model)):
+            raise RuntimeError("正式评测需要配置非 Mock 对话和向量模型及模型名，并关闭模拟降级")
+    else:
+        assert providers == ("mock", "mock")
+    assert settings.ai_rerank_provider_resolved == "mock"
     settings.index_units_per_claim = 20
     shutil.copytree(ROOT / "mock_nas", root / "data")
     async with AsyncSessionLocal() as session:
