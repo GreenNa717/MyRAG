@@ -16,6 +16,7 @@ import {
   Pagination,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
+import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { compareProjects, listProjects } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { CompareResult, ProjectCard, ProjectCitation } from "@/lib/types";
@@ -37,10 +38,11 @@ function CompareWorkspace() {
   const [busy, setBusy] = useState<"list" | "compare" | null>("list");
   const [error, setError] = useState("");
   const generation = useRef(0);
+  const [view, setView] = usePersistentView("compare-picker", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("compare-picker", CARD_PAGE_SIZES, 12);
 
-  useEffect(() => setPage(1), [query, pageSize]);
+  useEffect(() => setPage(1), [query, pageSize, view]);
 
   /** 刷新时重新核验选项。过期请求不得覆盖新选择或保留已不可见的原文。 */
   const load = useCallback(async (initial: string[], auto: boolean) => {
@@ -139,23 +141,74 @@ function CompareWorkspace() {
                   </button>
                 ))}
               </div>
+              <ViewToggle value={view} onChange={setView} />
             </div>
-            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {pagedMatches.map((p) => {
-                const order = picked.indexOf(p.id);
-                return (
-                  <button key={p.id} type="button" aria-pressed={order >= 0} disabled={!!busy || (order < 0 && picked.length === MAX_PICK)}
-                    onClick={() => toggle(p.id)} className={cn("flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border px-3 py-2.5 text-left transition-all duration-150 hover:-translate-y-px disabled:cursor-default disabled:opacity-60",
-                      order >= 0 ? "border-accent/60 bg-accent-soft" : "border-line bg-surface hover:border-line2")}>
-                    <span className="w-6 shrink-0 text-center font-mono text-xs text-accent">{order >= 0 ? `0${order + 1}` : "+"}</span>
-                    <span className="min-w-0">
-                      <span className="block break-all text-[13.5px] font-medium text-ink">{p.name}</span>
-                      <span className="mt-0.5 block truncate text-[11.5px] text-ink2">{[p.year, p.track, `${p.file_count} 份文件`].filter(Boolean).join(" · ")}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            {view === "card" ? (
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {pagedMatches.map((p) => {
+                  const order = picked.indexOf(p.id);
+                  return (
+                    <button key={p.id} type="button" aria-pressed={order >= 0} disabled={!!busy || (order < 0 && picked.length === MAX_PICK)}
+                      onClick={() => toggle(p.id)} className={cn("flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border px-3 py-2.5 text-left transition-all duration-150 hover:-translate-y-px disabled:cursor-default disabled:opacity-60",
+                        order >= 0 ? "border-accent/60 bg-accent-soft" : "border-line bg-surface hover:border-line2")}>
+                      <span className="w-6 shrink-0 text-center font-mono text-xs text-accent">{order >= 0 ? `0${order + 1}` : "+"}</span>
+                      <span className="min-w-0">
+                        <span className="block break-all text-[13.5px] font-medium text-ink">{p.name}</span>
+                        <span className="mt-0.5 block truncate text-[11.5px] text-ink2">{[p.year, p.track, `${p.file_count} 份文件`].filter(Boolean).join(" · ")}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="mt-3 overflow-x-auto rounded-[10px] border border-line">
+                <table className="w-full min-w-[620px] border-collapse text-left text-[12.5px]">
+                  <thead>
+                    <tr className="border-b border-line bg-surface2/60 text-[11.5px] text-ink3">
+                      <th className="px-3 py-2 font-medium">已选</th>
+                      <th className="px-3 py-2 font-medium">集合</th>
+                      <th className="px-3 py-2 font-medium">年份</th>
+                      <th className="px-3 py-2 font-medium">专题 / 分类</th>
+                      <th className="px-3 py-2 font-medium">文件数</th>
+                      <th className="px-3 py-2 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedMatches.map((p) => {
+                      const order = picked.indexOf(p.id);
+                      const disabled = !!busy || (order < 0 && picked.length === MAX_PICK);
+                      return (
+                        <tr key={p.id} className={cn("border-b border-line/70 transition-colors", order >= 0 ? "bg-accent-soft/50" : "hover:bg-surface2/40")}>
+                          <td className="px-3 py-2 font-mono text-xs text-accent">{order >= 0 ? `0${order + 1}` : "—"}</td>
+                          <td className="max-w-[280px] px-3 py-2">
+                            <span className="block break-all font-medium text-ink">{p.name}</span>
+                          </td>
+                          <td className="tnum px-3 py-2 text-ink2">{p.year ?? "—"}</td>
+                          <td className="px-3 py-2 text-ink2">{[p.track, p.competition].filter(Boolean).join(" / ") || "—"}</td>
+                          <td className="tnum px-3 py-2 text-ink2">{p.file_count}</td>
+                          <td className="px-3 py-2 text-right">
+                            <button
+                              type="button"
+                              aria-pressed={order >= 0}
+                              disabled={disabled}
+                              onClick={() => toggle(p.id)}
+                              className={cn(
+                                "rounded-[7px] border px-2.5 py-1 text-[12px] transition-colors disabled:cursor-default disabled:opacity-50",
+                                order >= 0
+                                  ? "border-accent/60 bg-accent-soft text-accent"
+                                  : "border-line bg-surface text-ink2 hover:border-line2 hover:text-ink",
+                              )}
+                            >
+                              {order >= 0 ? "取消选择" : "选择"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
             {!matches.length && <p className="py-4 text-left text-[13px] text-ink3">没有匹配的集合，试试清空关键词。</p>}
             {matches.length > 0 ? (
               <Pagination

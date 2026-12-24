@@ -28,6 +28,7 @@ import {
   TABLE_PAGE_SIZES,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
+import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { createUser, listUsers, updateUser } from "@/lib/api";
 import { formatRelative } from "@/lib/format";
 import type { User } from "@/lib/types";
@@ -62,10 +63,11 @@ export default function MembersPage() {
   const [keyword, setKeyword] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [view, setView] = usePersistentView("members", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("members", TABLE_PAGE_SIZES, 10);
 
-  useEffect(() => setPage(1), [keyword, roleFilter, statusFilter, pageSize]);
+  useEffect(() => setPage(1), [keyword, roleFilter, statusFilter, pageSize, view]);
 
   const filteredMembers = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -157,6 +159,64 @@ export default function MembersPage() {
     setFormError(null);
   }
 
+  function renderRoleSelect(member: User, busy: boolean) {
+    return (
+      <Select
+        value={member.role}
+        disabled={busy}
+        onChange={(event) =>
+          void patchMember(
+            member,
+            { role: event.target.value as "member" | "admin" },
+            `${member.display_name} 的角色已更新`,
+          )
+        }
+        wrapperClassName="w-[126px] shrink-0"
+        className="h-9 text-[12.5px]"
+        aria-label={`${member.display_name} 的角色`}
+      >
+        <option value="member">普通成员</option>
+        <option value="admin">管理员</option>
+      </Select>
+    );
+  }
+
+  function renderMemberActions(member: User, busy: boolean, graduated: boolean) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => {
+            setPasswordTarget(member);
+            setNewPassword("");
+            setFormError(null);
+          }}
+        >
+          重置密码
+        </Button>
+        <Button
+          variant={graduated ? "subtle" : "danger"}
+          size="sm"
+          disabled={busy || member.id === user.id}
+          title={member.id === user.id ? "不能停用自己的账号" : undefined}
+          onClick={() =>
+            void patchMember(
+              member,
+              { status: graduated ? "active" : "graduated" },
+              graduated
+                ? `${member.display_name} 已恢复启用`
+                : `${member.display_name} 已停用`,
+            )
+          }
+        >
+          {graduated ? "恢复启用" : "停用账号"}
+        </Button>
+      </div>
+    );
+  }
+
   if (!isAdmin) {
     return (
       <div className="page-wrap pb-16">
@@ -246,105 +306,105 @@ export default function MembersPage() {
                 <option value="active">可用</option>
                 <option value="graduated">已停用</option>
               </Select>
+              <ViewToggle value={view} onChange={setView} className="ml-auto" />
             </div>
           </div>
 
-          <div className="flex flex-col divide-y divide-line">
-            {pagedMembers.map((member) => {
-              const graduated = member.status === "graduated";
-              const busy = busyId === member.id;
-              return (
-                <div
-                  key={member.id}
-                  className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:gap-4"
+          {pagedMembers.length === 0 ? (
+            <EmptyState
+              title="没有匹配的成员"
+              description="换个关键词，或清空角色与状态筛选。"
+              action={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setKeyword("");
+                    setRoleFilter("all");
+                    setStatusFilter("all");
+                  }}
                 >
-                  {/* 身份 */}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13.5px] font-medium text-ink">{member.display_name}</span>
-                      <span className="meta-mono">@{member.username}</span>
-                      {graduated ? <Badge tone="neutral">已停用</Badge> : null}
+                  清空筛选
+                </Button>
+              }
+            />
+          ) : view === "card" ? (
+            <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+              {pagedMembers.map((member) => {
+                const graduated = member.status === "graduated";
+                const busy = busyId === member.id;
+                return (
+                  <div key={member.id} className="card flex flex-col gap-2.5 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-ink">{member.display_name}</span>
+                          <span className="meta-mono">@{member.username}</span>
+                        </div>
+                        <div className="meta-mono mt-0.5">
+                          {member.cohort_year ? `分组备注 ${member.cohort_year} · ` : ""}
+                          {graduated ? "历史署名保留" : "可登录"}
+                        </div>
+                      </div>
+                      <Badge tone={graduated ? "neutral" : "ok"} className="shrink-0 whitespace-nowrap">
+                        {graduated ? "已停用" : "可用"}
+                      </Badge>
                     </div>
-                    <div className="meta-mono mt-0.5">
-                      {member.cohort_year ? `分组备注 ${member.cohort_year} · ` : ""}
-                      {graduated ? "历史署名保留" : "可登录"}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12px] text-ink3">角色</span>
+                      {renderRoleSelect(member, busy)}
+                    </div>
+                    <div className="hairline flex flex-wrap items-center justify-end gap-2 pt-2.5">
+                      {renderMemberActions(member, busy, graduated)}
                     </div>
                   </div>
-
-                  {/* 角色 */}
-                  <div className="w-[132px] shrink-0">
-                    <Select
-                      value={member.role}
-                      disabled={busy}
-                      onChange={(event) =>
-                        void patchMember(
-                          member,
-                          { role: event.target.value as "member" | "admin" },
-                          `${member.display_name} 的角色已更新`,
-                        )
-                      }
-                      aria-label={`${member.display_name} 的角色`}
-                    >
-                      <option value="member">普通成员</option>
-                      <option value="admin">管理员</option>
-                    </Select>
-                  </div>
-
-                  {/* 操作 */}
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => {
-                        setPasswordTarget(member);
-                        setNewPassword("");
-                        setFormError(null);
-                      }}
-                    >
-                      重置密码
-                    </Button>
-                    <Button
-                      variant={graduated ? "subtle" : "danger"}
-                      size="sm"
-                      disabled={busy || member.id === user.id}
-                      title={member.id === user.id ? "不能停用自己的账号" : undefined}
-                      onClick={() =>
-                        void patchMember(
-                          member,
-                          { status: graduated ? "active" : "graduated" },
-                          graduated
-                            ? `${member.display_name} 已恢复启用`
-                            : `${member.display_name} 已停用`,
-                        )
-                      }
-                    >
-                      {graduated ? "恢复启用" : "停用账号"}
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-            {pagedMembers.length === 0 ? (
-              <EmptyState
-                title="没有匹配的成员"
-                description="换个关键词，或清空角色与状态筛选。"
-                action={
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setKeyword("");
-                      setRoleFilter("all");
-                      setStatusFilter("all");
-                    }}
-                  >
-                    清空筛选
-                  </Button>
-                }
-              />
-            ) : null}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[860px] border-collapse text-left text-[12.5px]">
+                <thead>
+                  <tr className="border-b border-line bg-surface2/60 text-[11.5px] text-ink3">
+                    <th className="px-4 py-2.5 font-medium">成员</th>
+                    <th className="px-3 py-2.5 font-medium">角色</th>
+                    <th className="px-3 py-2.5 font-medium">状态</th>
+                    <th className="px-3 py-2.5 font-medium">备注</th>
+                    <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pagedMembers.map((member) => {
+                    const graduated = member.status === "graduated";
+                    const busy = busyId === member.id;
+                    return (
+                      <tr key={member.id} className="border-b border-line/70 transition-colors hover:bg-surface2/40">
+                        <td className="px-4 py-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-ink">{member.display_name}</span>
+                            <span className="meta-mono">@{member.username}</span>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">{renderRoleSelect(member, busy)}</td>
+                        <td className="px-3 py-2.5">
+                          <Badge tone={graduated ? "neutral" : "ok"} className="whitespace-nowrap">
+                            {graduated ? "已停用" : "可用"}
+                          </Badge>
+                        </td>
+                        <td className="meta-mono px-3 py-2.5">
+                          {member.cohort_year ? `分组备注 ${member.cohort_year} · ` : ""}
+                          {graduated ? "历史署名保留" : "可登录"}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex justify-end">{renderMemberActions(member, busy, graduated)}</div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
           <Pagination
             total={filteredMembers.length}
             page={safePage}

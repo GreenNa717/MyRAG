@@ -11,40 +11,127 @@ import { useEffect, useMemo, useState } from "react";
 
 import { cn } from "@/lib/cn";
 
-import { Select } from "./select";
+import { IconChevronDown } from "./icons";
 
 export const TABLE_PAGE_SIZES = [10, 20, 50, 100] as const;
 export const CARD_PAGE_SIZES = [12, 24, 48, 96] as const;
+export const PAGE_SIZE_MIN = 1;
+export const PAGE_SIZE_MAX = 500;
 
-/** 读取/写入按页面记忆的每页条数偏好。 */
+function clampPageSize(value: number): number {
+  if (!Number.isFinite(value)) return PAGE_SIZE_MIN;
+  return Math.max(PAGE_SIZE_MIN, Math.min(PAGE_SIZE_MAX, Math.trunc(value)));
+}
+
+/** 读取/写入按页面记忆的每页条数偏好，允许任意 1–500 的自定义条数。 */
 export function usePersistentPageSize(
   storageKey: string,
-  options: readonly number[],
+  _options: readonly number[] | undefined,
   fallback: number,
 ): [number, (size: number) => void] {
-  const [pageSize, setPageSize] = useState(fallback);
+  const [pageSize, setPageSize] = useState(() => clampPageSize(fallback));
 
   useEffect(() => {
     try {
       const raw = localStorage.getItem(`myrag_page_size_${storageKey}`);
       const parsed = Number(raw);
-      if (raw && options.includes(parsed)) setPageSize(parsed);
+      if (raw && Number.isInteger(parsed) && parsed >= PAGE_SIZE_MIN && parsed <= PAGE_SIZE_MAX) {
+        setPageSize(parsed);
+      }
     } catch {
       // 忽略隐私模式等存储异常
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
 
   function update(size: number) {
-    setPageSize(size);
+    const next = clampPageSize(size);
+    setPageSize(next);
     try {
-      localStorage.setItem(`myrag_page_size_${storageKey}`, String(size));
+      localStorage.setItem(`myrag_page_size_${storageKey}`, String(next));
     } catch {
       // 忽略存储异常
     }
   }
 
   return [pageSize, update];
+}
+
+/** 每页条数自定义输入框：右侧带上下微调按钮。 */
+function PageSizeInput({
+  pageSize,
+  onChange,
+}: {
+  pageSize: number;
+  onChange: (size: number) => void;
+}) {
+  const [text, setText] = useState(String(pageSize));
+
+  useEffect(() => setText(String(pageSize)), [pageSize]);
+
+  function commit(value: number) {
+    const next = clampPageSize(value);
+    setText(String(next));
+    onChange(next);
+  }
+
+  function commitText() {
+    const parsed = Number.parseInt(text, 10);
+    if (Number.isFinite(parsed)) commit(parsed);
+    else setText(String(pageSize));
+  }
+
+  function step(delta: number) {
+    const parsed = Number.parseInt(text, 10);
+    commit((Number.isFinite(parsed) ? parsed : pageSize) + delta);
+  }
+
+  return (
+    <div className="flex items-center gap-1.5 whitespace-nowrap text-ink3">
+      <span>每页</span>
+      <div className="relative flex h-7 w-[68px] items-center rounded-[7px] border border-line bg-surface transition-colors focus-within:border-accent">
+        <input
+          value={text}
+          inputMode="numeric"
+          aria-label="每页显示条数"
+          title={`自定义每页条数（${PAGE_SIZE_MIN}–${PAGE_SIZE_MAX}）`}
+          onChange={(event) => setText(event.target.value.replace(/[^\d]/g, "").slice(0, 3))}
+          onBlur={commitText}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              commitText();
+              event.currentTarget.blur();
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              step(1);
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              step(-1);
+            }
+          }}
+          className="tnum h-full w-full rounded-[7px] bg-transparent pl-2 pr-6 text-[12px] text-ink outline-none"
+        />
+        <span className="absolute right-1 top-1/2 flex -translate-y-1/2 flex-col overflow-hidden rounded-[4px] border border-line bg-surface">
+          <button
+            type="button"
+            aria-label="每页条数增加"
+            onClick={() => step(1)}
+            className="flex h-[10px] w-4 items-center justify-center text-ink3 transition-colors hover:bg-surface2 hover:text-ink"
+          >
+            <IconChevronDown size={9} className="rotate-180" />
+          </button>
+          <button
+            type="button"
+            aria-label="每页条数减少"
+            onClick={() => step(-1)}
+            className="flex h-[10px] w-4 items-center justify-center border-t border-line text-ink3 transition-colors hover:bg-surface2 hover:text-ink"
+          >
+            <IconChevronDown size={9} />
+          </button>
+        </span>
+      </div>
+      <span>条</span>
+    </div>
+  );
 }
 
 function pageItems(current: number, totalPages: number): Array<number | "ellipsis"> {
@@ -86,6 +173,7 @@ export function Pagination({
   const to = Math.min(total, safePage * pageSize);
   const [jump, setJump] = useState(String(safePage));
   const items = useMemo(() => pageItems(safePage, totalPages), [safePage, totalPages]);
+  void pageSizeOptions;
 
   useEffect(() => setJump(String(safePage)), [safePage]);
 
@@ -96,14 +184,15 @@ export function Pagination({
   }
 
   function changeSize(size: number) {
+    const next = clampPageSize(size);
     if (storageKey) {
       try {
-        localStorage.setItem(`myrag_page_size_${storageKey}`, String(size));
+        localStorage.setItem(`myrag_page_size_${storageKey}`, String(next));
       } catch {
         // 忽略存储异常
       }
     }
-    onPageSizeChange?.(size);
+    onPageSizeChange?.(next);
     onPageChange(1);
   }
 
@@ -186,23 +275,7 @@ export function Pagination({
         ) : null}
 
         {onPageSizeChange ? (
-          <div className="flex items-center gap-1.5 whitespace-nowrap text-ink3">
-            <span>每页显示</span>
-            <Select
-              value={String(pageSize)}
-              onChange={(event) => changeSize(Number(event.target.value))}
-              aria-label="每页显示条数"
-              wrapperClassName="w-[92px] shrink-0"
-              menuMinWidth={120}
-              className="h-7 rounded-[7px] pl-2 pr-7 text-[12px] text-ink2"
-            >
-              {pageSizeOptions.map((size) => (
-                <option key={size} value={size}>
-                  {size} 条
-                </option>
-              ))}
-            </Select>
-          </div>
+          <PageSizeInput pageSize={pageSize} onChange={changeSize} />
         ) : null}
       </div>
     </div>

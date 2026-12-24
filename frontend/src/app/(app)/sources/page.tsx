@@ -22,6 +22,7 @@ import {
   TABLE_PAGE_SIZES,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
+import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import {
   createSource,
   deleteSource,
@@ -201,6 +202,7 @@ export default function SourcesPage() {
   const pollingRef = useRef<Set<string>>(new Set());
 
   const [query, setQuery] = useState("");
+  const [view, setView] = usePersistentView("sources", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("sources", TABLE_PAGE_SIZES, 10);
 
@@ -294,7 +296,7 @@ export default function SourcesPage() {
     );
   }, [sources, query]);
 
-  useEffect(() => setPage(1), [query, pageSize]);
+  useEffect(() => setPage(1), [query, pageSize, view]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -414,6 +416,66 @@ export default function SourcesPage() {
 
   const editingUpload = editing?.kind === "upload";
 
+  function renderScanStatus(source: DataSource) {
+    const job = scanJobs[source.id];
+    if (!job || (job.status !== "pending" && job.status !== "running")) return null;
+    const total = Number(job.progress.groups_total ?? 0);
+    const done = Number(job.progress.groups_done ?? 0);
+    const files = Number(job.progress.files_scanned ?? 0);
+    return (
+      <div className="mt-1 text-[12px] font-medium text-accent">
+        扫描任务{job.status === "pending" ? "排队中" : "进行中"}
+        {total > 0 ? ` · 分组 ${done}/${total}` : ""} · 已扫描 {files} 个文件
+      </div>
+    );
+  }
+
+  function renderSourceActions(source: DataSource, busy: boolean) {
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button variant="outline" size="sm" onClick={() => void handleTest(source)} disabled={busy}>
+          {busy ? <Spinner size={13} /> : <IconCheck size={14} />}
+          测试
+        </Button>
+        {source.kind !== "upload" ? (
+          <Button variant="outline" size="sm" onClick={() => void handleScan(source)} disabled={busy || !source.enabled}>
+            {busy ? <Spinner size={13} /> : <IconServer size={14} />}
+            扫描
+          </Button>
+        ) : null}
+        {isAdmin ? (
+          <>
+            <Button variant="ghost" size="sm" onClick={() => openEdit(source)} disabled={busy}>
+              编辑
+            </Button>
+            {!source.builtin ? (
+              <Button variant="ghost" size="sm" onClick={() => void handleDelete(source)} disabled={busy}>
+                <IconClose size={14} />
+                {source.enabled ? "停用/删除" : "删除"}
+              </Button>
+            ) : null}
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
+  function renderSourceBadges(source: DataSource) {
+    return (
+      <>
+        <Badge tone={source.kind === "upload" ? "accent" : "neutral"}>{KIND_LABEL[source.kind]}</Badge>
+        <Badge tone={source.visibility === "public" ? "ok" : "warn"}>
+          {source.visibility === "public" ? "全员可读" : "受限"}
+        </Badge>
+        <Badge tone={(source.require_review_effective ?? source.require_review) ? "warn" : "ok"}>
+          入库：{reviewPolicyLabel(source)}
+        </Badge>
+        {!source.enabled ? <Badge tone="danger">已停用</Badge> : null}
+        {source.builtin ? <Badge>内置</Badge> : null}
+      </>
+    );
+  }
+
   return (
     <div className="page-wrap pb-12">
       <PageHeader
@@ -449,7 +511,8 @@ export default function SourcesPage() {
             aria-label="搜索数据源"
           />
         </div>
-        <div className="flex items-center gap-2 text-[12.5px] text-ink3">
+        <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-ink3">
+          <ViewToggle value={view} onChange={setView} />
           <span>共 {filtered.length} 个数据源</span>
           <Button variant="ghost" size="sm" className="text-[12.5px]" onClick={() => window.location.assign("/models")}>
             模型设置
@@ -477,77 +540,91 @@ export default function SourcesPage() {
         </Card>
       ) : null}
 
-      {paged.length > 0 ? (
-        <Card padded={false} className="overflow-hidden">
-          <div className="divide-y divide-line">
-            {paged.map((source) => {
-              const busy = busyId === source.id;
-              return (
-                <div key={source.id} className="flex flex-col gap-2.5 px-4 py-3 md:flex-row md:items-center md:justify-between">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13.5px] font-semibold text-ink">
-                        {sourceDisplayName(source.name, source.kind)}
-                      </span>
-                      <Badge tone={source.kind === "upload" ? "accent" : "neutral"}>{KIND_LABEL[source.kind]}</Badge>
-                      <Badge tone={source.visibility === "public" ? "ok" : "warn"}>
-                        {source.visibility === "public" ? "全员可读" : "受限"}
-                      </Badge>
-                      <Badge tone={(source.require_review_effective ?? source.require_review) ? "warn" : "ok"}>
-                        入库：{reviewPolicyLabel(source)}
-                      </Badge>
-                      {!source.enabled ? <Badge tone="danger">已停用</Badge> : null}
-                      {source.builtin ? <Badge>内置</Badge> : null}
-                    </div>
-                    <div className="meta-mono mt-1 truncate">{configSummary(source)}</div>
-                    <div className="meta-mono mt-0.5 flex flex-wrap gap-2">
-                      <span>状态 {source.status}</span>
-                      {source.last_scan_at ? <span>· 最近扫描 {formatRelative(source.last_scan_at)}</span> : null}
-                      {source.last_error ? <span className="text-danger">· {source.last_error}</span> : null}
-                    </div>
-                    {(() => {
-                      const job = scanJobs[source.id];
-                      if (!job || (job.status !== "pending" && job.status !== "running")) return null;
-                      const total = Number(job.progress.groups_total ?? 0);
-                      const done = Number(job.progress.groups_done ?? 0);
-                      const files = Number(job.progress.files_scanned ?? 0);
-                      return (
-                        <div className="mt-1 text-[12px] font-medium text-accent">
-                          扫描任务{job.status === "pending" ? "排队中" : "进行中"}
-                          {total > 0 ? ` · 分组 ${done}/${total}` : ""} · 已扫描 {files} 个文件
-                        </div>
-                      );
-                    })()}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button variant="outline" size="sm" onClick={() => void handleTest(source)} disabled={busy}>
-                      {busy ? <Spinner size={13} /> : <IconCheck size={14} />}
-                      测试
-                    </Button>
-                    {source.kind !== "upload" ? (
-                      <Button variant="outline" size="sm" onClick={() => void handleScan(source)} disabled={busy || !source.enabled}>
-                        {busy ? <Spinner size={13} /> : <IconServer size={14} />}
-                        扫描
-                      </Button>
-                    ) : null}
-                    {isAdmin ? (
-                      <>
-                        <Button variant="ghost" size="sm" onClick={() => openEdit(source)} disabled={busy}>
-                          编辑
-                        </Button>
-                        {!source.builtin ? (
-                          <Button variant="ghost" size="sm" onClick={() => void handleDelete(source)} disabled={busy}>
-                            <IconClose size={14} />
-                            {source.enabled ? "停用/删除" : "删除"}
-                          </Button>
-                        ) : null}
-                      </>
-                    ) : null}
-                  </div>
+      {paged.length > 0 && view === "card" ? (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {paged.map((source) => {
+            const busy = busyId === source.id;
+            return (
+              <div key={source.id} className="card flex flex-col gap-2.5 p-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="mr-1 text-[14px] font-semibold text-ink">
+                    {sourceDisplayName(source.name, source.kind)}
+                  </span>
                 </div>
-              );
-            })}
+                <div className="flex flex-wrap items-center gap-1.5">{renderSourceBadges(source)}</div>
+                <div className="meta-mono break-all">{configSummary(source)}</div>
+                <div className="meta-mono flex flex-wrap gap-2">
+                  <span>状态 {source.status}</span>
+                  {source.last_scan_at ? <span>· 最近扫描 {formatRelative(source.last_scan_at)}</span> : null}
+                  {source.last_error ? <span className="text-danger">· {source.last_error}</span> : null}
+                </div>
+                {renderScanStatus(source)}
+                <div className="hairline mt-auto flex flex-wrap items-center justify-end gap-1.5 pt-3">
+                  {renderSourceActions(source, busy)}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {paged.length > 0 && view === "table" ? (
+        <Card padded={false} className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[1040px] border-collapse text-left text-[12.5px]">
+              <thead>
+                <tr className="border-b border-line bg-surface2/60 text-[11.5px] text-ink3">
+                  <th className="px-4 py-2.5 font-medium">名称</th>
+                  <th className="px-3 py-2.5 font-medium">类型</th>
+                  <th className="px-3 py-2.5 font-medium">可见范围</th>
+                  <th className="px-3 py-2.5 font-medium">入库策略</th>
+                  <th className="px-3 py-2.5 font-medium">状态</th>
+                  <th className="px-3 py-2.5 font-medium">最近扫描</th>
+                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paged.map((source) => {
+                  const busy = busyId === source.id;
+                  return (
+                    <tr key={source.id} className="border-b border-line/70 align-top transition-colors hover:bg-surface2/40">
+                      <td className="max-w-[270px] px-4 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-ink">{sourceDisplayName(source.name, source.kind)}</span>
+                          {!source.enabled ? <Badge tone="danger">已停用</Badge> : null}
+                          {source.builtin ? <Badge>内置</Badge> : null}
+                        </div>
+                        <div className="meta-mono mt-1 break-all">{configSummary(source)}</div>
+                        {renderScanStatus(source)}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <Badge tone={source.kind === "upload" ? "accent" : "neutral"}>{KIND_LABEL[source.kind]}</Badge>
+                      </td>
+                      <td className="px-3 py-2.5 text-ink2">
+                        {source.visibility === "public" ? "全员可读" : "受限"}
+                      </td>
+                      <td className="px-3 py-2.5 text-ink2">{reviewPolicyLabel(source)}</td>
+                      <td className="px-3 py-2.5">
+                        <span className="meta-mono">{source.status}</span>
+                        {source.last_error ? <div className="mt-0.5 break-all text-[11.5px] text-danger">{source.last_error}</div> : null}
+                      </td>
+                      <td className="meta-mono px-3 py-2.5">
+                        {source.last_scan_at ? formatRelative(source.last_scan_at) : "—"}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <div className="flex justify-end">{renderSourceActions(source, busy)}</div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
+        </Card>
+      ) : null}
+
+      {paged.length > 0 ? (
+        <div className="mt-3 overflow-hidden rounded-[12px] border border-line bg-surface">
           <Pagination
             total={filtered.length}
             page={safePage}
@@ -556,8 +633,9 @@ export default function SourcesPage() {
             onPageSizeChange={setPageSize}
             pageSizeOptions={TABLE_PAGE_SIZES}
             storageKey="sources"
+            className="border-t-0"
           />
-        </Card>
+        </div>
       ) : null}
 
       <Modal

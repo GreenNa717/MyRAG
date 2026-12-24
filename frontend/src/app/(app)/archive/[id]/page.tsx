@@ -36,6 +36,7 @@ import {
   TABLE_PAGE_SIZES,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
+import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { archiveProject, getProject, reindexProject } from "@/lib/api";
 import {
   DOC_TYPE_LABEL,
@@ -66,6 +67,7 @@ export default function ProjectDetailPage() {
   const [fileType, setFileType] = useState("all");
   const [fileStatus, setFileStatus] = useState("all");
   const [filePage, setFilePage] = useState(1);
+  const [fileView, setFileView] = usePersistentView("archive-files", "table");
   const [filePageSize, setFilePageSize] = usePersistentPageSize(
     `project-files-${projectId}`,
     TABLE_PAGE_SIZES,
@@ -128,7 +130,7 @@ export default function ProjectDetailPage() {
     safeFilePage * filePageSize,
   );
 
-  useEffect(() => setFilePage(1), [fileKeyword, fileType, fileStatus, filePageSize]);
+  useEffect(() => setFilePage(1), [fileKeyword, fileType, fileStatus, filePageSize, fileView]);
 
   async function retryIndex() {
     setRetrying(true);
@@ -339,6 +341,7 @@ export default function ProjectDetailPage() {
               <option value="processing">处理中</option>
               <option value="failed">失败</option>
             </Select>
+            <ViewToggle value={fileView} onChange={setFileView} />
           </div>
         </div>
 
@@ -365,6 +368,69 @@ export default function ProjectDetailPage() {
               </Button>
             }
           />
+        ) : fileView === "card" ? (
+          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+            {pagedFiles.map((file) => (
+              <div key={file.id} className="card flex min-w-0 flex-col gap-2 p-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-medium text-ink" title={file.file_name}>
+                      {file.file_name}
+                    </div>
+                    <div className="meta-mono mt-0.5 line-clamp-2 break-all leading-relaxed">
+                      {file.relative_path}
+                    </div>
+                  </div>
+                  <Badge tone={indexTone(file.index_status)} className="shrink-0 whitespace-nowrap">
+                    {INDEX_STATUS_LABEL[file.index_status] ?? file.index_status}
+                  </Badge>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone={docTypeTone(file.doc_type)}>
+                    {DOC_TYPE_LABEL[file.doc_type] ?? file.doc_type}
+                  </Badge>
+                  {file.version_no > 1 ? <Badge tone="violet">v{file.version_no}</Badge> : null}
+                  {file.active_version && file.active_version !== file.version_no ? (
+                    <Badge tone="ok">当前检索 v{file.active_version}</Badge>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="cursor-pointer text-[11.5px] text-accent underline-offset-4 hover:underline"
+                    aria-label={`查看 ${file.file_name} 文件履历`}
+                    onClick={() => setHistory(file)}
+                  >
+                    {(file.version_count ?? 0) > 1 ? `${file.version_count} 个版本` : "文件履历"}
+                  </button>
+                </div>
+
+                <div className="text-[11.5px] leading-relaxed text-ink2">
+                  {formatBytes(file.file_size)}
+                  {file.pages_total || file.pages_done ? (
+                    <> · 页/单元 {file.pages_done ?? 0}/{file.pages_total ?? 0}</>
+                  ) : null}
+                  {file.chunks_count ? <> · 分块 {file.chunks_count}</> : null}
+                  {file.parse_engine ? <> · {file.parse_engine}</> : null}
+                  {file.job_status === "running" ? <> · 索引中…</> : null}
+                  {file.ocr_needed ? <> · 待识别 {file.ocr_needed} 页</> : null}
+                  {Number(file.job_progress?.ocr_success_units ?? file.content_metrics?.ocr_success_units ?? 0) > 0 ? (
+                    <> · OCR 已提取 {file.job_progress?.ocr_success_units ?? file.content_metrics.ocr_success_units} 页</>
+                  ) : null}
+                </div>
+
+                {file.related_files?.length ? (
+                  <div>
+                    <RelatedLinks links={file.related_files.slice(0, 3)} onOpen={setPreview} />
+                  </div>
+                ) : null}
+                {file.error_msg || file.job_error ? (
+                  <div className="break-all text-[11.5px] leading-relaxed text-danger">
+                    {file.job_error ?? file.error_msg}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
         ) : (
           <ul>
             {pagedFiles.map((file, index) => (

@@ -16,7 +16,7 @@ import { Badge, projectTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, EmptyState, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock, Spinner } from "@/components/ui/feedback";
-import { Field, Input, Segmented, Select, Textarea } from "@/components/ui/form";
+import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import {
   IconArrowRight,
   IconChat,
@@ -33,6 +33,7 @@ import {
   TABLE_PAGE_SIZES,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
+import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { createProject, listProjects } from "@/lib/api";
 import { PROJECT_STATUS_LABEL, formatRelative, truncate } from "@/lib/format";
 import type { ProjectCard as ProjectCardType } from "@/lib/types";
@@ -49,7 +50,7 @@ export default function ArchivePage() {
   const [keyword, setKeyword] = useState("");
   const [year, setYear] = useState<string>(ALL_YEARS);
   const [status, setStatus] = useState<string>("all");
-  const [view, setView] = useState<"card" | "table">("card");
+  const [view, setView] = usePersistentView("archive", "card");
   const [page, setPage] = useState(1);
   const [uploadOpen, setUploadOpen] = useState(false);
 
@@ -200,15 +201,7 @@ export default function ArchivePage() {
             <option value="archived">已归档</option>
             <option value="pending_review">待审核</option>
           </Select>
-          <Segmented
-            value={view}
-            onChange={setView}
-            options={[
-              { value: "card", label: "卡片视图" },
-              { value: "table", label: "表格视图" },
-            ]}
-            size="sm"
-          />
+          <ViewToggle value={view} onChange={setView} />
         </div>
       </div>
 
