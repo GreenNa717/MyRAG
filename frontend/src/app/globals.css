@@ -132,6 +132,34 @@
   --blue-soft: rgba(245, 194, 107, 0.15);
 }
 
+/* ---------- 品牌标志（两张遮罩分别染成当前文字色与强调色） ---------- */
+.brand-logo {
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.brand-logo-stroke,
+.brand-logo-dot {
+  position: absolute;
+  inset: 0;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+.brand-logo-stroke {
+  background-color: var(--ink);
+  -webkit-mask-image: url("/logo-stroke.png");
+  mask-image: url("/logo-stroke.png");
+}
+.brand-logo-dot {
+  background-color: var(--accent);
+  -webkit-mask-image: url("/logo-dot.png");
+  mask-image: url("/logo-dot.png");
+}
+
 /* ---------- 开关配色（低饱和雾蓝，避免高饱和强调色大面积铺开） ---------- */
 :root {
   --toggle-on: #6d8caf;

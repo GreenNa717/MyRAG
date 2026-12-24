@@ -15,6 +15,7 @@ import { useCurrentUser } from "@/components/session-provider";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { LogoMark } from "@/components/ui/logo";
 import {
   IconArchive,
   IconChat,
@@ -87,15 +88,23 @@ function isActive(pathname: string, href: string): boolean {
 function Brand({ compact = false }: { compact?: boolean }) {
   if (compact) {
     return (
-      <span className="flex h-8 w-8 items-center justify-center rounded-[9px] bg-ink text-[13px] font-bold text-bg">
-        M
-      </span>
+      <Link
+        href="/"
+        title="回到首页"
+        aria-label="MyRAG 首页"
+        className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-line bg-surface2/60 transition-colors duration-150 hover:border-line2 hover:bg-surface2"
+      >
+        <LogoMark size={28} decorative />
+      </Link>
     );
   }
   return (
-    <Link href="/" className="group flex min-w-0 flex-col" title="回到首页">
-      <span className="text-[19px] font-bold leading-tight tracking-tight text-ink">MyRAG</span>
-      <span className="text-[11.5px] text-ink3">通用 RAG 知识库</span>
+    <Link href="/" className="group flex min-w-0 items-center gap-2.5" title="回到首页">
+      <LogoMark size={32} decorative />
+      <span className="flex min-w-0 flex-col">
+        <span className="text-[19px] font-bold leading-tight tracking-tight text-ink">MyRAG</span>
+        <span className="text-[11.5px] text-ink3">通用 RAG 知识库</span>
+      </span>
     </Link>
   );
 }
@@ -249,8 +258,8 @@ export function AppShell({
           collapsed ? "w-[64px] px-2 py-3.5" : "w-[220px] px-3 py-3.5",
         )}
       >
-        <div className={cn("flex items-center gap-2", collapsed ? "flex-col justify-center" : "justify-between px-1")}>
-          {!collapsed ? <Brand /> : null}
+        <div className={cn("flex items-center gap-2", collapsed ? "flex-col justify-center gap-1.5" : "justify-between px-1")}>
+          <Brand compact={collapsed} />
           <button
             type="button"
             onClick={toggleCollapsed}

@@ -1,6 +1,7 @@
 "use client";
 
 import { CSSProperties, useRef } from "react";
+import { LogoMark } from "@/components/ui/logo";
 import DraftingMargins from "./DraftingMargins";
 import { useLandingAnimation } from "./useLandingAnimation";
 
@@ -29,8 +30,9 @@ export default function LandingPage() {
 
       <header className="topbar">
         <a className="brand" data-draw="ingest" href="/" aria-label="MyRAG 首页">
+          <LogoMark size={26} decorative />
           <b>MyRAG</b>
-          <span>RAG KNOWLEDGE BASE · 1.0</span>
+          <span className="brand-sub">RAG KNOWLEDGE BASE · 1.0</span>
         </a>
         <div className="top-actions">
           <nav className="top-links" data-draw="chunk" aria-label="页面导航">
@@ -746,10 +748,11 @@ export default function LandingPage() {
       <footer>
         <div className="wrap footer-grid">
           <div className="footer-brand" data-draw="ingest">
+            <LogoMark size={26} decorative />
             <b className="tw" data-speed="10">
               MyRAG
             </b>
-            <span className="tw" data-speed="7">
+            <span className="footer-brand-sub tw" data-speed="7">
               资料只读 · 引用可查
             </span>
           </div>

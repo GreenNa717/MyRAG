@@ -132,7 +132,7 @@
 
   .brand {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 10px;
 
     b {
@@ -140,7 +140,7 @@
       letter-spacing: 0.03em;
     }
 
-    span {
+    .brand-sub {
       font: 11px/1 var(--mono);
       color: var(--ink-3);
       letter-spacing: 0.1em;
@@ -208,7 +208,7 @@
       font-size: 11px;
     }
 
-    .brand span {
+    .brand .brand-sub {
       display: none;
     }
   }
@@ -2059,7 +2059,7 @@
 
   .footer-brand {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 12px;
 
     b {
@@ -2067,7 +2067,7 @@
       color: var(--ink);
     }
 
-    span {
+    .footer-brand-sub {
       color: var(--ink-3);
     }
   }

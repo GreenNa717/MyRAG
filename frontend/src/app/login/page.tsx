@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Alert, Spinner } from "@/components/ui/feedback";
 import { Field, Input, Segmented } from "@/components/ui/form";
+import { LogoMark } from "@/components/ui/logo";
 import { login, register } from "@/lib/api";
 import { isLoggedIn, saveSession } from "@/lib/session";
 
@@ -103,9 +104,12 @@ export default function LoginPage() {
       {/* 极淡的图纸网格只作背景氛围，不参与交互 */}
       <div className="pointer-events-none absolute inset-0 blueprint opacity-30" aria-hidden="true" />
 
-      <Link href="/" className="relative mb-8 flex items-baseline gap-2" title="返回首页">
-        <span className="text-[24px] font-bold tracking-tight text-ink">MyRAG</span>
-        <span className="text-[12px] font-medium text-ink3">KNOWLEDGE BASE</span>
+      <Link href="/" className="relative mb-8 flex items-center gap-2.5" title="返回首页">
+        <LogoMark size={36} decorative />
+        <span className="flex items-baseline gap-2">
+          <span className="text-[24px] font-bold tracking-tight text-ink">MyRAG</span>
+          <span className="text-[12px] font-medium text-ink3">KNOWLEDGE BASE</span>
+        </span>
       </Link>
 
       <Card className="relative w-full max-w-[420px] p-7">
