@@ -132,6 +132,34 @@
   --blue-soft: rgba(245, 194, 107, 0.15);
 }
 
+/* ---------- 开关配色（低饱和雾蓝，避免高饱和强调色大面积铺开） ---------- */
+:root {
+  --toggle-on: #6d8caf;
+  --toggle-knob: #ffffff;
+}
+:root[data-theme="night"] {
+  --toggle-on: #476f96;
+  --toggle-knob: #e9f1fa;
+}
+:root[data-accent="teal"] {
+  --toggle-on: #5f8f89;
+}
+:root[data-accent="violet"] {
+  --toggle-on: #8073a6;
+}
+:root[data-accent="amber"] {
+  --toggle-on: #9b7d52;
+}
+:root[data-theme="night"][data-accent="teal"] {
+  --toggle-on: #3f7873;
+}
+:root[data-theme="night"][data-accent="violet"] {
+  --toggle-on: #625888;
+}
+:root[data-theme="night"][data-accent="amber"] {
+  --toggle-on: #7d684a;
+}
+
 /* ---------- 界面与阅读个性化变量 ---------- */
 :root {
   --page-max-width: 1440px;
@@ -162,6 +190,8 @@
   --color-line2: var(--line-strong);
   --color-accent: var(--accent);
   --color-accent-soft: var(--accent-soft);
+  --color-toggle: var(--toggle-on);
+  --color-toggle-knob: var(--toggle-knob);
   --color-geometry: var(--geometry);
   --color-ok: var(--ok);
   --color-ok-soft: var(--ok-soft);
