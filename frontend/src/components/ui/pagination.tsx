@@ -7,7 +7,7 @@
  * 每页条数偏好可按 storageKey 记忆到 localStorage；切换时自动回到第 1 页由父组件处理。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { cn } from "@/lib/cn";
 
@@ -21,6 +21,18 @@ export const PAGE_SIZE_MAX = 500;
 function clampPageSize(value: number): number {
   if (!Number.isFinite(value)) return PAGE_SIZE_MIN;
   return Math.max(PAGE_SIZE_MIN, Math.min(PAGE_SIZE_MAX, Math.trunc(value)));
+}
+
+/**
+ * 把每页条数向上补齐为网格列数的整数倍，
+ * 让卡片视图在还有下一页时每一行都排满，不会末行缺卡。
+ */
+export function alignPageSize(size: number, columns: number): number {
+  const cols = Math.max(1, Math.trunc(columns) || 1);
+  const base = clampPageSize(size);
+  if (cols <= 1) return base;
+  const maxAligned = Math.max(cols, Math.floor(PAGE_SIZE_MAX / cols) * cols);
+  return Math.min(Math.ceil(base / cols) * cols, maxAligned);
 }
 
 /** 读取/写入按页面记忆的每页条数偏好，允许任意 1–500 的自定义条数。 */
@@ -43,33 +55,39 @@ export function usePersistentPageSize(
     }
   }, [storageKey]);
 
-  function update(size: number) {
-    const next = clampPageSize(size);
-    setPageSize(next);
-    try {
-      localStorage.setItem(`myrag_page_size_${storageKey}`, String(next));
-    } catch {
-      // 忽略存储异常
-    }
-  }
+  const update = useCallback(
+    (size: number) => {
+      const next = clampPageSize(size);
+      setPageSize(next);
+      try {
+        localStorage.setItem(`myrag_page_size_${storageKey}`, String(next));
+      } catch {
+        // 忽略存储异常
+      }
+    },
+    [storageKey],
+  );
 
   return [pageSize, update];
 }
 
-/** 每页条数自定义输入框：右侧带上下微调按钮。 */
+/** 每页条数自定义输入框：右侧带上下微调按钮，卡片视图按列数步进并补齐整行。 */
 function PageSizeInput({
   pageSize,
+  stepSize = 1,
   onChange,
 }: {
   pageSize: number;
+  stepSize?: number;
   onChange: (size: number) => void;
 }) {
   const [text, setText] = useState(String(pageSize));
+  const step = Math.max(1, stepSize);
 
   useEffect(() => setText(String(pageSize)), [pageSize]);
 
   function commit(value: number) {
-    const next = clampPageSize(value);
+    const next = alignPageSize(value, step);
     setText(String(next));
     onChange(next);
   }
@@ -80,9 +98,9 @@ function PageSizeInput({
     else setText(String(pageSize));
   }
 
-  function step(delta: number) {
+  function stepBy(delta: number) {
     const parsed = Number.parseInt(text, 10);
-    commit((Number.isFinite(parsed) ? parsed : pageSize) + delta);
+    commit((Number.isFinite(parsed) ? parsed : pageSize) + delta * step);
   }
 
   return (
@@ -93,7 +111,11 @@ function PageSizeInput({
           value={text}
           inputMode="numeric"
           aria-label="每页显示条数"
-          title={`自定义每页条数（${PAGE_SIZE_MIN}–${PAGE_SIZE_MAX}）`}
+          title={
+            step > 1
+              ? `自定义每页条数（${PAGE_SIZE_MIN}–${PAGE_SIZE_MAX}），卡片视图会自动补齐为当前列数的整行`
+              : `自定义每页条数（${PAGE_SIZE_MIN}–${PAGE_SIZE_MAX}）`
+          }
           onChange={(event) => setText(event.target.value.replace(/[^\d]/g, "").slice(0, 3))}
           onBlur={commitText}
           onKeyDown={(event) => {
@@ -102,10 +124,10 @@ function PageSizeInput({
               event.currentTarget.blur();
             } else if (event.key === "ArrowUp") {
               event.preventDefault();
-              step(1);
+              stepBy(1);
             } else if (event.key === "ArrowDown") {
               event.preventDefault();
-              step(-1);
+              stepBy(-1);
             }
           }}
           className="tnum h-full w-full rounded-[7px] bg-transparent pl-2 pr-6 text-[12px] text-ink outline-none"
@@ -114,7 +136,7 @@ function PageSizeInput({
           <button
             type="button"
             aria-label="每页条数增加"
-            onClick={() => step(1)}
+            onClick={() => stepBy(1)}
             className="flex h-[10px] w-4 items-center justify-center text-ink3 transition-colors hover:bg-surface2 hover:text-ink"
           >
             <IconChevronDown size={9} className="rotate-180" />
@@ -122,7 +144,7 @@ function PageSizeInput({
           <button
             type="button"
             aria-label="每页条数减少"
-            onClick={() => step(-1)}
+            onClick={() => stepBy(-1)}
             className="flex h-[10px] w-4 items-center justify-center border-t border-line text-ink3 transition-colors hover:bg-surface2 hover:text-ink"
           >
             <IconChevronDown size={9} />
@@ -152,6 +174,7 @@ export function Pagination({
   pageSize,
   onPageChange,
   onPageSizeChange,
+  pageSizeStep = 1,
   pageSizeOptions = TABLE_PAGE_SIZES,
   storageKey,
   className,
@@ -162,6 +185,7 @@ export function Pagination({
   pageSize: number;
   onPageChange: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
+  pageSizeStep?: number;
   pageSizeOptions?: readonly number[];
   storageKey?: string;
   className?: string;
@@ -275,7 +299,7 @@ export function Pagination({
         ) : null}
 
         {onPageSizeChange ? (
-          <PageSizeInput pageSize={pageSize} onChange={changeSize} />
+          <PageSizeInput pageSize={pageSize} stepSize={pageSizeStep} onChange={changeSize} />
         ) : null}
       </div>
     </div>

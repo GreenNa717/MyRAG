@@ -26,9 +26,10 @@ import { Modal } from "@/components/ui/modal";
 import {
   Pagination,
   TABLE_PAGE_SIZES,
+  alignPageSize,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
-import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
+import { useGridColumns, usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { createUser, listUsers, updateUser } from "@/lib/api";
 import { formatRelative } from "@/lib/format";
 import type { User } from "@/lib/types";
@@ -66,8 +67,10 @@ export default function MembersPage() {
   const [view, setView] = usePersistentView("members", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("members", TABLE_PAGE_SIZES, 10);
+  const { ref: cardGridRef, columns: cardColumns } = useGridColumns<HTMLDivElement>();
+  const effectivePageSize = view === "card" ? alignPageSize(pageSize, cardColumns) : pageSize;
 
-  useEffect(() => setPage(1), [keyword, roleFilter, statusFilter, pageSize, view]);
+  useEffect(() => setPage(1), [keyword, roleFilter, statusFilter, effectivePageSize, view]);
 
   const filteredMembers = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -82,9 +85,12 @@ export default function MembersPage() {
     });
   }, [members, keyword, roleFilter, statusFilter]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredMembers.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(filteredMembers.length / effectivePageSize));
   const safePage = Math.min(page, totalPages);
-  const pagedMembers = filteredMembers.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const pagedMembers = filteredMembers.slice(
+    (safePage - 1) * effectivePageSize,
+    safePage * effectivePageSize,
+  );
 
   /** 拉取成员列表。 */
   const load = useCallback(async () => {
@@ -329,7 +335,7 @@ export default function MembersPage() {
               }
             />
           ) : view === "card" ? (
-            <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+            <div ref={cardGridRef} className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
               {pagedMembers.map((member) => {
                 const graduated = member.status === "graduated";
                 const busy = busyId === member.id;
@@ -408,9 +414,10 @@ export default function MembersPage() {
           <Pagination
             total={filteredMembers.length}
             page={safePage}
-            pageSize={pageSize}
+            pageSize={effectivePageSize}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
+            pageSizeStep={view === "card" ? cardColumns : 1}
             pageSizeOptions={TABLE_PAGE_SIZES}
             storageKey="members"
           />

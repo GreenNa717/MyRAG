@@ -34,9 +34,10 @@ import { Modal } from "@/components/ui/modal";
 import {
   Pagination,
   TABLE_PAGE_SIZES,
+  alignPageSize,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
-import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
+import { useGridColumns, usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { archiveProject, getProject, reindexProject } from "@/lib/api";
 import {
   DOC_TYPE_LABEL,
@@ -73,6 +74,9 @@ export default function ProjectDetailPage() {
     TABLE_PAGE_SIZES,
     20,
   );
+  const { ref: fileGridRef, columns: fileColumns } = useGridColumns<HTMLDivElement>();
+  const effectiveFilePageSize =
+    fileView === "card" ? alignPageSize(filePageSize, fileColumns) : filePageSize;
 
   /** 拉取项目详情。 */
   const load = useCallback(async () => {
@@ -123,14 +127,17 @@ export default function ProjectDetailPage() {
     });
   }, [project, fileKeyword, fileType, fileStatus]);
 
-  const totalFilePages = Math.max(1, Math.ceil(filteredFiles.length / filePageSize));
+  const totalFilePages = Math.max(1, Math.ceil(filteredFiles.length / effectiveFilePageSize));
   const safeFilePage = Math.min(filePage, totalFilePages);
   const pagedFiles = filteredFiles.slice(
-    (safeFilePage - 1) * filePageSize,
-    safeFilePage * filePageSize,
+    (safeFilePage - 1) * effectiveFilePageSize,
+    safeFilePage * effectiveFilePageSize,
   );
 
-  useEffect(() => setFilePage(1), [fileKeyword, fileType, fileStatus, filePageSize, fileView]);
+  useEffect(
+    () => setFilePage(1),
+    [fileKeyword, fileType, fileStatus, effectiveFilePageSize, fileView],
+  );
 
   async function retryIndex() {
     setRetrying(true);
@@ -369,7 +376,7 @@ export default function ProjectDetailPage() {
             }
           />
         ) : fileView === "card" ? (
-          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+          <div ref={fileGridRef} className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
             {pagedFiles.map((file) => (
               <div key={file.id} className="card flex min-w-0 flex-col gap-2 p-3.5">
                 <div className="flex items-start justify-between gap-2">
@@ -502,9 +509,10 @@ export default function ProjectDetailPage() {
           <Pagination
             total={filteredFiles.length}
             page={safeFilePage}
-            pageSize={filePageSize}
+            pageSize={effectiveFilePageSize}
             onPageChange={setFilePage}
             onPageSizeChange={setFilePageSize}
+            pageSizeStep={fileView === "card" ? fileColumns : 1}
             pageSizeOptions={TABLE_PAGE_SIZES}
             storageKey={`project-files-${projectId}`}
           />

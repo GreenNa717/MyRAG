@@ -14,9 +14,10 @@ import { IconArchive, IconCompass, IconCompare, IconRefresh } from "@/components
 import {
   CARD_PAGE_SIZES,
   Pagination,
+  alignPageSize,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
-import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
+import { useGridColumns, usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { compareProjects, listProjects } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { CompareResult, ProjectCard, ProjectCitation } from "@/lib/types";
@@ -41,8 +42,10 @@ function CompareWorkspace() {
   const [view, setView] = usePersistentView("compare-picker", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("compare-picker", CARD_PAGE_SIZES, 12);
+  const { ref: cardGridRef, columns: cardColumns } = useGridColumns<HTMLDivElement>();
+  const effectivePageSize = view === "card" ? alignPageSize(pageSize, cardColumns) : pageSize;
 
-  useEffect(() => setPage(1), [query, pageSize, view]);
+  useEffect(() => setPage(1), [query, effectivePageSize, view]);
 
   /** 刷新时重新核验选项。过期请求不得覆盖新选择或保留已不可见的原文。 */
   const load = useCallback(async (initial: string[], auto: boolean) => {
@@ -112,9 +115,12 @@ function CompareWorkspace() {
 
   const matches = projects.filter((p) => picked.includes(p.id) ||
     [p.name, p.year, p.track, p.competition, ...p.tags].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const totalPages = Math.max(1, Math.ceil(matches.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(matches.length / effectivePageSize));
   const safePage = Math.min(page, totalPages);
-  const pagedMatches = matches.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const pagedMatches = matches.slice(
+    (safePage - 1) * effectivePageSize,
+    safePage * effectivePageSize,
+  );
 
   return (
     <div className="page-wrap pb-12">
@@ -144,7 +150,7 @@ function CompareWorkspace() {
               <ViewToggle value={view} onChange={setView} />
             </div>
             {view === "card" ? (
-              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <div ref={cardGridRef} className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {pagedMatches.map((p) => {
                   const order = picked.indexOf(p.id);
                   return (
@@ -214,9 +220,10 @@ function CompareWorkspace() {
               <Pagination
                 total={matches.length}
                 page={safePage}
-                pageSize={pageSize}
+                pageSize={effectivePageSize}
                 onPageChange={setPage}
                 onPageSizeChange={setPageSize}
+                pageSizeStep={view === "card" ? cardColumns : 1}
                 pageSizeOptions={CARD_PAGE_SIZES}
                 storageKey="compare-picker"
                 className="mt-3 rounded-[10px] border border-line px-3"

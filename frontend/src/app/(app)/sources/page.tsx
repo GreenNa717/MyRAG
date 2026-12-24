@@ -20,9 +20,10 @@ import { Modal } from "@/components/ui/modal";
 import {
   Pagination,
   TABLE_PAGE_SIZES,
+  alignPageSize,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
-import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
+import { useGridColumns, usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import {
   createSource,
   deleteSource,
@@ -205,6 +206,8 @@ export default function SourcesPage() {
   const [view, setView] = usePersistentView("sources", "card");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = usePersistentPageSize("sources", TABLE_PAGE_SIZES, 10);
+  const { ref: cardGridRef, columns: cardColumns } = useGridColumns<HTMLDivElement>();
+  const effectivePageSize = view === "card" ? alignPageSize(pageSize, cardColumns) : pageSize;
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<DataSource | null>(null);
@@ -296,11 +299,11 @@ export default function SourcesPage() {
     );
   }, [sources, query]);
 
-  useEffect(() => setPage(1), [query, pageSize, view]);
+  useEffect(() => setPage(1), [query, effectivePageSize, view]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / effectivePageSize));
   const safePage = Math.min(page, totalPages);
-  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const paged = filtered.slice((safePage - 1) * effectivePageSize, safePage * effectivePageSize);
 
   function openCreate() {
     setEditing(null);
@@ -541,7 +544,7 @@ export default function SourcesPage() {
       ) : null}
 
       {paged.length > 0 && view === "card" ? (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <div ref={cardGridRef} className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {paged.map((source) => {
             const busy = busyId === source.id;
             return (
@@ -628,9 +631,10 @@ export default function SourcesPage() {
           <Pagination
             total={filtered.length}
             page={safePage}
-            pageSize={pageSize}
+            pageSize={effectivePageSize}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
+            pageSizeStep={view === "card" ? cardColumns : 1}
             pageSizeOptions={TABLE_PAGE_SIZES}
             storageKey="sources"
             className="border-t-0"

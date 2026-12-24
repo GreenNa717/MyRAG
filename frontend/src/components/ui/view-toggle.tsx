@@ -5,7 +5,7 @@
  * 悬停提示与无障碍标签保留文字说明，并按页面记忆到 localStorage。
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 
 import { Segmented } from "./form";
 import { IconGrid, IconList } from "./icons";
@@ -37,6 +37,33 @@ export function usePersistentView(
   }
 
   return [view, update];
+}
+
+/**
+ * 测量卡片网格当前实际列数（随响应式断点变化），
+ * 返回绑定到网格容器的 ref 与列数，用于把每页条数补齐成整行。
+ */
+export function useGridColumns<T extends HTMLElement>() {
+  const [node, setNode] = useState<T | null>(null);
+  const [columns, setColumns] = useState(1);
+  const ref = useCallback((element: T | null) => setNode(element), []);
+
+  useLayoutEffect(() => {
+    const grid = node;
+    if (!grid) return;
+    function measure(target: T) {
+      const template = window.getComputedStyle(target).gridTemplateColumns;
+      const count = template && template !== "none" ? template.split(/\s+/).filter(Boolean).length : 1;
+      setColumns((prev) => (prev === count ? prev : Math.max(1, count)));
+    }
+    measure(grid);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measure(grid));
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [node]);
+
+  return { ref, columns };
 }
 
 export function ViewToggle({

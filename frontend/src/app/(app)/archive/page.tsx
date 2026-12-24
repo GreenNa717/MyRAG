@@ -31,9 +31,10 @@ import {
   CARD_PAGE_SIZES,
   Pagination,
   TABLE_PAGE_SIZES,
+  alignPageSize,
   usePersistentPageSize,
 } from "@/components/ui/pagination";
-import { usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
+import { useGridColumns, usePersistentView, ViewToggle } from "@/components/ui/view-toggle";
 import { createProject, listProjects } from "@/lib/api";
 import { PROJECT_STATUS_LABEL, formatRelative, truncate } from "@/lib/format";
 import type { ProjectCard as ProjectCardType } from "@/lib/types";
@@ -61,7 +62,8 @@ export default function ArchivePage() {
 
   const [cardPageSize, setCardPageSize] = usePersistentPageSize("archive-cards", CARD_PAGE_SIZES, 12);
   const [tablePageSize, setTablePageSize] = usePersistentPageSize("archive-tables", TABLE_PAGE_SIZES, 20);
-  const pageSize = view === "card" ? cardPageSize : tablePageSize;
+  const { ref: cardGridRef, columns: cardColumns } = useGridColumns<HTMLDivElement>();
+  const pageSize = view === "card" ? alignPageSize(cardPageSize, cardColumns) : tablePageSize;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -237,7 +239,7 @@ export default function ArchivePage() {
       ) : null}
 
       {filtered.length > 0 && view === "card" ? (
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+        <div ref={cardGridRef} className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
           {paged.map((project) => {
             const ready = project.ready_count ?? 0;
             const processing = project.processing_count ?? 0;
@@ -394,6 +396,7 @@ export default function ArchivePage() {
             pageSize={pageSize}
             onPageChange={setPage}
             onPageSizeChange={view === "card" ? setCardPageSize : setTablePageSize}
+            pageSizeStep={view === "card" ? cardColumns : 1}
             pageSizeOptions={view === "card" ? CARD_PAGE_SIZES : TABLE_PAGE_SIZES}
             storageKey={view === "card" ? "archive-cards" : "archive-tables"}
             className="border-t-0"
