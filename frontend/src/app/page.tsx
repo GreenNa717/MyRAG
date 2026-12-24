@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 const SESSION_COOKIE = "myrag_session";
 
 /**
- * 首帧前兜底主题：用户没有保存过主题时，首页默认使用「夜幕」；
+ * 首帧前兜底主题：用户没有保存过主题时，首页默认使用深色主题；
  * 有保存记录时沿用 localStorage，避免首页与应用主题不一致。
  */
 const THEME_FALLBACK_SCRIPT = `(function(){try{var t=localStorage.getItem("myrag_theme");var r=document.documentElement;if(t!=="paper"&&t!=="night"){r.setAttribute("data-theme","night");}}catch(e){}})();`;

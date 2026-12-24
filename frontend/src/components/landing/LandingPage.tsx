@@ -40,7 +40,7 @@ export default function LandingPage() {
             <a href="#themes">主题</a>
           </nav>
           <button className="tbtn" id="btn-theme" data-draw="verify" type="button">
-            <span>◐ 宣纸</span>
+            <span>◐ 浅色</span>
           </button>
           <a className="tbtn tbtn-primary" data-draw="cite" href="/login">
             进入知识库 →
@@ -600,7 +600,7 @@ export default function LandingPage() {
                 两套主题，各有其时
               </h2>
               <p className="tw" data-speed="7">
-                夜幕适合查代码，宣纸适合读长文。
+                深色适合查代码，浅色适合读长文。
               </p>
             </div>
 
@@ -614,7 +614,7 @@ export default function LandingPage() {
                   aria-pressed="true"
                   type="button"
                 >
-                  <span className="theme-name">夜幕 · 深海蓝图</span>
+                  <span className="theme-name">深色主题 · 深海蓝图</span>
                   <span className="theme-desc">墨蓝底，青蓝主色</span>
                   <span className="theme-dots" aria-hidden="true">
                     <i style={{ background: "#091321" }} />
@@ -631,7 +631,7 @@ export default function LandingPage() {
                   aria-pressed="false"
                   type="button"
                 >
-                  <span className="theme-name">宣纸 · 冷调霜白</span>
+                  <span className="theme-name">浅色主题 · 冷调霜白</span>
                   <span className="theme-desc">雾白底，靛蓝主色</span>
                   <span className="theme-dots" aria-hidden="true">
                     <i style={{ background: "#f1f4f8" }} />

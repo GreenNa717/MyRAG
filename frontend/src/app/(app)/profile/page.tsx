@@ -168,9 +168,9 @@ export default function ProfilePage() {
                   type="button"
                   onClick={() => setTheme(theme === "night" ? "paper" : "night")}
                   className="rounded-[6px] border border-line px-2 py-0.5 text-[12px] text-ink2 transition-colors hover:border-line2 hover:text-ink"
-                  title="点击切换宣纸 / 夜幕主题"
+                  title="点击切换浅色 / 深色主题"
                 >
-                  {theme === "night" ? "夜幕" : "宣纸"} · 点击切换
+                  {theme === "night" ? "深色" : "浅色"} · 点击切换
                 </button>
               </div>
             </div>

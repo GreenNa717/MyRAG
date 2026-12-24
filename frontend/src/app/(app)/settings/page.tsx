@@ -32,8 +32,8 @@ import {
 import type { ChatProfileInfo, DataSource, ProjectCard } from "@/lib/types";
 
 const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
-  { value: "paper", label: "宣纸" },
-  { value: "night", label: "夜幕" },
+  { value: "paper", label: "浅色" },
+  { value: "night", label: "深色" },
 ];
 
 const CHAT_WIDTH_PERCENT: Record<string, number> = {
@@ -404,7 +404,7 @@ export default function SettingsPage() {
               <div className="mt-3 flex items-center justify-between gap-2">
                 <Button size="sm">强调色按钮</Button>
                 <span className="text-[11.5px] text-ink3">
-                  {theme === "night" ? "夜幕" : "宣纸"} ·{" "}
+                  {theme === "night" ? "深色" : "浅色"} ·{" "}
                   {PALETTE_OPTIONS.find((item) => item.id === prefs.palette)?.label}
                 </span>
               </div>

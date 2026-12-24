@@ -142,7 +142,7 @@ export function useLandingAnimation(pageRef: RefObject<HTMLDivElement | null>) {
     const applyTheme = (theme: "night" | "paper", persist: boolean) => {
       root.setAttribute("data-theme", theme);
       const label = themeBtn?.querySelector("span");
-      if (label) label.textContent = theme === "night" ? "◐ 宣纸" : "◐ 夜幕";
+      if (label) label.textContent = theme === "night" ? "◐ 浅色" : "◐ 深色";
       // 同步主题展示区的选中状态
       $$("[data-theme-option]").forEach((btn) => {
         const active = btn.dataset.themeOption === theme;

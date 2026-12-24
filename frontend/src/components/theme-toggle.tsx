@@ -20,12 +20,12 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
       variant="ghost"
       size={compact ? "sm" : "md"}
       onClick={() => setTheme(theme === "night" ? "paper" : "night")}
-      aria-label={theme === "night" ? "切换到宣纸主题" : "切换到夜幕主题"}
-      title={theme === "night" ? "宣纸主题" : "夜幕主题"}
+      aria-label={theme === "night" ? "切换到浅色主题" : "切换到深色主题"}
+      title={theme === "night" ? "浅色主题" : "深色主题"}
       className="px-2"
     >
       {theme === "night" ? <IconSun size={16} /> : <IconMoon size={16} />}
-      {compact ? null : <span className="font-mono text-[11px]">{theme === "night" ? "宣纸" : "夜幕"}</span>}
+      {compact ? null : <span className="font-mono text-[11px]">{theme === "night" ? "浅色" : "深色"}</span>}
     </Button>
   );
 }
