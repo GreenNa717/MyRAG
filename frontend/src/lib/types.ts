@@ -54,6 +54,29 @@ export interface ChunkPreview {
   content: string;
 }
 
+/** 文件查看页数据。 */
+export interface FilePreview {
+  id: string;
+  file_name: string;
+  relative_path: string;
+  doc_type: "code" | "report" | "rule" | "ppt" | "other";
+  language: string | null;
+  file_size: number;
+  file_ext: string;
+  mime: string;
+  version_no: number;
+  index_status: string;
+  project_id: string | null;
+  project_name: string | null;
+  /** text=源码/文本全文，pdf/image=浏览器原生预览，document=索引提取正文，binary=仅下载 */
+  kind: "text" | "pdf" | "image" | "document" | "binary";
+  content: string | null;
+  truncated: boolean;
+  /** 内容是否来自索引分块（原始文件不可访问或文档提取正文）。 */
+  from_index: boolean;
+  note: string | null;
+}
+
 /** 对话消息的本地状态。 */
 export interface ChatMessage {
   id: string;

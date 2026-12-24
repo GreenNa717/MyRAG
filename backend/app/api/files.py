@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import mimetypes
+import re
 import shutil
 import uuid
 from datetime import UTC, datetime
@@ -21,15 +23,18 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.lexical import chunk_body
 from app.models.entities import (
+    DataSource,
     DocumentChunk,
     FileAsset,
     Project,
@@ -37,6 +42,7 @@ from app.models.entities import (
     UploadBatch,
     User,
 )
+from app.services.classify import IMAGE_EXTS, LANG_BY_EXT
 from app.services.permissions import allowed_source_ids, source_visible
 from app.services.retrieval import SEARCHABLE_PROJECT_STATUS
 from app.services.file_links import related_files
@@ -49,11 +55,24 @@ from app.services.review import (
     should_require_review,
 )
 from app.services.scanner import ScanIssue, scan_directory
-from app.services.sources.registry import get_upload_source
+from app.services.sources.base import SourceError
+from app.services.sources.registry import get_adapter, get_upload_source
 
 router = APIRouter(prefix="/api", tags=["files"])
 
 PREVIEW_LIMIT = 8000
+
+# 文件查看页：文本/源码直接展示全文（超出上限时截断并提示下载），
+# 文档类文件展示索引提取的正文，PDF/图片交给浏览器原生渲染。
+FILE_PREVIEW_BYTE_LIMIT = 2 * 1024 * 1024
+FILE_PREVIEW_CHAR_LIMIT = 200_000
+TEXT_PREVIEW_EXTS = set(LANG_BY_EXT) | {
+    ".txt", ".md", ".markdown", ".tex", ".csv", ".tsv", ".log", ".html", ".htm",
+    ".json", ".xml", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg", ".properties",
+}
+DOCUMENT_PREVIEW_EXTS = {
+    ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".rtf", ".odt", ".odp", ".ods",
+}
 
 
 class UploadInitRequest(BaseModel):
@@ -598,6 +617,204 @@ async def _accessible_file(
     if not source_visible(allowed, file.source_id):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看该文件")
     return file
+
+
+async def _materialize_file(session: AsyncSession, file: FileAsset):
+    """把原始文件落到本地路径；S3/数据库/压缩包成员会生成响应后清理的临时文件。"""
+    try:
+        if file.source_id:
+            source = await session.get(DataSource, file.source_id)
+            if source is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "文件所属数据源不存在")
+            adapter = await get_adapter(source)
+        else:
+            from app.services.sources.local import LocalAdapter, UploadAdapter
+
+            adapter = (
+                UploadAdapter({"root": str(settings.upload_root_path)})
+                if file.source_type == "web_upload"
+                else LocalAdapter({"root": str(settings.nas_root)})
+            )
+        locator = file.locator or {"path": file.relative_path}
+        return await adapter.materialize(locator)
+    except HTTPException:
+        raise
+    except SourceError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"原始文件不可读取：{exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"原始文件读取失败：{exc}") from exc
+
+
+def _decode_preview(raw: bytes, truncated: bool) -> str:
+    """兼容 UTF-8 / GB18030；仅当截断发生在末尾时容忍不完整字符。"""
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError as exc:
+            if truncated and exc.start >= len(raw) - 4:
+                return raw.decode(enc, errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _read_text_preview(path: Path) -> tuple[str, bool]:
+    with path.open("rb") as handle:
+        raw = handle.read(FILE_PREVIEW_BYTE_LIMIT + 1)
+    truncated = len(raw) > FILE_PREVIEW_BYTE_LIMIT
+    if truncated:
+        raw = raw[:FILE_PREVIEW_BYTE_LIMIT]
+    text = _decode_preview(raw, truncated)
+    if len(text) > FILE_PREVIEW_CHAR_LIMIT:
+        return text[:FILE_PREVIEW_CHAR_LIMIT], True
+    return text, truncated
+
+
+_LINE_RANGE_RE = re.compile(r"\(L(\d+)-L(\d+)\)")
+
+
+def _chunks_to_text(chunks: list[DocumentChunk], *, align_lines: bool) -> tuple[str | None, bool]:
+    """把索引分块拼回预览文本；源码分块按头部行号范围对齐到原始行号。"""
+    out: list[str] = []
+    total = 0
+    last_line = 0
+    for chunk in chunks:
+        body = chunk_body(chunk.content).strip("\n")
+        if not body.strip():
+            continue
+        match = _LINE_RANGE_RE.search(chunk.content.split("----", 1)[0]) if align_lines else None
+        if match:
+            start = int(match.group(1))
+            newlines = max(0, start - 1) if last_line == 0 else max(1, start - last_line)
+        elif last_line == 0:
+            newlines = 0
+        else:
+            newlines = 2
+        remaining = FILE_PREVIEW_CHAR_LIMIT - total
+        if remaining <= 0:
+            return "".join(out) or None, True
+        if newlines > remaining:
+            out.append("\n" * remaining)
+            return "".join(out), True
+        if newlines:
+            out.append("\n" * newlines)
+            total += newlines
+        remaining = FILE_PREVIEW_CHAR_LIMIT - total
+        if len(body) > remaining:
+            out.append(body[:remaining])
+            return "".join(out), True
+        out.append(body)
+        total += len(body)
+        last_line = (1 if last_line == 0 else last_line) + newlines + body.count("\n")
+    return "".join(out) or None, False
+
+
+async def _preview_from_chunks(
+    session: AsyncSession,
+    file: FileAsset,
+    *,
+    align_lines: bool,
+) -> tuple[str | None, bool]:
+    chunks = (
+        await session.scalars(
+            select(DocumentChunk)
+            .where(DocumentChunk.file_id == file.id)
+            .order_by(DocumentChunk.chunk_index)
+        )
+    ).all()
+    return _chunks_to_text(list(chunks), align_lines=align_lines)
+
+
+@router.get("/files/{file_id}/preview")
+async def preview_file(
+    file_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """文件查看页数据：文本/源码全文、PDF/图片类型标记与文档提取正文。"""
+    file = await _accessible_file(file_id, user, session)
+    project = await session.get(Project, file.project_id) if file.project_id else None
+    ext = (file.file_ext or Path(file.file_name).suffix).lower()
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+    mime = mimetypes.guess_type(file.file_name)[0] or ""
+    content: str | None = None
+    truncated = False
+    from_index = False
+    note: str | None = None
+
+    if file.doc_type == "code" or ext in TEXT_PREVIEW_EXTS or mime.startswith("text/"):
+        kind = "text"
+        try:
+            materialized = await _materialize_file(session, file)
+            try:
+                content, truncated = await asyncio.to_thread(_read_text_preview, materialized.path)
+            finally:
+                if materialized.cleanup:
+                    materialized.path.unlink(missing_ok=True)
+        except (HTTPException, OSError):
+            content, truncated = await _preview_from_chunks(session, file, align_lines=True)
+            from_index = True
+            note = (
+                "原始文件当前不可访问，以下为索引保存的正文预览；下载原文件需先恢复数据源连接。"
+                if content
+                else "原始文件当前不可访问，且未找到索引正文，请检查数据源连接后再试。"
+            )
+    elif ext == ".pdf" or mime == "application/pdf":
+        kind = "pdf"
+    elif ext in IMAGE_EXTS or mime.startswith("image/"):
+        kind = "image"
+    elif ext in DOCUMENT_PREVIEW_EXTS:
+        kind = "document"
+        content, truncated = await _preview_from_chunks(session, file, align_lines=False)
+        from_index = True
+        note = "在线预览为索引提取的正文，排版以原文件为准。" if content else "该文档尚未提取到可展示正文，请下载原文件查看。"
+    else:
+        kind = "binary"
+        note = "该格式暂不支持在线预览，请下载原文件查看。"
+
+    return {
+        "id": str(file.id),
+        "file_name": file.file_name,
+        "relative_path": file.relative_path,
+        "doc_type": file.doc_type,
+        "language": file.language,
+        "file_size": file.file_size,
+        "file_ext": ext,
+        "mime": mime or "application/octet-stream",
+        "version_no": file.version_no,
+        "index_status": file.index_status,
+        "project_id": str(file.project_id) if file.project_id else None,
+        "project_name": project.name if project else None,
+        "kind": kind,
+        "content": content,
+        "truncated": truncated,
+        "from_index": from_index,
+        "note": note,
+    }
+
+
+@router.get("/files/{file_id}/download")
+async def download_file(
+    file_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """下载原始文件；临时落地文件在响应完成后自动清理。"""
+    file = await _accessible_file(file_id, user, session)
+    materialized = await _materialize_file(session, file)
+    if not materialized.path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "原始文件不存在")
+    background = (
+        BackgroundTask(lambda: materialized.path.unlink(missing_ok=True))
+        if materialized.cleanup
+        else None
+    )
+    media_type = mimetypes.guess_type(file.file_name)[0] or "application/octet-stream"
+    return FileResponse(
+        path=materialized.path,
+        media_type=media_type,
+        filename=file.file_name,
+        background=background,
+    )
 
 
 @router.get("/files/{file_id}/versions")

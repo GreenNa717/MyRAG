@@ -77,7 +77,7 @@ export function FileHistory({ file, onClose, onOpen }: {
                 <p className="mt-1">{version.relative_path}</p>
                 <p className="font-mono">{version.sha256}</p>
               </details>
-              {active ? <RelatedLinks links={links} onOpen={onOpen} /> : null}
+              {active ? <RelatedLinks links={links} /> : null}
             </li>
           );
         })}

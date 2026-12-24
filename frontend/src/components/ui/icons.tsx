@@ -343,6 +343,16 @@ export function IconMenu(props: IconProps) {
   );
 }
 
+export function IconDownload(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 4v12" />
+      <path d="M7.5 11.5L12 16l4.5-4.5" />
+      <path d="M4.5 19.5h15" />
+    </Svg>
+  );
+}
+
 export function IconGrid(props: IconProps) {
   return (
     <Svg {...props}>

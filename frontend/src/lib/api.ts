@@ -23,6 +23,7 @@ import type {
   EmbeddingProfileInfo,
   EmbeddingProfilePayload,
   EmbeddingSwitchResult,
+  FilePreview,
   FileVersion,
   ProjectCard,
   ProjectDetail,
@@ -441,6 +442,40 @@ export function listFileVersions(fileId: string): Promise<{ file_id: string; act
 
 export function listFileLinks(fileId: string): Promise<{ file_id: string; links: RelatedFile[] }> {
   return request(`/api/files/${fileId}/links`);
+}
+
+/** 文件查看页数据（文本内容、文档提取正文或 PDF/图片类型标记）。 */
+export function previewFile(fileId: string): Promise<FilePreview> {
+  return request<FilePreview>(`/api/files/${fileId}/preview`);
+}
+
+/** 带鉴权拉取原始文件 Blob，用于 PDF/图片在线预览或下载。 */
+export async function fetchFileBlob(fileId: string): Promise<Blob> {
+  const headers = new Headers();
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(`${API_BASE}/api/files/${fileId}/download`, { headers });
+  if (response.status === 401) {
+    if (getToken() === token) clearSession();
+    throw new ApiError("登录已失效，请重新登录", 401);
+  }
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status);
+  }
+  return await response.blob();
+}
+
+/** 下载原始文件到本地，保留原始文件名。 */
+export async function downloadFile(fileId: string, fileName: string): Promise<void> {
+  const blob = await fetchFileBlob(fileId);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 /** 归档锁定集合（管理员）。 */

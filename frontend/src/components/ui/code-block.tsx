@@ -58,6 +58,7 @@ export function CodeBlock({
   language,
   startLine = 1,
   highlightIndex,
+  maxHeightClass = "max-h-[52vh]",
   className,
 }: {
   code: string;
@@ -67,6 +68,8 @@ export function CodeBlock({
   startLine?: number | null;
   /** 相对当前分块的零起点行号。 */
   highlightIndex?: number;
+  /** 代码区域最大高度，默认适配弹窗内片段预览。 */
+  maxHeightClass?: string;
   className?: string;
 }) {
   const prismLanguage = language ? (PRISM_LANGUAGE[language] ?? "text") : "text";
@@ -76,7 +79,8 @@ export function CodeBlock({
       {({ tokens, getLineProps, getTokenProps }) => (
         <pre
           className={cn(
-            "max-h-[52vh] overflow-auto rounded-[10px] border border-line bg-surface2 px-0 py-3 font-mono text-[12px] leading-[1.8]",
+            "overflow-auto rounded-[10px] border border-line bg-surface2 px-0 py-3 font-mono text-[12px] leading-[1.8]",
+            maxHeightClass,
             className,
           )}
         >

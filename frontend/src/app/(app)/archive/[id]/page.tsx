@@ -381,9 +381,13 @@ export default function ProjectDetailPage() {
               <div key={file.id} className="card flex min-w-0 flex-col gap-2 p-3.5">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-ink" title={file.file_name}>
+                    <Link
+                      href={`/files/${file.id}`}
+                      className="block truncate text-[13px] font-medium text-ink transition-colors hover:text-accent"
+                      title={`查看 ${file.file_name}`}
+                    >
                       {file.file_name}
-                    </div>
+                    </Link>
                     <div className="meta-mono mt-0.5 line-clamp-2 break-all leading-relaxed">
                       {file.relative_path}
                     </div>
@@ -427,7 +431,7 @@ export default function ProjectDetailPage() {
 
                 {file.related_files?.length ? (
                   <div>
-                    <RelatedLinks links={file.related_files.slice(0, 3)} onOpen={setPreview} />
+                    <RelatedLinks links={file.related_files.slice(0, 3)} />
                   </div>
                 ) : null}
                 {file.error_msg || file.job_error ? (
@@ -453,7 +457,13 @@ export default function ProjectDetailPage() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-[13px] text-ink">{file.file_name}</span>
+                        <Link
+                          href={`/files/${file.id}`}
+                          className="truncate text-[13px] text-ink transition-colors hover:text-accent"
+                          title={`查看 ${file.file_name}`}
+                        >
+                          {file.file_name}
+                        </Link>
                         <Badge tone={docTypeTone(file.doc_type)}>
                           {DOC_TYPE_LABEL[file.doc_type] ?? file.doc_type}
                         </Badge>
@@ -486,7 +496,7 @@ export default function ProjectDetailPage() {
                       </div>
                       {file.related_files?.length ? (
                         <div className="mt-2">
-                          <RelatedLinks links={file.related_files.slice(0, 3)} onOpen={setPreview} />
+                          <RelatedLinks links={file.related_files.slice(0, 3)} />
                         </div>
                       ) : null}
                       {file.error_msg || file.job_error ? (

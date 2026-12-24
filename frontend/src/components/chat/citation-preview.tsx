@@ -7,16 +7,19 @@
  * 展示文件路径、行号或页码，以及切片正文。
  */
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
-import { RelatedLinks } from "@/components/archive/related-links";
+import { RelatedLinks, fileViewHref } from "@/components/archive/related-links";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { CodeBlock } from "@/components/ui/code-block";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
+import { IconFile } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
 import { previewChunk } from "@/lib/api";
 import { DOC_TYPE_LABEL } from "@/lib/format";
-import type { ChunkPreview, RelatedFile } from "@/lib/types";
+import type { ChunkPreview } from "@/lib/types";
 
 export function CitationPreview({
   chunkId: originalId,
@@ -35,9 +38,8 @@ export function CitationPreview({
 function PreviewBody({ originalId, originalExcerpt, onClose }: {
   originalId: string; originalExcerpt?: string; onClose: () => void;
 }) {
-  const [target, setTarget] = useState<RelatedFile | null>(null);
-  const chunkId = target?.chunk_id ?? originalId;
-  const excerpt = target?.excerpt ?? originalExcerpt;
+  const chunkId = originalId;
+  const excerpt = originalExcerpt;
   const [loaded, setData] = useState<ChunkPreview | null>(null);
   const data = loaded?.chunk_id === chunkId ? loaded : null;
   const [loading, setLoading] = useState(false);
@@ -83,10 +85,18 @@ function PreviewBody({ originalId, originalExcerpt, onClose }: {
       kicker={`SOURCE · 原文片段${data ? ` · v${data.version_no}` : ""}`}
       description={data?.relative_path}
       width="lg"
-      footer={target ? (
-        <button type="button" className="cursor-pointer text-[12px] text-accent hover:underline" onClick={() => setTarget(null)}>
-          返回初始片段
-        </button>
+      footer={data ? (
+        <Link
+          href={fileViewHref(data.file_id, {
+            line: data.start_line,
+            page: data.page_start ?? data.page_num,
+          })}
+        >
+          <Button size="sm" variant="outline">
+            <IconFile size={14} />
+            查看完整文件与下载
+          </Button>
+        </Link>
       ) : undefined}
     >
       {loading ? <LoadingBlock label="正在读取原文" /> : null}
@@ -142,7 +152,7 @@ function PreviewBody({ originalId, originalExcerpt, onClose }: {
           {data.related_files.length ? (
             <div className="flex flex-col gap-2 border-t border-line pt-3">
               <span className="text-[12px] font-medium text-ink3">{data.doc_type === "code" ? "反查报告" : "查看相关源码"}</span>
-              <RelatedLinks links={data.related_files} onOpen={setTarget} />
+              <RelatedLinks links={data.related_files} />
             </div>
           ) : null}
           <p className="text-center text-[11.5px] text-ink3">
