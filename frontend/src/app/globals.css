@@ -262,7 +262,7 @@ body {
 
 body {
   margin: 0;
-  background: var(--bg);
+  background-color: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -339,11 +339,37 @@ body {
   transition: transform 220ms var(--ease-fluid), opacity 180ms ease;
 }
 
-/* 标准卡片：平面、细线、留白充足 */
+/* 应用背景：开启毛玻璃时铺一层柔和的色彩雾，衬托半透明卡片的模糊层次 */
+.app-backdrop {
+  background-color: var(--bg);
+}
+
+:root[data-glass="1"] body,
+:root[data-glass="1"] .app-backdrop {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(56rem 36rem at 8% -8%, var(--ambient-1), transparent 62%),
+    radial-gradient(46rem 32rem at 96% 4%, var(--ambient-2), transparent 64%),
+    radial-gradient(54rem 36rem at 52% 112%, var(--ambient-3), transparent 66%);
+  background-attachment: fixed;
+}
+
+/* 标准卡片：支持卡片透明度与毛玻璃质感 */
 .card {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
+  -webkit-backdrop-filter: var(--surface-blur, none);
+  backdrop-filter: var(--surface-blur, none);
+  box-shadow: var(--surface-shadow, none);
+  transition: background-color 180ms ease, border-color 150ms ease, box-shadow 180ms ease;
+}
+
+/* 侧栏、弹窗、下拉与输入区等大块面板共用毛玻璃质感 */
+.glass-surface {
+  -webkit-backdrop-filter: var(--surface-blur, none);
+  backdrop-filter: var(--surface-blur, none);
+  box-shadow: var(--surface-shadow, none);
 }
 
 /* 列表/表格里的细分隔线 */

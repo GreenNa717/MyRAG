@@ -59,6 +59,12 @@ export interface Preferences {
   /** 空字符串表示跟随当前主题的默认背景 / 卡片色。 */
   customBg: string;
   customSurface: string;
+  /** 卡片 / 面板透明度（百分比，100 为不透明）。 */
+  cardOpacity: number;
+  /** 毛玻璃质感开关。 */
+  glass: boolean;
+  /** 毛玻璃模糊半径（px）。 */
+  glassBlur: number;
   pageWidth: PageWidth;
   chatWidth: ChatWidth;
   chatFont: ChatFont;
@@ -81,6 +87,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   customAccent: "#2563eb",
   customBg: "",
   customSurface: "",
+  cardOpacity: 100,
+  glass: false,
+  glassBlur: 16,
   pageWidth: "wide",
   chatWidth: "standard",
   chatFont: "standard",
@@ -170,6 +179,12 @@ function validHexOrEmpty(value: unknown): string {
     : "";
 }
 
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
 /** 校验并补全偏好；兼容旧版本的 accent 字段与缺失主题的缓存。 */
 export function normalizePreferences(raw: unknown, fallbackTheme: ThemeMode = "paper"): Preferences {
   const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -182,6 +197,9 @@ export function normalizePreferences(raw: unknown, fallbackTheme: ThemeMode = "p
     customAccent: validHexOr(source.customAccent, DEFAULT_PREFERENCES.customAccent),
     customBg: validHexOrEmpty(source.customBg),
     customSurface: validHexOrEmpty(source.customSurface),
+    cardOpacity: clampNumber(source.cardOpacity, 40, 100, DEFAULT_PREFERENCES.cardOpacity),
+    glass: Boolean(source.glass),
+    glassBlur: clampNumber(source.glassBlur, 4, 40, DEFAULT_PREFERENCES.glassBlur),
     pageWidth: pickOne(source.pageWidth, ["standard", "wide", "full"], DEFAULT_PREFERENCES.pageWidth),
     chatWidth: pickOne(source.chatWidth, ["narrow", "standard", "wide", "full"], DEFAULT_PREFERENCES.chatWidth),
     chatFont: pickOne(source.chatFont, ["small", "standard", "large"], DEFAULT_PREFERENCES.chatFont),
@@ -217,6 +235,8 @@ function applyVisualPreferences(prefs: Preferences) {
   const root = document.documentElement;
   root.setAttribute("data-theme", prefs.theme);
   root.setAttribute("data-palette", prefs.palette);
+  if (prefs.glass) root.setAttribute("data-glass", "1");
+  else root.removeAttribute("data-glass");
   root.removeAttribute("data-accent");
   root.setAttribute("data-page-width", prefs.pageWidth);
   root.setAttribute("data-chat-width", prefs.chatWidth);
@@ -229,7 +249,11 @@ function applyVisualPreferences(prefs: Preferences) {
     bg: prefs.customBg,
     surface: prefs.customSurface,
   });
-  const tokens = buildThemeTokens(colors, prefs.theme);
+  const tokens = buildThemeTokens(colors, prefs.theme, {
+    cardOpacity: prefs.cardOpacity,
+    glass: prefs.glass,
+    blur: prefs.glassBlur,
+  });
   for (const [name, value] of Object.entries(tokens)) {
     root.style.setProperty(name, value);
   }
@@ -239,6 +263,9 @@ function applyVisualPreferences(prefs: Preferences) {
       JSON.stringify({
         theme: prefs.theme,
         tokens,
+        glass: prefs.glass,
+        cardOpacity: prefs.cardOpacity,
+        glassBlur: prefs.glassBlur,
         pageWidth: prefs.pageWidth,
         chatWidth: prefs.chatWidth,
         chatFont: prefs.chatFont,

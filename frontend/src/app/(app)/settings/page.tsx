@@ -266,6 +266,51 @@ export default function SettingsPage() {
                 </div>
               </div>
 
+              <Row title="卡片透明度">
+                <input
+                  type="range"
+                  min={40}
+                  max={100}
+                  step={1}
+                  value={prefs.cardOpacity}
+                  aria-label="卡片透明度"
+                  onChange={(event) => updatePreferences({ cardOpacity: Number(event.target.value) })}
+                  className="h-1.5 w-[148px] cursor-pointer accent-[var(--accent)]"
+                />
+                <span className="tnum w-10 text-right text-[12px] text-ink2">{prefs.cardOpacity}%</span>
+              </Row>
+
+              <Row title="毛玻璃">
+                <span className="text-[12px] text-ink3">{prefs.glass ? "已开启" : "已关闭"}</span>
+                <Switch
+                  checked={prefs.glass}
+                  onChange={(checked) =>
+                    updatePreferences(
+                      checked
+                        ? { glass: true, cardOpacity: prefs.cardOpacity > 86 ? 72 : prefs.cardOpacity }
+                        : { glass: false },
+                    )
+                  }
+                  label="毛玻璃"
+                />
+              </Row>
+
+              {prefs.glass ? (
+                <Row title="模糊强度">
+                  <input
+                    type="range"
+                    min={4}
+                    max={40}
+                    step={1}
+                    value={prefs.glassBlur}
+                    aria-label="毛玻璃模糊强度"
+                    onChange={(event) => updatePreferences({ glassBlur: Number(event.target.value) })}
+                    className="h-1.5 w-[148px] cursor-pointer accent-[var(--accent)]"
+                  />
+                  <span className="tnum w-10 text-right text-[12px] text-ink2">{prefs.glassBlur}px</span>
+                </Row>
+              ) : null}
+
               <Row title="内容宽度">
                 <Segmented
                   value={prefs.pageWidth}

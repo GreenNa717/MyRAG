@@ -198,19 +198,48 @@ export function resolvePaletteColors(
   return theme === "night" ? definition.dark : definition.light;
 }
 
+export interface SurfaceStyleOptions {
+  /** 卡片 / 面板不透明度（0–100），100 为完全不透明。 */
+  cardOpacity?: number;
+  /** 是否开启毛玻璃质感。 */
+  glass?: boolean;
+  /** 毛玻璃模糊半径（px）。 */
+  blur?: number;
+}
+
 /** 由四色基础色派生整站语义令牌，实时写入 <html> 的 CSS 变量。 */
-export function buildThemeTokens(colors: PaletteModeColors, mode: ThemeMode): Record<string, string> {
+export function buildThemeTokens(
+  colors: PaletteModeColors,
+  mode: ThemeMode,
+  appearance: SurfaceStyleOptions = {},
+): Record<string, string> {
   const { accent, bg, surface, ink } = colors;
   const surface2 = mode === "paper" ? mix(surface, accent, 0.94) : mix(surface, bg, 0.55);
   const surface3 = mode === "paper" ? mix(surface, accent, 0.88) : mix(surface, accent, 0.9);
   const ink2 = mix(ink, bg, 0.78);
   const ink3 = mix(ink, bg, 0.56);
   const accentSoft = rgba(accent, mode === "paper" ? 0.1 : 0.15);
+
+  const opacity = Math.max(0, Math.min(100, appearance.cardOpacity ?? 100));
+  const alpha = opacity / 100;
+  const glass = Boolean(appearance.glass);
+  const blur = Math.max(0, Math.min(48, appearance.blur ?? 16));
+  const surfaceToken = opacity >= 100 ? surface : rgba(surface, alpha);
+  const surfaceBlur = glass && blur > 0 ? `blur(${blur}px) saturate(1.4)` : "none";
+  const surfaceShadow = glass
+    ? `inset 0 1px 0 ${rgba("#ffffff", mode === "paper" ? 0.5 : 0.09)}, 0 14px 36px -22px ${rgba(mode === "paper" ? "#0e213c" : "#000000", mode === "paper" ? 0.28 : 0.55)}`
+    : "none";
+
   return {
     "--bg": bg,
-    "--surface": surface,
+    "--surface": surfaceToken,
     "--surface-2": surface2,
     "--surface-3": surface3,
+    "--surface-blur": surfaceBlur,
+    "--surface-shadow": surfaceShadow,
+    "--ambient-1": rgba(accent, mode === "paper" ? 0.18 : 0.22),
+    "--ambient-2": rgba(mix(accent, ink, 0.45), mode === "paper" ? 0.12 : 0.18),
+    "--ambient-3": rgba(accent, mode === "paper" ? 0.1 : 0.12),
     "--ink": ink,
     "--ink-2": ink2,
     "--ink-3": ink3,

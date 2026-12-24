@@ -59,7 +59,7 @@ export function MessageBubble({
           "rounded-[14px] px-4 py-3.5",
           isUser
             ? "chat-user-text max-w-[82%] bg-surface2 leading-relaxed text-ink"
-            : "w-full border border-line bg-surface text-ink",
+            : "glass-surface w-full border border-line bg-surface text-ink",
           message.error && "border-danger/35",
         )}
       >

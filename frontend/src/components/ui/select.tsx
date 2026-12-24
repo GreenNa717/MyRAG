@@ -320,7 +320,7 @@ export function Select({
               role="listbox"
               id={listboxId}
               aria-label={ariaLabel}
-              className="dropdown-panel fixed z-[90] rounded-[11px] border border-line bg-surface p-1 shadow-xl"
+              className="dropdown-panel glass-surface fixed z-[90] rounded-[11px] border border-line bg-surface p-1 shadow-xl"
               style={{
                 left: menuPosition.left,
                 width: menuPosition.width,

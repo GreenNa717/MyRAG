@@ -62,7 +62,7 @@ export function Modal({
 
       <div
         className={cn(
-          "modal-panel relative flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[14px] border border-line bg-surface shadow-xl",
+          "modal-panel glass-surface relative flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[14px] border border-line bg-surface shadow-xl",
           width === "lg" ? "max-w-[920px]" : "max-w-[600px]",
         )}
       >

@@ -249,12 +249,12 @@ export function AppShell({
   );
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-bg">
+    <div className="app-backdrop flex h-dvh overflow-hidden">
       {/* 桌面端 1 级可折叠侧栏 */}
       <aside
         ref={asideRef}
         className={cn(
-          "fluid-width relative hidden shrink-0 flex-col border-r border-line bg-surface/70 lg:flex",
+          "glass-surface fluid-width relative hidden shrink-0 flex-col border-r border-line bg-surface lg:flex",
           collapsed ? "w-[64px] px-2 py-3.5" : "w-[220px] px-3 py-3.5",
         )}
       >

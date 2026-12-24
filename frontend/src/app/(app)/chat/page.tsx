@@ -638,7 +638,7 @@ export default function ChatPage() {
       <aside
         aria-hidden={historyCollapsed}
         className={cn(
-          "fluid-width hidden shrink-0 flex-col overflow-hidden border-line bg-surface/55 lg:flex",
+          "glass-surface fluid-width hidden shrink-0 flex-col overflow-hidden border-line bg-surface lg:flex",
           historyCollapsed ? "w-0 border-r-0" : "w-[272px] border-r",
         )}
       >
@@ -843,7 +843,7 @@ export default function ChatPage() {
         <div className="shrink-0 border-t border-line bg-bg/95 backdrop-blur">
           <div className="chat-column mx-auto w-full px-4 pb-3 pt-2.5 xl:px-6">
             <form onSubmit={handleSubmit}>
-              <div className="flex items-end gap-2 rounded-[14px] border border-line bg-surface p-2 transition-colors duration-150 focus-within:border-line2">
+              <div className="glass-surface flex items-end gap-2 rounded-[14px] border border-line bg-surface p-2 transition-colors duration-150 focus-within:border-line2">
                 <Textarea
                   ref={textareaRef}
                   rows={1}
