@@ -91,6 +91,64 @@
   --overlay: rgba(2, 8, 18, 0.62);
 }
 
+/* ---------- 强调色预设（默认蓝图蓝；也支持在单个预览元素上局部生效） ---------- */
+[data-accent="teal"] {
+  --accent: #0f766e;
+  --accent-soft: rgba(15, 118, 110, 0.1);
+  --accent-ink: #ffffff;
+  --blue-soft: rgba(15, 118, 110, 0.1);
+}
+[data-accent="violet"] {
+  --accent: #6d4fd1;
+  --accent-soft: rgba(109, 79, 209, 0.1);
+  --accent-ink: #ffffff;
+  --blue-soft: rgba(109, 79, 209, 0.1);
+}
+[data-accent="amber"] {
+  --accent: #b45309;
+  --accent-soft: rgba(180, 83, 9, 0.12);
+  --accent-ink: #ffffff;
+  --blue-soft: rgba(180, 83, 9, 0.12);
+}
+:root[data-theme="night"][data-accent="teal"],
+:root[data-theme="night"] [data-accent="teal"] {
+  --accent: #5eead4;
+  --accent-soft: rgba(94, 234, 212, 0.14);
+  --accent-ink: #07131f;
+  --blue-soft: rgba(94, 234, 212, 0.14);
+}
+:root[data-theme="night"][data-accent="violet"],
+:root[data-theme="night"] [data-accent="violet"] {
+  --accent: #a78bfa;
+  --accent-soft: rgba(167, 139, 250, 0.15);
+  --accent-ink: #120b24;
+  --blue-soft: rgba(167, 139, 250, 0.15);
+}
+:root[data-theme="night"][data-accent="amber"],
+:root[data-theme="night"] [data-accent="amber"] {
+  --accent: #f5c26b;
+  --accent-soft: rgba(245, 194, 107, 0.15);
+  --accent-ink: #271a06;
+  --blue-soft: rgba(245, 194, 107, 0.15);
+}
+
+/* ---------- 界面与阅读个性化变量 ---------- */
+:root {
+  --page-max-width: 1440px;
+  --chat-max-width: 1080px;
+  --chat-font-size: 13.5px;
+}
+:root[data-page-width="standard"] { --page-max-width: 1200px; }
+:root[data-page-width="wide"] { --page-max-width: 1440px; }
+:root[data-page-width="full"] { --page-max-width: none; }
+:root[data-chat-width="narrow"] { --chat-max-width: 860px; }
+:root[data-chat-width="standard"] { --chat-max-width: 1080px; }
+:root[data-chat-width="wide"] { --chat-max-width: 1320px; }
+:root[data-chat-width="full"] { --chat-max-width: none; }
+:root[data-chat-font="small"] { --chat-font-size: 12.5px; }
+:root[data-chat-font="standard"] { --chat-font-size: 13.5px; }
+:root[data-chat-font="large"] { --chat-font-size: 15px; }
+
 /* ---------- 把令牌映射成 Tailwind 语义类 ---------- */
 @theme inline {
   --color-bg: var(--bg);
@@ -295,9 +353,19 @@ body {
 /* 宽屏工作台内容容器 */
 .page-wrap {
   width: 100%;
-  max-width: 1440px;
+  max-width: var(--page-max-width, 1440px);
   margin: 0 auto;
   padding: 0 24px;
+}
+
+/* 对话页正文列：跟随「回答正文宽度」偏好 */
+.chat-column {
+  max-width: var(--chat-max-width, 1080px);
+}
+
+/* 对话气泡文字：跟随「回答正文字号」偏好 */
+.chat-user-text {
+  font-size: var(--chat-font-size, 13.5px);
 }
 
 /* 对话页、审核台等需要铺满可用宽度 */
@@ -351,7 +419,7 @@ body {
 
 /* 通用技术文档 Markdown 渲染 */
 .md-body {
-  font-size: 13.5px;
+  font-size: var(--chat-font-size, 13.5px);
   line-height: 1.72;
   color: var(--ink);
 }
@@ -445,7 +513,7 @@ body {
   color: var(--accent-ink);
 }
 
-/* 降低动效偏好：所有过渡与动画立即结束 */
+/* 降低动效偏好：系统设置或通用设置里开启后，所有过渡与动画立即结束 */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -455,4 +523,13 @@ body {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+:root[data-reduce-motion="1"] *,
+:root[data-reduce-motion="1"] *::before,
+:root[data-reduce-motion="1"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }

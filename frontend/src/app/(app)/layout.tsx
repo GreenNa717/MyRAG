@@ -11,6 +11,7 @@ import { AppShell } from "@/components/app-shell";
 import { SessionProvider } from "@/components/session-provider";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/feedback";
+import { PreferencesProvider } from "@/lib/preferences";
 import { useSession } from "@/lib/use-session";
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -40,7 +41,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <SessionProvider user={user} logout={logout}>
-      <AppShell onLogout={logout}>{children}</AppShell>
+      <PreferencesProvider>
+        <AppShell onLogout={logout}>{children}</AppShell>
+      </PreferencesProvider>
     </SessionProvider>
   );
 }

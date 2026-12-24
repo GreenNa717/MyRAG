@@ -19,10 +19,12 @@ export function MessageBubble({
   message,
   onCitation,
   onRegenerate,
+  showMeta = true,
 }: {
   message: ChatMessage;
   onCitation: (citation: Citation) => void;
   onRegenerate?: () => void;
+  showMeta?: boolean;
 }) {
   const isUser = message.role === "user";
   const [copied, setCopied] = useState(false);
@@ -41,13 +43,13 @@ export function MessageBubble({
     <article className={cn("flex flex-col gap-1.5", isUser ? "items-end" : "items-start")}>
       <div className="flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-ink3">
         <span className="font-medium text-ink2">{isUser ? "你" : "MyRAG"}</span>
-        {!isUser && message.answer_mode ? (
+        {showMeta && !isUser && message.answer_mode ? (
           <span>{message.answer_mode === "strict_quote" ? "严格逐字" : "归纳引用"}</span>
         ) : null}
-        {!isUser && message.chat_model ? (
+        {showMeta && !isUser && message.chat_model ? (
           <span className="meta-mono truncate">{message.chat_model}</span>
         ) : null}
-        {message.followUp && message.citations.length > 0 ? (
+        {showMeta && message.followUp && message.citations.length > 0 ? (
           <span className="truncate text-ink3">接续提问 · {message.citations[0].project}</span>
         ) : null}
       </div>
@@ -56,14 +58,14 @@ export function MessageBubble({
         className={cn(
           "rounded-[14px] px-4 py-3.5",
           isUser
-            ? "max-w-[82%] bg-surface2 text-[13.5px] leading-relaxed text-ink"
+            ? "chat-user-text max-w-[82%] bg-surface2 leading-relaxed text-ink"
             : "w-full border border-line bg-surface text-ink",
           message.error && "border-danger/35",
         )}
       >
         {message.content ? (
           isUser ? (
-            <div className="whitespace-pre-wrap break-words text-[13.5px]">{message.content}</div>
+            <div className="chat-user-text whitespace-pre-wrap break-words">{message.content}</div>
           ) : (
             <MarkdownAnswer content={message.content} citations={message.citations} onCitation={onCitation} />
           )
@@ -136,7 +138,7 @@ export function MessageBubble({
               重新生成
             </button>
           ) : null}
-          {message.latency_ms != null ? (
+          {showMeta && message.latency_ms != null ? (
             <span className="meta-mono tnum ml-1">
               {message.citations.length} 条引用 · {(message.latency_ms / 1000).toFixed(2)}s
             </span>

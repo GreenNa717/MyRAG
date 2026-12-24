@@ -41,6 +41,7 @@ import {
 import type { AnswerMode } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { sourceDisplayName } from "@/lib/format";
+import { usePreferences } from "@/lib/preferences";
 import type {
   ChatMessage,
   ChatProfileInfo,
@@ -65,7 +66,6 @@ const ANSWER_MODES: Array<{ value: AnswerMode; label: string }> = [
 ];
 
 const HISTORY_PAGE = 30;
-const HISTORY_COLLAPSED_KEY = "myrag_chat_history_collapsed";
 
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -80,6 +80,10 @@ function providerLabel(provider: string): string {
 }
 
 export default function ChatPage() {
+  const { prefs, hydrated, updatePreferences } = usePreferences();
+  const historyCollapsed = prefs.historyCollapsed;
+  const appliedDefaultsRef = useRef(false);
+  const appliedProfileRef = useRef(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [input, setInput] = useState("");
@@ -108,38 +112,26 @@ export default function ChatPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [historyOpenMobile, setHistoryOpenMobile] = useState(false);
-  const [historyCollapsed, setHistoryCollapsed] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const historyRequest = useRef(0);
 
+  // 首次应用通用设置中的默认问答风格与默认检索范围；URL 里的 project_id 优先
   useEffect(() => {
-    // 解析 URL 中携带的集合锁定参数：/chat?project_id=...
+    if (!hydrated || appliedDefaultsRef.current) return;
+    appliedDefaultsRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const pid = params.get("project_id");
     if (pid) setProjectFilter(pid);
-  }, []);
-
-  useEffect(() => {
-    try {
-      setHistoryCollapsed(localStorage.getItem(HISTORY_COLLAPSED_KEY) === "1");
-    } catch {
-      // 隐私模式等存储异常时保持默认展开
-    }
-  }, []);
+    else if (prefs.defaultProjectId) setProjectFilter(prefs.defaultProjectId);
+    if (prefs.defaultSourceId) setSourceFilter(prefs.defaultSourceId);
+    setAnswerMode(prefs.answerMode);
+  }, [hydrated, prefs.defaultProjectId, prefs.defaultSourceId, prefs.answerMode]);
 
   function toggleHistoryCollapsed() {
-    setHistoryCollapsed((current) => {
-      const next = !current;
-      try {
-        localStorage.setItem(HISTORY_COLLAPSED_KEY, next ? "1" : "0");
-      } catch {
-        // 忽略存储异常
-      }
-      return next;
-    });
+    updatePreferences({ historyCollapsed: !historyCollapsed });
   }
 
   useEffect(() => {
@@ -150,21 +142,33 @@ export default function ChatPage() {
       .then((value) => {
         setStatus(value);
         const preferred = value.ingest?.default_answer_mode;
-        if (preferred === "grounded" || preferred === "strict_quote") setAnswerMode(preferred);
+        if (!appliedDefaultsRef.current && (preferred === "grounded" || preferred === "strict_quote")) {
+          setAnswerMode(preferred);
+        }
         const profiles = value.chat_profiles?.profiles ?? [];
         if (profiles.length) setChatProfiles(profiles);
       })
       .catch(() => undefined);
   }, []);
 
-  // 默认选中默认对话模型（或第一个可用模型）
+  // 默认选中通用设置里的对话模型（否则跟随服务端默认模型 / 第一个可用模型）
   useEffect(() => {
+    if (!hydrated || appliedProfileRef.current) return;
     const enabled = chatProfiles.filter((item) => item.enabled);
     if (!enabled.length) return;
-    if (chatProfileId && enabled.some((item) => item.id === chatProfileId)) return;
-    const preferred = enabled.find((item) => item.is_default) ?? enabled[0];
+    appliedProfileRef.current = true;
+    const preferred =
+      enabled.find((item) => item.id === prefs.defaultProfileId) ??
+      enabled.find((item) => item.is_default) ??
+      enabled[0];
     setChatProfileId(preferred.id);
-  }, [chatProfiles, chatProfileId]);
+  }, [hydrated, chatProfiles, prefs.defaultProfileId]);
+
+  // 如果设置里保存的默认数据源已不存在，自动回退为全部数据源
+  useEffect(() => {
+    if (!sources.length || !sourceFilter) return;
+    if (!sources.some((source) => source.id === sourceFilter)) setSourceFilter("");
+  }, [sources, sourceFilter]);
 
   // 同步集合名称（来自集合列表；URL 直达时也能显示）
   useEffect(() => {
@@ -453,11 +457,16 @@ export default function ChatPage() {
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    const ctrlMode = prefs.sendShortcut === "ctrl-enter";
+    const shouldSend = ctrlMode ? event.ctrlKey || event.metaKey : !event.shiftKey;
+    if (shouldSend) {
       event.preventDefault();
       void send(input);
     }
   }
+
+  const sendByEnter = prefs.sendShortcut === "enter";
 
   const lastAssistantId = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -773,7 +782,7 @@ export default function ChatPage() {
 
         {/* 消息流 */}
         <ScrollArea viewportRef={scrollRef} className="min-h-0 flex-1">
-          <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-5 px-4 py-6 xl:px-6">
+          <div className="chat-column mx-auto flex w-full flex-col gap-5 px-4 py-6 xl:px-6">
             {empty ? (
               <div className="pt-8">
                 <div className="text-center">
@@ -808,6 +817,7 @@ export default function ChatPage() {
                 <MessageBubble
                   key={message.id}
                   message={message}
+                  showMeta={prefs.showMessageMeta}
                   onCitation={setPreview}
                   onRegenerate={
                     message.id === lastAssistantId && !streaming && !message.pending
@@ -831,7 +841,7 @@ export default function ChatPage() {
 
         {/* 底部输入框 */}
         <div className="shrink-0 border-t border-line bg-bg/95 backdrop-blur">
-          <div className="mx-auto w-full max-w-[1080px] px-4 pb-3 pt-2.5 xl:px-6">
+          <div className="chat-column mx-auto w-full px-4 pb-3 pt-2.5 xl:px-6">
             <form onSubmit={handleSubmit}>
               <div className="flex items-end gap-2 rounded-[14px] border border-line bg-surface p-2 transition-colors duration-150 focus-within:border-line2">
                 <Textarea
@@ -840,7 +850,11 @@ export default function ChatPage() {
                   value={input}
                   onChange={(event) => setInput(event.target.value)}
                   onKeyDown={handleKeyDown}
-                  placeholder="问文档、问报告、问源码…（Enter 发送，Shift+Enter 换行）"
+                  placeholder={
+                    sendByEnter
+                      ? "问文档、问报告、问源码…（Enter 发送，Shift+Enter 换行）"
+                      : "问文档、问报告、问源码…（Ctrl + Enter 发送，Enter 换行）"
+                  }
                   className="max-h-[160px] min-h-[40px] resize-none border-0 bg-transparent px-3 py-2 text-[13.5px] focus:border-0"
                   disabled={streaming || historyLoading}
                   maxLength={2000}

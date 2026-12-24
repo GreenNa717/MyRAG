@@ -22,7 +22,7 @@ export const viewport: Viewport = {
  * 在样式表生效前读一次本地偏好，直接写到 <html data-theme>，
  * 避免夜间主题用户看到一帧闪白。
  */
-const THEME_BOOT_SCRIPT = `(function(){try{var t=localStorage.getItem("myrag_theme");if(t==="paper"||t==="night"){document.documentElement.setAttribute("data-theme",t)}}catch(e){}})();`;
+const THEME_BOOT_SCRIPT = `(function(){try{var d=document.documentElement;var t=localStorage.getItem("myrag_theme");if(t==="paper"||t==="night"){d.setAttribute("data-theme",t)}var raw=localStorage.getItem("myrag_workspace_prefs_v1");if(raw){var p=JSON.parse(raw);if(p&&typeof p==="object"){if(["blue","teal","violet","amber"].indexOf(p.accent)>=0){d.setAttribute("data-accent",p.accent)}if(["standard","wide","full"].indexOf(p.pageWidth)>=0){d.setAttribute("data-page-width",p.pageWidth)}if(["narrow","standard","wide","full"].indexOf(p.chatWidth)>=0){d.setAttribute("data-chat-width",p.chatWidth)}if(["small","standard","large"].indexOf(p.chatFont)>=0){d.setAttribute("data-chat-font",p.chatFont)}if(p.reduceMotion){d.setAttribute("data-reduce-motion","1")}}}}catch(e){}})();`;
 
 /**
  * 根布局。

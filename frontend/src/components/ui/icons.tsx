@@ -212,6 +212,15 @@ export function IconLock(props: IconProps) {
   );
 }
 
+export function IconUser(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="8" r="3.4" />
+      <path d="M5 20c0-3.4 3.1-5.5 7-5.5s7 2.1 7 5.5" />
+    </Svg>
+  );
+}
+
 export function IconShield(props: IconProps) {
   return (
     <Svg {...props}>

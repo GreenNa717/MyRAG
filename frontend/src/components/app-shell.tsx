@@ -11,7 +11,6 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { ProfileModal } from "@/components/profile-modal";
 import { useCurrentUser } from "@/components/session-provider";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
@@ -27,9 +26,12 @@ import {
   IconPanelLeft,
   IconReview,
   IconServer,
+  IconSettings,
+  IconUser,
   IconUsers,
 } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
+import { usePreferences } from "@/lib/preferences";
 
 interface NavItem {
   href: string;
@@ -69,9 +71,14 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/members", label: "成员管理", icon: IconUsers, adminOnly: true },
     ],
   },
+  {
+    label: "个人与设置",
+    items: [
+      { href: "/settings", label: "通用设置", icon: IconSettings },
+      { href: "/profile", label: "个人中心", icon: IconUser },
+    ],
+  },
 ];
-
-const SIDEBAR_KEY = "myrag_sidebar_collapsed";
 
 function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
@@ -110,8 +117,8 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const { user } = useCurrentUser();
-  const [collapsed, setCollapsed] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
+  const { prefs, updatePreferences } = usePreferences();
+  const collapsed = prefs.sidebarCollapsed;
   const [indicator, setIndicator] = useState<{ top: number; height: number } | null>(null);
   const asideRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLDivElement>(null);
@@ -127,24 +134,8 @@ export function AppShell({
     [user.role],
   );
 
-  useEffect(() => {
-    try {
-      setCollapsed(localStorage.getItem(SIDEBAR_KEY) === "1");
-    } catch {
-      // 忽略隐私模式等存储异常
-    }
-  }, []);
-
   function toggleCollapsed() {
-    setCollapsed((current) => {
-      const next = !current;
-      try {
-        localStorage.setItem(SIDEBAR_KEY, next ? "1" : "0");
-      } catch {
-        // 忽略存储异常
-      }
-      return next;
-    });
+    updatePreferences({ sidebarCollapsed: !collapsed });
   }
 
   const measure = useCallback(() => {
@@ -274,11 +265,10 @@ export function AppShell({
         {navContent}
 
         <div className="mt-auto flex flex-col gap-2 overflow-hidden border-t border-line pt-3">
-          <button
-            type="button"
-            onClick={() => setProfileOpen(true)}
-            title="个人设置"
-            aria-label={`${user.display_name} · 个人设置`}
+          <Link
+            href="/profile"
+            title="个人中心"
+            aria-label={`${user.display_name} · 个人中心`}
             className={cn(
               "group relative flex items-center overflow-hidden rounded-[9px] border border-transparent py-1.5 text-left transition-all duration-150 hover:border-line hover:bg-surface2",
               collapsed ? "justify-center px-0" : "gap-2.5 px-2",
@@ -298,7 +288,7 @@ export function AppShell({
                 </Badge>
               </>
             ) : null}
-          </button>
+          </Link>
           <div className={cn("flex items-center gap-1", collapsed ? "flex-col" : "justify-between")}>
             <ThemeToggle compact={collapsed} />
             <Button
@@ -323,14 +313,14 @@ export function AppShell({
             <Brand />
             <div className="flex items-center gap-1">
               <ThemeToggle compact />
-              <button
-                type="button"
-                onClick={() => setProfileOpen(true)}
-                aria-label="个人设置"
+              <Link
+                href="/profile"
+                aria-label="个人中心"
+                title="个人中心"
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-accent-soft text-[12px] font-semibold text-accent"
               >
                 {user.display_name.trim().slice(0, 1) || "M"}
-              </button>
+              </Link>
               <Button
                 variant="ghost"
                 size="sm"
@@ -364,8 +354,6 @@ export function AppShell({
 
         <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">{children}</main>
       </div>
-
-      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} onLogout={onLogout} />
     </div>
   );
 }
