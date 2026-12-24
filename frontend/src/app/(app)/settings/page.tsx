@@ -18,11 +18,13 @@ import { IconCheck, IconRefresh } from "@/components/ui/icons";
 import { listChatProfiles, listProjects, listSources } from "@/lib/api";
 import { sourceDisplayName } from "@/lib/format";
 import {
-  ACCENT_OPTIONS,
   ANSWER_MODE_OPTIONS,
   CHAT_FONT_OPTIONS,
   CHAT_WIDTH_OPTIONS,
+  CUSTOM_ACCENT_DEFAULT,
   PAGE_WIDTH_OPTIONS,
+  PALETTE_OPTIONS,
+  resolvePaletteColors,
   SEND_SHORTCUT_OPTIONS,
   usePreferences,
   type ThemeMode,
@@ -50,6 +52,53 @@ function Row({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+function ColorField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (hex: string) => void;
+}) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+
+  return (
+    <label className="flex flex-col gap-1.5">
+      <span className="text-[12px] text-ink2">{label}</span>
+      <span className="flex items-center gap-2">
+        <span
+          className="relative h-7 w-7 shrink-0 overflow-hidden rounded-full border border-line"
+          style={{ backgroundColor: value }}
+        >
+          <input
+            type="color"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            aria-label={`${label}取色`}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
+        </span>
+        <input
+          value={text}
+          maxLength={7}
+          spellCheck={false}
+          aria-label={`${label}色值`}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            setText(raw);
+            const candidate = raw.startsWith("#") ? raw : `#${raw}`;
+            if (/^#[0-9a-fA-F]{6}$/.test(candidate)) onChange(candidate.toLowerCase());
+          }}
+          onBlur={() => setText(value)}
+          className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-surface px-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
+        />
+      </span>
+    </label>
+  );
+}
+
 export default function SettingsPage() {
   const { prefs, hydrated, updatePreferences, resetPreferences, theme, setTheme } = usePreferences();
   const [profiles, setProfiles] = useState<ChatProfileInfo[]>([]);
@@ -64,6 +113,11 @@ export default function SettingsPage() {
   }, []);
 
   const enabledProfiles = useMemo(() => profiles.filter((item) => item.enabled), [profiles]);
+  const resolvedColors = resolvePaletteColors(prefs.palette, theme, {
+    accent: prefs.customAccent,
+    bg: prefs.customBg,
+    surface: prefs.customSurface,
+  });
 
   function showNotice(message: string) {
     setNotice(message);
@@ -113,30 +167,85 @@ export default function SettingsPage() {
               </Row>
 
               <div className="border-t border-line py-3">
-                <div className="text-[13px] font-medium text-ink">强调色</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[13px] font-medium text-ink">主题调色盘</div>
+                  <span className="text-[11.5px] text-ink3">点击立即生效</span>
+                </div>
                 <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {ACCENT_OPTIONS.map((option) => {
-                    const active = prefs.accent === option.value;
+                  {PALETTE_OPTIONS.map((option) => {
+                    const active = prefs.palette === option.id;
+                    const swatch = resolvePaletteColors(option.id, theme, {
+                      accent: prefs.customAccent,
+                      bg: prefs.customBg,
+                      surface: prefs.customSurface,
+                    });
                     return (
                       <button
-                        key={option.value}
+                        key={option.id}
                         type="button"
-                        data-accent={option.value}
                         title={option.hint}
                         aria-pressed={active}
-                        onClick={() => updatePreferences({ accent: option.value })}
-                        className={`flex items-center gap-2 rounded-[10px] border px-3 py-2 text-left transition-colors duration-150 ${
+                        onClick={() => updatePreferences({ palette: option.id })}
+                        className={`rounded-[10px] border p-2.5 text-left transition-colors duration-150 ${
                           active ? "border-accent bg-accent-soft" : "border-line bg-surface hover:border-line2 hover:bg-surface2/50"
                         }`}
                       >
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink">
-                          {active ? <IconCheck size={12} /> : null}
+                        <span className="flex items-center gap-1">
+                          {[swatch.bg, swatch.surface, swatch.accent, swatch.ink].map((color, index) => (
+                            <span
+                              key={index}
+                              className="h-4 w-4 rounded-full border border-line"
+                              style={{ backgroundColor: color }}
+                            />
+                          ))}
                         </span>
-                        <span className="text-[12.5px] font-medium text-ink">{option.label}</span>
+                        <span className="mt-2 flex items-center justify-between gap-1">
+                          <span className="text-[12.5px] font-medium text-ink">{option.label}</span>
+                          {active ? <IconCheck size={12} className="shrink-0 text-accent" /> : null}
+                        </span>
+                        <span className="mt-0.5 block truncate text-[11px] text-ink3">{option.hint}</span>
                       </button>
                     );
                   })}
                 </div>
+
+                {prefs.palette === "custom" ? (
+                  <div className="mt-2.5 rounded-[10px] border border-line bg-surface2/40 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] text-ink2">自定义调色盘</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updatePreferences({
+                            customAccent: CUSTOM_ACCENT_DEFAULT,
+                            customBg: "",
+                            customSurface: "",
+                          })
+                        }
+                        className="text-[11.5px] text-accent hover:underline"
+                      >
+                        重置自定义颜色
+                      </button>
+                    </div>
+                    <div className="mt-2.5 grid gap-2.5 sm:grid-cols-3">
+                      <ColorField
+                        label="主色"
+                        value={resolvedColors.accent}
+                        onChange={(hex) => updatePreferences({ customAccent: hex })}
+                      />
+                      <ColorField
+                        label="背景色"
+                        value={resolvedColors.bg}
+                        onChange={(hex) => updatePreferences({ customBg: hex })}
+                      />
+                      <ColorField
+                        label="卡片色"
+                        value={resolvedColors.surface}
+                        onChange={(hex) => updatePreferences({ customSurface: hex })}
+                      />
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               <Row title="内容宽度">
@@ -296,7 +405,7 @@ export default function SettingsPage() {
                 <Button size="sm">强调色按钮</Button>
                 <span className="text-[11.5px] text-ink3">
                   {theme === "night" ? "夜幕" : "宣纸"} ·{" "}
-                  {ACCENT_OPTIONS.find((item) => item.value === prefs.accent)?.label}
+                  {PALETTE_OPTIONS.find((item) => item.id === prefs.palette)?.label}
                 </span>
               </div>
               <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-surface2">

@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- -----------------------------------------------------------------------------
+-- 1b. 用户个性化偏好（主题 / 调色盘 / 阅读排版 / 对话默认值）
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id      UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    preferences  JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    updated_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+-- -----------------------------------------------------------------------------
 -- 2. 知识集合表（projects 兼容既有表名）
 --    source 记录集合来源：AI 自动建议生成 or 管理员手工建立。
 -- -----------------------------------------------------------------------------

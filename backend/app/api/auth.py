@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -10,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.db import get_session
 from app.core.security import create_access_token, hash_password, verify_password
-from app.models.entities import User
+from app.models.entities import User, UserPreference
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -123,3 +126,46 @@ async def update_me(
     await session.commit()
     await session.refresh(user)
     return user_public(user)
+
+
+class PreferencesPayload(BaseModel):
+    """当前用户的界面偏好 JSON（前端负责结构补全与校验）。"""
+
+    preferences: dict = Field(default_factory=dict)
+
+
+@router.get("/preferences")
+async def get_preferences(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """读取当前登录用户自己的个性化偏好。"""
+    row = await session.get(UserPreference, user.id)
+    return {"preferences": row.preferences if row and isinstance(row.preferences, dict) else {}}
+
+
+@router.put("/preferences")
+async def save_preferences(
+    body: PreferencesPayload,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """保存当前登录用户的个性化偏好；不同账号之间互相隔离。"""
+    if not isinstance(body.preferences, dict):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "偏好格式不正确")
+    try:
+        encoded = json.dumps(body.preferences, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "偏好格式不正确") from None
+    if len(encoded.encode("utf-8")) > 16384:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "偏好设置内容过大")
+
+    row = await session.get(UserPreference, user.id)
+    if row is None:
+        row = UserPreference(user_id=user.id, preferences=body.preferences)
+        session.add(row)
+    else:
+        row.preferences = body.preferences
+        row.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    return {"preferences": body.preferences}

@@ -149,6 +149,24 @@ export function updateMe(payload: {
   return sendJson<User>("/api/auth/me", "PATCH", payload);
 }
 
+/** 读取当前用户自己的个性化偏好。 */
+export async function fetchUserPreferences(): Promise<Record<string, unknown>> {
+  const data = await request<{ preferences?: Record<string, unknown> }>("/api/auth/preferences");
+  return data?.preferences && typeof data.preferences === "object" ? data.preferences : {};
+}
+
+/** 保存当前用户自己的个性化偏好。 */
+export async function saveUserPreferences(
+  preferences: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const data = await sendJson<{ preferences?: Record<string, unknown> }>(
+    "/api/auth/preferences",
+    "PUT",
+    { preferences },
+  );
+  return data?.preferences && typeof data.preferences === "object" ? data.preferences : {};
+}
+
 /** 带总数响应头的分页请求（X-Total-Count）。 */
 async function requestWithTotal<T>(path: string, init: RequestInit = {}): Promise<{ items: T[]; total: number }> {
   const headers = new Headers(init.headers);

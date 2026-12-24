@@ -1,10 +1,11 @@
 "use client";
 
 /**
- * 工作台通用偏好（外观、阅读、对话、布局）。
+ * 用户个性化偏好（主题调色盘、阅读、对话默认值、布局）。
  *
- * 保存在当前浏览器的 localStorage 中，实时同步到 <html> 的 data-* 属性和 CSS 变量，
- * 并通过首屏引导脚本在样式生效前恢复，避免主题/强调色闪动。
+ * - 每个登录用户独立保存：本地按 userId 缓存保证首屏速度，同时同步到账号后端（user_preferences 表）；
+ * - 主题 / 调色盘变化时立即把派生令牌写入 <html> 的 CSS 变量，切换实时生效；
+ * - 引导脚本读取最近一次视觉缓存，避免刷新时主题闪动。
  */
 
 import {
@@ -13,17 +14,38 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 
+import { fetchUserPreferences, saveUserPreferences } from "@/lib/api";
+import {
+  buildThemeTokens,
+  PALETTE_DEFINITIONS,
+  PALETTE_OPTIONS,
+  resolvePaletteColors,
+  type PaletteId,
+  type ThemeMode,
+} from "@/lib/theme-palettes";
+
+export {
+  CUSTOM_ACCENT_DEFAULT,
+  CUSTOM_BG_DEFAULT,
+  CUSTOM_SURFACE_DEFAULT,
+  PALETTE_DEFINITIONS,
+  PALETTE_OPTIONS,
+  resolvePaletteColors,
+} from "@/lib/theme-palettes";
+export type { PaletteId, ThemeMode } from "@/lib/theme-palettes";
+
 export const PREFS_STORAGE_KEY = "myrag_workspace_prefs_v1";
 export const THEME_STORAGE_KEY = "myrag_theme";
+export const VISUAL_CACHE_KEY = "myrag_visual_cache";
+const USER_PREFS_PREFIX = "myrag_user_prefs_";
 const LEGACY_SIDEBAR_KEY = "myrag_sidebar_collapsed";
 const LEGACY_HISTORY_KEY = "myrag_chat_history_collapsed";
 
-export type ThemeMode = "paper" | "night";
-export type AccentName = "blue" | "teal" | "violet" | "amber";
 export type PageWidth = "standard" | "wide" | "full";
 export type ChatWidth = "narrow" | "standard" | "wide" | "full";
 export type ChatFont = "small" | "standard" | "large";
@@ -31,7 +53,12 @@ export type SendShortcut = "enter" | "ctrl-enter";
 export type AnswerModePref = "grounded" | "strict_quote";
 
 export interface Preferences {
-  accent: AccentName;
+  theme: ThemeMode;
+  palette: PaletteId;
+  customAccent: string;
+  /** 空字符串表示跟随当前主题的默认背景 / 卡片色。 */
+  customBg: string;
+  customSurface: string;
   pageWidth: PageWidth;
   chatWidth: ChatWidth;
   chatFont: ChatFont;
@@ -44,10 +71,16 @@ export interface Preferences {
   defaultProjectId: string;
   sendShortcut: SendShortcut;
   showMessageMeta: boolean;
+  /** 本地修改时间戳，用于账号云端与本机缓存冲突时保留较新的设置。 */
+  updatedAt: number;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
-  accent: "blue",
+  theme: "paper",
+  palette: "blueprint",
+  customAccent: "#2563eb",
+  customBg: "",
+  customSurface: "",
   pageWidth: "wide",
   chatWidth: "standard",
   chatFont: "standard",
@@ -60,14 +93,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   defaultProjectId: "",
   sendShortcut: "enter",
   showMessageMeta: true,
+  updatedAt: 0,
 };
-
-export const ACCENT_OPTIONS: Array<{ value: AccentName; label: string; hint: string }> = [
-  { value: "blue", label: "蓝图蓝", hint: "默认，冷静清晰" },
-  { value: "teal", label: "松石青", hint: "沉稳耐读" },
-  { value: "violet", label: "紫藤", hint: "柔和专注" },
-  { value: "amber", label: "琥珀", hint: "温暖醒目" },
-];
 
 export const PAGE_WIDTH_OPTIONS: Array<{ value: PageWidth; label: string }> = [
   { value: "standard", label: "标准" },
@@ -98,9 +125,26 @@ export const SEND_SHORTCUT_OPTIONS: Array<{ value: SendShortcut; label: string }
   { value: "ctrl-enter", label: "Ctrl + Enter 发送" },
 ];
 
+const PALETTE_IDS: PaletteId[] = [
+  "blueprint",
+  "teal",
+  "violet",
+  "amber",
+  "rose",
+  "moss",
+  "graphite",
+  "custom",
+];
+
+const LEGACY_ACCENT_MAP: Record<string, PaletteId> = {
+  blue: "blueprint",
+  teal: "teal",
+  violet: "violet",
+  amber: "amber",
+};
+
 interface PreferencesContextValue {
   prefs: Preferences;
-  /** 本地偏好是否已从 localStorage 恢复完成。 */
   hydrated: boolean;
   updatePreferences: (patch: Partial<Preferences>) => void;
   resetPreferences: () => void;
@@ -114,11 +158,30 @@ function pickOne<T extends string>(value: unknown, allowed: readonly T[], fallba
   return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
-/** 校验并补全本地偏好，旧版本或异常 JSON 自动回落默认值。 */
-export function normalizePreferences(raw: unknown): Preferences {
+function validHexOr(value: unknown, fallback: string): string {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value.trim())
+    ? value.trim().toLowerCase()
+    : fallback;
+}
+
+function validHexOrEmpty(value: unknown): string {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value.trim())
+    ? value.trim().toLowerCase()
+    : "";
+}
+
+/** 校验并补全偏好；兼容旧版本的 accent 字段与缺失主题的缓存。 */
+export function normalizePreferences(raw: unknown, fallbackTheme: ThemeMode = "paper"): Preferences {
   const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const legacyPalette =
+    typeof source.accent === "string" ? LEGACY_ACCENT_MAP[source.accent] : undefined;
+  const palette = pickOne(source.palette, PALETTE_IDS, legacyPalette ?? DEFAULT_PREFERENCES.palette);
   return {
-    accent: pickOne(source.accent, ["blue", "teal", "violet", "amber"], DEFAULT_PREFERENCES.accent),
+    theme: pickOne(source.theme, ["paper", "night"], fallbackTheme),
+    palette,
+    customAccent: validHexOr(source.customAccent, DEFAULT_PREFERENCES.customAccent),
+    customBg: validHexOrEmpty(source.customBg),
+    customSurface: validHexOrEmpty(source.customSurface),
     pageWidth: pickOne(source.pageWidth, ["standard", "wide", "full"], DEFAULT_PREFERENCES.pageWidth),
     chatWidth: pickOne(source.chatWidth, ["narrow", "standard", "wide", "full"], DEFAULT_PREFERENCES.chatWidth),
     chatFont: pickOne(source.chatFont, ["small", "standard", "large"], DEFAULT_PREFERENCES.chatFont),
@@ -131,115 +194,219 @@ export function normalizePreferences(raw: unknown): Preferences {
     defaultProjectId: typeof source.defaultProjectId === "string" ? source.defaultProjectId : "",
     sendShortcut: pickOne(source.sendShortcut, ["enter", "ctrl-enter"], DEFAULT_PREFERENCES.sendShortcut),
     showMessageMeta: source.showMessageMeta === undefined ? true : Boolean(source.showMessageMeta),
+    updatedAt:
+      typeof source.updatedAt === "number" && Number.isFinite(source.updatedAt) && source.updatedAt > 0
+        ? source.updatedAt
+        : 0,
   };
 }
 
+function readLegacyTheme(): ThemeMode {
+  if (typeof document === "undefined") return "paper";
+  if (document.documentElement.getAttribute("data-theme") === "night") return "night";
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === "night" ? "night" : "paper";
+  } catch {
+    return "paper";
+  }
+}
+
+/** 同步把主题、调色盘令牌与布局偏好写入根元素，并记录最近一次视觉缓存供首屏脚本恢复。 */
 function applyVisualPreferences(prefs: Preferences) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  root.setAttribute("data-accent", prefs.accent);
+  root.setAttribute("data-theme", prefs.theme);
+  root.setAttribute("data-palette", prefs.palette);
+  root.removeAttribute("data-accent");
   root.setAttribute("data-page-width", prefs.pageWidth);
   root.setAttribute("data-chat-width", prefs.chatWidth);
   root.setAttribute("data-chat-font", prefs.chatFont);
   if (prefs.reduceMotion) root.setAttribute("data-reduce-motion", "1");
   else root.removeAttribute("data-reduce-motion");
+
+  const colors = resolvePaletteColors(prefs.palette, prefs.theme, {
+    accent: prefs.customAccent,
+    bg: prefs.customBg,
+    surface: prefs.customSurface,
+  });
+  const tokens = buildThemeTokens(colors, prefs.theme);
+  for (const [name, value] of Object.entries(tokens)) {
+    root.style.setProperty(name, value);
+  }
+  try {
+    window.localStorage.setItem(
+      VISUAL_CACHE_KEY,
+      JSON.stringify({
+        theme: prefs.theme,
+        tokens,
+        pageWidth: prefs.pageWidth,
+        chatWidth: prefs.chatWidth,
+        chatFont: prefs.chatFont,
+        reduceMotion: prefs.reduceMotion,
+      }),
+    );
+    window.localStorage.setItem(THEME_STORAGE_KEY, prefs.theme);
+  } catch {
+    // 隐私模式下写入失败不影响当前会话
+  }
 }
 
-function readThemeFromDom(): ThemeMode {
-  if (typeof document === "undefined") return "paper";
-  return document.documentElement.getAttribute("data-theme") === "night" ? "night" : "paper";
+function toPayload(prefs: Preferences): Record<string, unknown> {
+  return { ...prefs };
 }
 
-export function PreferencesProvider({ children }: { children: ReactNode }) {
+export function PreferencesProvider({ userId, children }: { userId: string; children: ReactNode }) {
+  const storageKey = `${USER_PREFS_PREFIX}${userId}`;
   const [prefs, setPrefs] = useState<Preferences>(DEFAULT_PREFERENCES);
-  const [theme, setThemeState] = useState<ThemeMode>("paper");
   const [hydrated, setHydrated] = useState(false);
+  const prefsRef = useRef<Preferences>(DEFAULT_PREFERENCES);
+  const saveTimerRef = useRef<number | null>(null);
+  const localDirtyRef = useRef(false);
 
-  // 首次挂载：恢复偏好与主题（旧版侧栏/历史栏键自动迁移）
-  useEffect(() => {
-    let loaded: Preferences | null = null;
-    try {
-      const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
-      if (raw) {
-        loaded = normalizePreferences(JSON.parse(raw));
-      } else {
-        loaded = normalizePreferences({
-          ...DEFAULT_PREFERENCES,
-          sidebarCollapsed: window.localStorage.getItem(LEGACY_SIDEBAR_KEY) === "1",
-          historyCollapsed: window.localStorage.getItem(LEGACY_HISTORY_KEY) === "1",
-        });
+  const persistLocal = useCallback(
+    (next: Preferences, key: string) => {
+      try {
+        window.localStorage.setItem(key, JSON.stringify(next));
+      } catch {
+        // 忽略存储异常
       }
-    } catch {
-      loaded = null;
-    }
-    const next = loaded ?? DEFAULT_PREFERENCES;
-    setPrefs(next);
-    applyVisualPreferences(next);
-    setThemeState(readThemeFromDom());
-    setHydrated(true);
+      applyVisualPreferences(next);
+    },
+    [],
+  );
+
+  const scheduleServerSave = useCallback((next: Preferences) => {
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void saveUserPreferences(toPayload(next)).catch(() => undefined);
+    }, 350);
   }, []);
 
+  // 用户切换或首次进入：优先恢复该用户本地缓存（旧版全局偏好自动迁移一次），再拉取账号云端偏好
   useEffect(() => {
-    if (hydrated) applyVisualPreferences(prefs);
-  }, [hydrated, prefs]);
+    let cancelled = false;
+    localDirtyRef.current = false;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
 
-  // 跨标签页同步偏好与主题
-  useEffect(() => {
-    function onStorage(event: StorageEvent) {
-      if (event.key === PREFS_STORAGE_KEY && event.newValue) {
-        try {
-          setPrefs(normalizePreferences(JSON.parse(event.newValue)));
-        } catch {
-          // 忽略异常 JSON
+    let initial: Preferences;
+    try {
+      const own = window.localStorage.getItem(storageKey);
+      if (own) {
+        initial = normalizePreferences(JSON.parse(own));
+      } else {
+        const legacyRaw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+        if (legacyRaw) {
+          initial = normalizePreferences(JSON.parse(legacyRaw), readLegacyTheme());
+          window.localStorage.removeItem(PREFS_STORAGE_KEY);
+        } else {
+          const legacyCollapsed = {
+            sidebarCollapsed: window.localStorage.getItem(LEGACY_SIDEBAR_KEY) === "1",
+            historyCollapsed: window.localStorage.getItem(LEGACY_HISTORY_KEY) === "1",
+          };
+          if (legacyCollapsed.sidebarCollapsed || legacyCollapsed.historyCollapsed) {
+            initial = normalizePreferences(legacyCollapsed, readLegacyTheme());
+            window.localStorage.removeItem(LEGACY_SIDEBAR_KEY);
+            window.localStorage.removeItem(LEGACY_HISTORY_KEY);
+          } else {
+            initial = { ...DEFAULT_PREFERENCES };
+          }
         }
       }
-      if (event.key === THEME_STORAGE_KEY) {
-        setThemeState(readThemeFromDom());
+    } catch {
+      initial = { ...DEFAULT_PREFERENCES };
+    }
+
+    prefsRef.current = initial;
+    setPrefs(initial);
+    persistLocal(initial, storageKey);
+    setHydrated(true);
+
+    // 从账号后端读取该用户自己的偏好；云端为空时把本地偏好首次写入账号
+    fetchUserPreferences()
+      .then((serverRaw) => {
+        if (cancelled) return;
+        if (serverRaw && Object.keys(serverRaw).length > 0) {
+          const serverPrefs = normalizePreferences(serverRaw, prefsRef.current.theme);
+          // 账号云端更新或本机尚未同步的修改较新时，以时间戳较新的一方为准
+          if (localDirtyRef.current && prefsRef.current.updatedAt >= serverPrefs.updatedAt) {
+            scheduleServerSave(prefsRef.current);
+            return;
+          }
+          if (prefsRef.current.updatedAt > serverPrefs.updatedAt) {
+            void saveUserPreferences(toPayload(prefsRef.current)).catch(() => undefined);
+            return;
+          }
+          prefsRef.current = serverPrefs;
+          setPrefs(serverPrefs);
+          persistLocal(serverPrefs, storageKey);
+          localDirtyRef.current = false;
+        } else {
+          void saveUserPreferences(toPayload(prefsRef.current)).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [storageKey, persistLocal, scheduleServerSave, userId]);
+
+  // 同浏览器其他标签页更新同一用户偏好时同步
+  useEffect(() => {
+    function onStorage(event: StorageEvent) {
+      if (event.key !== storageKey || !event.newValue) return;
+      try {
+        const next = normalizePreferences(JSON.parse(event.newValue), prefsRef.current.theme);
+        prefsRef.current = next;
+        setPrefs(next);
+        applyVisualPreferences(next);
+      } catch {
+        // 忽略异常 JSON
       }
     }
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
+  }, [storageKey]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    };
   }, []);
 
-  const updatePreferences = useCallback((patch: Partial<Preferences>) => {
-    setPrefs((current) => {
-      const next = normalizePreferences({ ...current, ...patch });
-      try {
-        window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
-        window.localStorage.setItem(LEGACY_SIDEBAR_KEY, next.sidebarCollapsed ? "1" : "0");
-        window.localStorage.setItem(LEGACY_HISTORY_KEY, next.historyCollapsed ? "1" : "0");
-      } catch {
-        // 隐私模式下写入失败不影响当前会话使用
-      }
-      return next;
-    });
-  }, []);
+  const updatePreferences = useCallback(
+    (patch: Partial<Preferences>) => {
+      const next = normalizePreferences(
+        { ...prefsRef.current, ...patch, updatedAt: Date.now() },
+        prefsRef.current.theme,
+      );
+      prefsRef.current = next;
+      localDirtyRef.current = true;
+      setPrefs(next);
+      persistLocal(next, storageKey);
+      scheduleServerSave(next);
+    },
+    [persistLocal, scheduleServerSave, storageKey],
+  );
 
   const resetPreferences = useCallback(() => {
-    const next = { ...DEFAULT_PREFERENCES };
-    setPrefs(next);
-    try {
-      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
-      window.localStorage.removeItem(LEGACY_SIDEBAR_KEY);
-      window.localStorage.removeItem(LEGACY_HISTORY_KEY);
-    } catch {
-      // 忽略存储异常
-    }
-  }, []);
+    updatePreferences({ ...DEFAULT_PREFERENCES });
+  }, [updatePreferences]);
 
-  const setTheme = useCallback((next: ThemeMode) => {
-    document.documentElement.setAttribute("data-theme", next);
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      // 忽略存储异常
-    }
-    setThemeState(next);
-  }, []);
+  const setTheme = useCallback(
+    (next: ThemeMode) => {
+      updatePreferences({ theme: next });
+    },
+    [updatePreferences],
+  );
 
   const value = useMemo<PreferencesContextValue>(
-    () => ({ prefs, hydrated, updatePreferences, resetPreferences, theme, setTheme }),
-    [prefs, hydrated, updatePreferences, resetPreferences, theme, setTheme],
+    () => ({ prefs, hydrated, updatePreferences, resetPreferences, theme: prefs.theme, setTheme }),
+    [prefs, hydrated, updatePreferences, resetPreferences, setTheme],
   );
 
   return <PreferencesContext.Provider value={value}>{children}</PreferencesContext.Provider>;

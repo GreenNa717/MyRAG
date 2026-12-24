@@ -41,7 +41,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <SessionProvider user={user} logout={logout}>
-      <PreferencesProvider>
+      <PreferencesProvider key={user.id} userId={user.id}>
         <AppShell onLogout={logout}>{children}</AppShell>
       </PreferencesProvider>
     </SessionProvider>

@@ -18,11 +18,11 @@ import { Field, Input } from "@/components/ui/form";
 import { IconChat, IconLogout, IconSettings, IconShield, IconUsers } from "@/components/ui/icons";
 import { ApiError, updateMe } from "@/lib/api";
 import {
-  ACCENT_OPTIONS,
   ANSWER_MODE_OPTIONS,
   CHAT_FONT_OPTIONS,
   CHAT_WIDTH_OPTIONS,
   PAGE_WIDTH_OPTIONS,
+  PALETTE_OPTIONS,
   usePreferences,
 } from "@/lib/preferences";
 
@@ -46,7 +46,7 @@ export default function ProfilePage() {
   const [pwdError, setPwdError] = useState("");
   const [pwdNotice, setPwdNotice] = useState("");
 
-  const accentLabel = ACCENT_OPTIONS.find((item) => item.value === prefs.accent)?.label ?? prefs.accent;
+  const paletteLabel = PALETTE_OPTIONS.find((item) => item.id === prefs.palette)?.label ?? prefs.palette;
 
   async function saveDisplayName(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -188,7 +188,7 @@ export default function ProfilePage() {
             </div>
             <div className="mt-3.5 space-y-2 text-[12.5px]">
               {[
-                ["强调色", accentLabel],
+                ["主题调色盘", paletteLabel],
                 ["页面内容宽度", labelOf(PAGE_WIDTH_OPTIONS, prefs.pageWidth)],
                 ["回答正文宽度", labelOf(CHAT_WIDTH_OPTIONS, prefs.chatWidth)],
                 ["回答正文字号", labelOf(CHAT_FONT_OPTIONS, prefs.chatFont)],
