@@ -17,6 +17,7 @@ import { Alert } from "@/components/ui/feedback";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import { IconClose, IconUpload } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { uploadFileChunked, uploadFiles, type UploadResult, type UploadTarget } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import type { ProjectCard } from "@/lib/types";
@@ -188,8 +189,9 @@ export function UploadModal({
               <span className="text-[12px] font-medium text-ink3">已选 {files.length} 个文件</span>
               <span className="meta-mono tnum">合计 {formatBytes(totalBytes)}</span>
             </div>
-            <ul className="flex max-h-[180px] flex-col gap-1.5 overflow-y-auto">
-              {files.map((file, index) => (
+            <ScrollArea maxHeight={180} viewportClassName="pr-1.5">
+              <ul className="flex flex-col gap-1.5">
+                {files.map((file, index) => (
                 <li
                   key={`${file.name}-${index}`}
                   className="flex items-center gap-2 rounded-[8px] border border-line bg-surface px-3 py-2"
@@ -205,9 +207,10 @@ export function UploadModal({
                   >
                     <IconClose size={13} />
                   </button>
-                </li>
-              ))}
-            </ul>
+                  </li>
+                ))}
+              </ul>
+            </ScrollArea>
           </div>
         ) : null}
 

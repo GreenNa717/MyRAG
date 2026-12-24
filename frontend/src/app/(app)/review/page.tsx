@@ -22,6 +22,7 @@ import { Alert, LoadingBlock, Spinner } from "@/components/ui/feedback";
 import { Field, Input, Segmented, Select, Textarea } from "@/components/ui/form";
 import { IconCheck, IconRefresh, IconServer } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Pagination,
   TABLE_PAGE_SIZES,
@@ -395,7 +396,7 @@ export default function ReviewPage() {
             />
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          <ScrollArea className="min-h-0 flex-1" viewportClassName="p-2">
             {listLoading ? <LoadingBlock label="正在读取批次" /> : null}
             {listError ? <Alert tone="danger">{listError}</Alert> : null}
             {!listLoading && !listError && reviews.length === 0 ? (
@@ -449,7 +450,7 @@ export default function ReviewPage() {
                 );
               })}
             </ul>
-          </div>
+          </ScrollArea>
           {total > 0 ? (
             <Pagination
               total={total}

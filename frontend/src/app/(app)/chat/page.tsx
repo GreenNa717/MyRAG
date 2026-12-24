@@ -15,6 +15,7 @@ import { MessageBubble } from "@/components/chat/message-bubble";
 import { Button } from "@/components/ui/button";
 import { Alert, Spinner } from "@/components/ui/feedback";
 import { Segmented, Select, Textarea } from "@/components/ui/form";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   IconCheck,
   IconClose,
@@ -510,7 +511,7 @@ export default function ChatPage() {
           />
         </div>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <ScrollArea className="min-h-0 flex-1" viewportClassName="px-2 pb-2">
         {historyListLoading && sessions.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-6 text-[12px] text-ink3">
             <Spinner size={13} /> 正在读取…
@@ -618,7 +619,7 @@ export default function ChatPage() {
             {historyListLoading ? "加载中…" : "加载更多历史"}
           </button>
         ) : null}
-      </div>
+      </ScrollArea>
     </div>
   );
 
@@ -771,7 +772,7 @@ export default function ChatPage() {
         </header>
 
         {/* 消息流 */}
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <ScrollArea viewportRef={scrollRef} className="min-h-0 flex-1">
           <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-5 px-4 py-6 xl:px-6">
             {empty ? (
               <div className="pt-8">
@@ -826,7 +827,7 @@ export default function ChatPage() {
 
             {loadError ? <Alert tone="danger">{loadError}</Alert> : null}
           </div>
-        </div>
+        </ScrollArea>
 
         {/* 底部输入框 */}
         <div className="shrink-0 border-t border-line bg-bg/95 backdrop-blur">

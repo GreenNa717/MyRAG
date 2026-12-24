@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import { cn } from "@/lib/cn";
 
 import { IconClose } from "./icons";
+import { ScrollArea } from "./scroll-area";
 
 export function Modal({
   open,
@@ -81,7 +82,9 @@ export function Modal({
           </button>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">{children}</div>
+        <ScrollArea className="min-h-0 flex-1" viewportClassName="px-6 py-4">
+          {children}
+        </ScrollArea>
 
         {footer ? (
           <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line px-6 py-3.5">

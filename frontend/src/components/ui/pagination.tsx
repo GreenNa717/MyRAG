@@ -11,6 +11,8 @@ import { useEffect, useMemo, useState } from "react";
 
 import { cn } from "@/lib/cn";
 
+import { Select } from "./select";
+
 export const TABLE_PAGE_SIZES = [10, 20, 50, 100] as const;
 export const CARD_PAGE_SIZES = [12, 24, 48, 96] as const;
 
@@ -184,21 +186,23 @@ export function Pagination({
         ) : null}
 
         {onPageSizeChange ? (
-          <label className="flex items-center gap-1.5 whitespace-nowrap text-ink3">
-            每页显示
-            <select
-              value={pageSize}
+          <div className="flex items-center gap-1.5 whitespace-nowrap text-ink3">
+            <span>每页显示</span>
+            <Select
+              value={String(pageSize)}
               onChange={(event) => changeSize(Number(event.target.value))}
               aria-label="每页显示条数"
-              className="h-7 cursor-pointer rounded-[7px] border border-line bg-surface px-1.5 text-[12px] text-ink2 outline-none transition-colors hover:border-line2 focus:border-accent"
+              wrapperClassName="w-[92px] shrink-0"
+              menuMinWidth={120}
+              className="h-7 rounded-[7px] pl-2 pr-7 text-[12px] text-ink2"
             >
               {pageSizeOptions.map((size) => (
                 <option key={size} value={size}>
                   {size} 条
                 </option>
               ))}
-            </select>
-          </label>
+            </Select>
+          </div>
         ) : null}
       </div>
     </div>

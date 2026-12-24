@@ -3,7 +3,7 @@
 /**
  * 表单控件。
  *
- * 原生 input / textarea / select 的统一样式封装：
+ * input / textarea / 自定义 select 的统一样式封装：
  * 只用 tokens 里的边框、背景、字号，保证各页面输入框完全一致。
  */
 
@@ -16,13 +16,10 @@ import {
   useState,
   type InputHTMLAttributes,
   type ReactNode,
-  type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from "react";
 
 import { cn } from "@/lib/cn";
-
-import { IconChevronDown } from "./icons";
 
 const FIELD_BASE =
   "w-full rounded-[10px] border border-line bg-surface px-3 text-[13.5px] text-ink placeholder:text-ink3 transition-colors duration-150 hover:border-line2 focus:border-accent focus:outline-none disabled:opacity-50";
@@ -41,36 +38,9 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
   },
 );
 
-/** 原生下拉框，外观与输入框保持一致。宽度/布局类可放到 wrapperClassName。 */
-type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & {
-  /** 外层布局容器类（如 w-[120px]、shrink-0、max-w-[180px]）。 */
-  wrapperClassName?: string;
-};
-
-export const Select = forwardRef<HTMLSelectElement, SelectProps>(
-  function Select({ className, wrapperClassName, children, ...rest }, ref) {
-    return (
-      <span className={cn("relative block", wrapperClassName ?? "w-full")}>
-        <select
-          ref={ref}
-          className={cn(
-            FIELD_BASE,
-            "h-10 w-full cursor-pointer appearance-none bg-none pr-8 [&::-ms-expand]:hidden",
-            className,
-          )}
-          {...rest}
-        >
-          {children}
-        </select>
-        <IconChevronDown
-          size={12}
-          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-ink3"
-          aria-hidden="true"
-        />
-      </span>
-    );
-  },
-);
+/** 自定义下拉选择组件（弹层 + 自定义滚动条，见 ./select）。 */
+export { Select } from "./select";
+export type { SelectOption, SelectProps } from "./select";
 
 /** 表单字段包装：标签 + 控件 + 辅助说明。 */
 export function Field({
