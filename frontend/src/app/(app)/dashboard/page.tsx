@@ -133,10 +133,10 @@ export default function DashboardPage() {
         {
           label: "近 7 天提问",
           value: String(summary.retrieval.asked_7d),
-          hint: `有依据回答 ${summary.retrieval.answered_7d}`,
+          hint: `已完成回复 ${summary.retrieval.answered_7d}`,
         },
         {
-          label: "无依据拒答率",
+          label: "拒答 / 无引用率",
           value: `${Math.round(summary.retrieval.no_answer_rate * 100)}%`,
           hint: `平均耗时 ${(summary.retrieval.avg_latency_ms / 1000).toFixed(1)}s`,
         },
@@ -254,10 +254,13 @@ export default function DashboardPage() {
                     ))}
                   </div>
                 ) : (
-                  <p className="mt-3 text-[12.5px] text-ink3">暂无失败任务，索引队列平稳。</p>
+                  <p className="mt-3 text-[12.5px] text-ink3">当前无失败文件，索引队列平稳。</p>
                 )}
-                <div className="meta-mono mt-2.5">
-                  队列：排队 {status?.index_jobs.pending ?? "—"} · 运行 {status?.index_jobs.running ?? "—"} · 失败 {status?.index_jobs.failed ?? "—"}
+                <div
+                  className="meta-mono mt-2.5"
+                  title="当前队列状态来自后台索引任务；历史失败作业是 index_jobs 表累计记录，不代表当前失败文件数"
+                >
+                  当前队列：排队 {status?.index_jobs.pending ?? "—"} · 运行 {status?.index_jobs.running ?? "—"} · 历史失败作业 {status?.index_jobs.failed ?? "—"}
                 </div>
               </Card>
 
@@ -276,12 +279,18 @@ export default function DashboardPage() {
                     <div className="text-[12px] font-medium text-ink3">近 7 天提问</div>
                     <div className="tnum text-[20px] font-semibold text-ink">{summary.retrieval.asked_7d}</div>
                   </div>
-                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
-                    <div className="text-[12px] font-medium text-ink3">有依据回答</div>
+                  <div
+                    className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5"
+                    title="已完成回复 = 带引用回答 + 无依据拒答"
+                  >
+                    <div className="text-[12px] font-medium text-ink3">已完成回复</div>
                     <div className="tnum text-[20px] font-semibold text-ink">{summary.retrieval.answered_7d}</div>
                   </div>
-                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
-                    <div className="text-[12px] font-medium text-ink3">无依据拒答率</div>
+                  <div
+                    className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5"
+                    title="拒答或未生成引用回答占已完成回复的比例"
+                  >
+                    <div className="text-[12px] font-medium text-ink3">拒答 / 无引用率</div>
                     <div className="tnum text-[20px] font-semibold text-ink">{Math.round(summary.retrieval.no_answer_rate * 100)}%</div>
                   </div>
                   <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
@@ -289,6 +298,9 @@ export default function DashboardPage() {
                     <div className="tnum text-[20px] font-semibold text-ink">{(summary.retrieval.avg_latency_ms / 1000).toFixed(1)}s</div>
                   </div>
                 </div>
+                <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink3">
+                  说明：已完成回复包含带引用回答与拒答；拒答 / 无引用率按已完成回复统计。
+                </p>
                 <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-ink2">
                   <span>近 7 天新索引 <b className="tnum text-ink">{summary.indexing.indexed_7d}</b> 个文件</span>
                   <span>平均索引耗时 <b className="tnum text-ink">{summary.indexing.avg_seconds.toFixed(1)}s</b></span>

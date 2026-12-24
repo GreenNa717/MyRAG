@@ -113,8 +113,10 @@ export function AppShell({
   const [collapsed, setCollapsed] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [indicator, setIndicator] = useState<{ top: number; height: number } | null>(null);
+  const asideRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLDivElement>(null);
   const linkRefs = useRef<Record<string, HTMLAnchorElement | null>>({});
+  const rafRef = useRef<number>(0);
 
   const groups = useMemo(
     () =>
@@ -162,29 +164,50 @@ export function AppShell({
       setIndicator((current) => (current === null ? current : null));
       return;
     }
-    const navRect = nav.getBoundingClientRect();
-    const linkRect = link.getBoundingClientRect();
-    const next = { top: linkRect.top - navRect.top + nav.scrollTop, height: linkRect.height };
+    // link 的 offsetParent 即 relative 的 nav，直接使用布局坐标，避免滚动/变换干扰。
+    const next = { top: link.offsetTop, height: link.offsetHeight };
     setIndicator((current) =>
       current && current.top === next.top && current.height === next.height ? current : next,
     );
   }, [pathname, groups]);
 
+  const scheduleMeasure = useCallback(() => {
+    window.cancelAnimationFrame(rafRef.current);
+    rafRef.current = window.requestAnimationFrame(measure);
+  }, [measure]);
+
   useLayoutEffect(() => {
     measure();
-  }, [measure, collapsed, user.role]);
+    scheduleMeasure();
+  }, [measure, scheduleMeasure, collapsed, user.role]);
 
   useEffect(() => {
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [measure]);
+    window.addEventListener("resize", scheduleMeasure);
+    const nav = navRef.current;
+    const aside = asideRef.current;
+    const observer =
+      nav && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => scheduleMeasure())
+        : null;
+    if (observer && nav) observer.observe(nav);
+    aside?.addEventListener("transitionend", scheduleMeasure);
+    if (document.fonts?.ready) {
+      document.fonts.ready.then(() => scheduleMeasure()).catch(() => undefined);
+    }
+    return () => {
+      window.removeEventListener("resize", scheduleMeasure);
+      observer?.disconnect();
+      aside?.removeEventListener("transitionend", scheduleMeasure);
+      window.cancelAnimationFrame(rafRef.current);
+    };
+  }, [scheduleMeasure]);
 
   const navContent = (
     <div ref={navRef} className="relative mt-4 flex flex-1 flex-col overflow-y-auto overflow-x-visible">
       {indicator ? (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 z-0 rounded-[9px] border border-line bg-surface2 shadow-sm transition-[transform,height] duration-240 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className="pointer-events-none absolute left-0 right-0 top-0 z-0 rounded-[9px] border border-line bg-surface2 shadow-sm transition-[transform,height] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
           style={{ transform: `translateY(${indicator.top}px)`, height: indicator.height }}
         >
           <span className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-full bg-accent" />
@@ -229,6 +252,7 @@ export function AppShell({
     <div className="flex h-dvh overflow-hidden bg-bg">
       {/* 桌面端 1 级可折叠侧栏 */}
       <aside
+        ref={asideRef}
         className={cn(
           "fluid-width relative hidden shrink-0 flex-col border-r border-line bg-surface/70 lg:flex",
           collapsed ? "w-[64px] px-2 py-3.5" : "w-[220px] px-3 py-3.5",
@@ -249,17 +273,18 @@ export function AppShell({
 
         {navContent}
 
-        <div className="mt-auto flex flex-col gap-2 border-t border-line pt-3">
+        <div className="mt-auto flex flex-col gap-2 overflow-hidden border-t border-line pt-3">
           <button
             type="button"
             onClick={() => setProfileOpen(true)}
             title="个人设置"
+            aria-label={`${user.display_name} · 个人设置`}
             className={cn(
-              "group relative flex items-center rounded-[9px] border border-transparent py-1.5 text-left transition-all duration-150 hover:border-line hover:bg-surface2",
+              "group relative flex items-center overflow-hidden rounded-[9px] border border-transparent py-1.5 text-left transition-all duration-150 hover:border-line hover:bg-surface2",
               collapsed ? "justify-center px-0" : "gap-2.5 px-2",
             )}
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[12px] font-semibold text-accent">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[12px] font-semibold leading-none text-accent">
               {user.display_name.trim().slice(0, 1) || "M"}
             </span>
             {!collapsed ? (
@@ -272,9 +297,7 @@ export function AppShell({
                   {user.role === "admin" ? "管理员" : "成员"}
                 </Badge>
               </>
-            ) : (
-              <CollapsedTooltip label={`${user.display_name} · 个人设置`} />
-            )}
+            ) : null}
           </button>
           <div className={cn("flex items-center gap-1", collapsed ? "flex-col" : "justify-between")}>
             <ThemeToggle compact={collapsed} />

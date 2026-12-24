@@ -19,6 +19,7 @@ import {
   IconCheck,
   IconClose,
   IconEdit,
+  IconPanelLeft,
   IconPlus,
   IconSearch,
   IconSend,
@@ -63,6 +64,7 @@ const ANSWER_MODES: Array<{ value: AnswerMode; label: string }> = [
 ];
 
 const HISTORY_PAGE = 30;
+const HISTORY_COLLAPSED_KEY = "myrag_chat_history_collapsed";
 
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -105,6 +107,7 @@ export default function ChatPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [historyOpenMobile, setHistoryOpenMobile] = useState(false);
+  const [historyCollapsed, setHistoryCollapsed] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -117,6 +120,26 @@ export default function ChatPage() {
     const pid = params.get("project_id");
     if (pid) setProjectFilter(pid);
   }, []);
+
+  useEffect(() => {
+    try {
+      setHistoryCollapsed(localStorage.getItem(HISTORY_COLLAPSED_KEY) === "1");
+    } catch {
+      // 隐私模式等存储异常时保持默认展开
+    }
+  }, []);
+
+  function toggleHistoryCollapsed() {
+    setHistoryCollapsed((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem(HISTORY_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        // 忽略存储异常
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     listSources().then(setSources).catch(() => setSources([]));
@@ -601,9 +624,15 @@ export default function ChatPage() {
 
   return (
     <div className="flex h-full min-h-0 w-full">
-      {/* 2 级上下文侧栏：桌面常驻对话历史 */}
-      <aside className="hidden w-[272px] shrink-0 flex-col border-r border-line bg-surface/55 lg:flex">
-        {historyPanel}
+      {/* 2 级上下文侧栏：桌面常驻对话历史（可收起） */}
+      <aside
+        aria-hidden={historyCollapsed}
+        className={cn(
+          "fluid-width hidden shrink-0 flex-col overflow-hidden border-line bg-surface/55 lg:flex",
+          historyCollapsed ? "w-0 border-r-0" : "w-[272px] border-r",
+        )}
+      >
+        <div className="flex h-full w-[272px] shrink-0 flex-col">{historyPanel}</div>
       </aside>
 
       {/* 移动端历史抽屉 */}
@@ -630,6 +659,18 @@ export default function ChatPage() {
               >
                 <IconSearch size={15} />
               </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hidden shrink-0 px-2 lg:inline-flex"
+                onClick={toggleHistoryCollapsed}
+                aria-label={historyCollapsed ? "展开会话栏" : "收起会话栏"}
+                aria-expanded={!historyCollapsed}
+                title={historyCollapsed ? "展开会话栏" : "收起会话栏"}
+              >
+                <IconPanelLeft size={15} />
+                <span className="text-[12px]">{historyCollapsed ? "展开会话栏" : "收起会话栏"}</span>
+              </Button>
               <div className="min-w-0">
                 <h1 className="text-[17px] font-semibold leading-tight text-ink">对话</h1>
                 <div className="text-[11.5px] text-ink3">只依据知识库资料作答并标注原文引用</div>
@@ -638,14 +679,15 @@ export default function ChatPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               {/* 对话模型选择 */}
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11.5px] text-ink3">对话模型</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="shrink-0 whitespace-nowrap text-[11.5px] text-ink3">对话模型</span>
                 <Select
                   value={chatProfileId}
                   onChange={(event) => setChatProfileId(event.target.value)}
                   disabled={streaming || historyLoading || enabledProfiles.length === 0}
                   aria-label="选择对话模型"
-                  className="h-8 w-[180px] rounded-[8px] text-[12px]"
+                  wrapperClassName="w-[180px] shrink-0"
+                  className="h-8 rounded-[8px] text-[12px]"
                 >
                   {enabledProfiles.length === 0 ? <option value="">默认模型</option> : null}
                   {enabledProfiles.map((profile) => (
@@ -681,7 +723,8 @@ export default function ChatPage() {
               onChange={(event) => setSourceFilter(event.target.value)}
               disabled={streaming || historyLoading}
               aria-label="限定数据源"
-              className="h-8 w-[150px] rounded-[8px] text-[12px]"
+              wrapperClassName="w-[150px] shrink-0"
+              className="h-8 rounded-[8px] text-[12px]"
             >
               <option value="">全部数据源</option>
               {sources.map((source) => (
@@ -695,7 +738,8 @@ export default function ChatPage() {
               onChange={(event) => chooseProject(event.target.value)}
               disabled={streaming || historyLoading}
               aria-label="限定集合"
-              className="h-8 w-[170px] rounded-[8px] text-[12px]"
+              wrapperClassName="w-[170px] shrink-0"
+              className="h-8 rounded-[8px] text-[12px]"
             >
               <option value="">全部集合</option>
               {projects.map((project) => (

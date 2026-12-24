@@ -186,7 +186,7 @@ export default function ArchivePage() {
           />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Select value={year} onChange={(event) => setYear(event.target.value)} className="w-[130px]">
+          <Select value={year} onChange={(event) => setYear(event.target.value)} wrapperClassName="w-[130px] shrink-0">
             <option value={ALL_YEARS}>全部年份</option>
             {years.map((item) => (
               <option key={item} value={String(item)}>
@@ -194,7 +194,7 @@ export default function ArchivePage() {
               </option>
             ))}
           </Select>
-          <Select value={status} onChange={(event) => setStatus(event.target.value)} className="w-[130px]">
+          <Select value={status} onChange={(event) => setStatus(event.target.value)} wrapperClassName="w-[130px] shrink-0">
             <option value="all">全部状态</option>
             <option value="draft">整理中</option>
             <option value="archived">已归档</option>

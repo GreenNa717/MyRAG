@@ -342,7 +342,8 @@ export default function ReviewPage() {
               <Select
                 value={scanSourceId}
                 onChange={(event) => setScanSourceId(event.target.value)}
-                className="max-w-[180px]"
+                wrapperClassName="w-[180px] max-w-[180px] shrink-0"
+                className="h-9 text-[12.5px]"
                 title="选择要扫描的数据源"
               >
                 {sources.map((source) => (
@@ -424,11 +425,11 @@ export default function ReviewPage() {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="meta-mono">
+                        <span className="meta-mono min-w-0 truncate">
                           {SOURCE_LABEL[review.source_type] ?? review.source_type} ·{" "}
                           {review.origin_path ?? "本地上传"}
                         </span>
-                        <Badge tone={reviewTone(review.status)}>
+                        <Badge tone={reviewTone(review.status)} className="shrink-0 whitespace-nowrap">
                           {REVIEW_STATUS_LABEL[review.status] ?? review.status}
                         </Badge>
                       </div>

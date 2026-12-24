@@ -316,7 +316,8 @@ export default function ProjectDetailPage() {
             <Select
               value={fileType}
               onChange={(event) => setFileType(event.target.value)}
-              className="h-8 w-[118px] rounded-[8px] text-[12px]"
+              wrapperClassName="w-[118px] shrink-0"
+              className="h-8 rounded-[8px] text-[12px]"
               aria-label="筛选文档类型"
             >
               <option value="all">全部类型</option>
@@ -329,7 +330,8 @@ export default function ProjectDetailPage() {
             <Select
               value={fileStatus}
               onChange={(event) => setFileStatus(event.target.value)}
-              className="h-8 w-[112px] rounded-[8px] text-[12px]"
+              wrapperClassName="w-[112px] shrink-0"
+              className="h-8 rounded-[8px] text-[12px]"
               aria-label="筛选索引状态"
             >
               <option value="all">全部状态</option>

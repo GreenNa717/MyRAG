@@ -41,16 +41,21 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
   },
 );
 
-/** 原生下拉框，外观与输入框保持一致。 */
-export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(
-  function Select({ className, children, ...rest }, ref) {
+/** 原生下拉框，外观与输入框保持一致。宽度/布局类可放到 wrapperClassName。 */
+type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & {
+  /** 外层布局容器类（如 w-[120px]、shrink-0、max-w-[180px]）。 */
+  wrapperClassName?: string;
+};
+
+export const Select = forwardRef<HTMLSelectElement, SelectProps>(
+  function Select({ className, wrapperClassName, children, ...rest }, ref) {
     return (
-      <span className="relative block w-full">
+      <span className={cn("relative block", wrapperClassName ?? "w-full")}>
         <select
           ref={ref}
           className={cn(
             FIELD_BASE,
-            "h-10 cursor-pointer appearance-none pr-8",
+            "h-10 w-full cursor-pointer appearance-none bg-none pr-8 [&::-ms-expand]:hidden",
             className,
           )}
           {...rest}
@@ -158,8 +163,8 @@ export function Segmented<T extends string>({
             aria-selected={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "relative z-10 rounded-full font-medium transition-colors duration-150",
-              size === "sm" ? "px-2.5 py-1 text-[11.5px]" : "px-3 py-1 text-[12px]",
+              "relative z-10 whitespace-nowrap rounded-full font-medium transition-colors duration-150",
+              size === "sm" ? "px-3 py-1 text-[12px]" : "px-3.5 py-1 text-[12.5px]",
               active ? "text-bg" : "text-ink2 hover:text-ink",
             )}
           >

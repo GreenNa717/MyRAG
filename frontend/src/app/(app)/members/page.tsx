@@ -224,12 +224,24 @@ export default function MembersPage() {
                   aria-label="搜索成员"
                 />
               </div>
-              <Select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} className="h-9 w-[120px] text-[12.5px]" aria-label="筛选角色">
+              <Select
+                value={roleFilter}
+                onChange={(event) => setRoleFilter(event.target.value)}
+                wrapperClassName="w-[120px] shrink-0"
+                className="h-9 text-[12.5px]"
+                aria-label="筛选角色"
+              >
                 <option value="all">全部角色</option>
                 <option value="admin">管理员</option>
                 <option value="member">普通成员</option>
               </Select>
-              <Select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="h-9 w-[120px] text-[12.5px]" aria-label="筛选状态">
+              <Select
+                value={statusFilter}
+                onChange={(event) => setStatusFilter(event.target.value)}
+                wrapperClassName="w-[120px] shrink-0"
+                className="h-9 text-[12.5px]"
+                aria-label="筛选状态"
+              >
                 <option value="all">全部状态</option>
                 <option value="active">可用</option>
                 <option value="graduated">已停用</option>
