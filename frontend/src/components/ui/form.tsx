@@ -83,13 +83,26 @@ export function Segmented<T extends string>({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [thumb, setThumb] = useState<{ left: number; width: number } | null>(null);
+  const [thumb, setThumb] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const measure = useCallback(() => {
+    const container = containerRef.current;
     const index = options.findIndex((option) => option.value === value);
     const button = buttonRefs.current[index >= 0 ? index : 0];
-    if (!button) return;
-    setThumb({ left: button.offsetLeft, width: button.offsetWidth });
+    if (!container || !button) return;
+    const containerRect = container.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    setThumb({
+      left: buttonRect.left - containerRect.left - container.clientLeft,
+      top: buttonRect.top - containerRect.top - container.clientTop,
+      width: buttonRect.width,
+      height: buttonRect.height,
+    });
   }, [options, value]);
 
   useLayoutEffect(() => {
@@ -116,8 +129,12 @@ export function Segmented<T extends string>({
       {thumb ? (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute bottom-1 top-1 rounded-full bg-ink shadow-sm transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
-          style={{ transform: `translateX(${thumb.left}px)`, width: thumb.width }}
+          className="pointer-events-none absolute left-0 top-0 rounded-full bg-ink shadow-sm transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{
+            transform: `translate(${thumb.left}px, ${thumb.top}px)`,
+            width: thumb.width,
+            height: thumb.height,
+          }}
         />
       ) : null}
       {options.map((option, index) => {
@@ -133,7 +150,7 @@ export function Segmented<T extends string>({
             aria-selected={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "relative z-10 whitespace-nowrap rounded-full font-medium transition-colors duration-150",
+              "relative z-10 inline-flex items-center justify-center whitespace-nowrap rounded-full font-medium transition-colors duration-150",
               size === "sm" ? "px-3 py-1 text-[12px]" : "px-3.5 py-1 text-[12.5px]",
               active ? "text-bg" : "text-ink2 hover:text-ink",
             )}

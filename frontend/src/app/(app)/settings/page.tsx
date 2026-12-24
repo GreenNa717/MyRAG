@@ -130,6 +130,22 @@ export default function SettingsPage() {
     showNotice("已恢复默认设置");
   }
 
+  /** 常态调色盘：修改任一颜色即切换到自定义调色盘，其余颜色保持当前观感。 */
+  function applyCustomColor(patch: { accent?: string; bg?: string; surface?: string }) {
+    const wasCustom = prefs.palette === "custom";
+    const base = resolvePaletteColors(prefs.palette, theme, {
+      accent: prefs.customAccent,
+      bg: prefs.customBg,
+      surface: prefs.customSurface,
+    });
+    updatePreferences({
+      palette: "custom",
+      customAccent: patch.accent ?? (wasCustom ? prefs.customAccent : base.accent),
+      customBg: patch.bg ?? (wasCustom ? prefs.customBg : base.bg),
+      customSurface: patch.surface ?? (wasCustom ? prefs.customSurface : base.surface),
+    });
+  }
+
   return (
     <div className="page-wrap pb-12">
       <PageHeader
@@ -209,43 +225,45 @@ export default function SettingsPage() {
                   })}
                 </div>
 
-                {prefs.palette === "custom" ? (
-                  <div className="mt-2.5 rounded-[10px] border border-line bg-surface2/40 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] text-ink2">自定义调色盘</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updatePreferences({
-                            customAccent: CUSTOM_ACCENT_DEFAULT,
-                            customBg: "",
-                            customSurface: "",
-                          })
-                        }
-                        className="text-[11.5px] text-accent hover:underline"
-                      >
-                        重置自定义颜色
-                      </button>
-                    </div>
-                    <div className="mt-2.5 grid gap-2.5 sm:grid-cols-3">
-                      <ColorField
-                        label="主色"
-                        value={resolvedColors.accent}
-                        onChange={(hex) => updatePreferences({ customAccent: hex })}
-                      />
-                      <ColorField
-                        label="背景色"
-                        value={resolvedColors.bg}
-                        onChange={(hex) => updatePreferences({ customBg: hex })}
-                      />
-                      <ColorField
-                        label="卡片色"
-                        value={resolvedColors.surface}
-                        onChange={(hex) => updatePreferences({ customSurface: hex })}
-                      />
-                    </div>
+                <div className="mt-2.5 rounded-[10px] border border-line bg-surface2/40 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12px] text-ink2">
+                      自定义颜色
+                      <span className="ml-1.5 text-[11px] text-ink3">修改任一颜色即应用</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updatePreferences({
+                          palette: "custom",
+                          customAccent: CUSTOM_ACCENT_DEFAULT,
+                          customBg: "",
+                          customSurface: "",
+                        })
+                      }
+                      className="text-[11.5px] text-accent hover:underline"
+                    >
+                      重置自定义颜色
+                    </button>
                   </div>
-                ) : null}
+                  <div className="mt-2.5 grid gap-2.5 sm:grid-cols-3">
+                    <ColorField
+                      label="主色"
+                      value={resolvedColors.accent}
+                      onChange={(hex) => applyCustomColor({ accent: hex })}
+                    />
+                    <ColorField
+                      label="背景色"
+                      value={resolvedColors.bg}
+                      onChange={(hex) => applyCustomColor({ bg: hex })}
+                    />
+                    <ColorField
+                      label="卡片色"
+                      value={resolvedColors.surface}
+                      onChange={(hex) => applyCustomColor({ surface: hex })}
+                    />
+                  </div>
+                </div>
               </div>
 
               <Row title="内容宽度">
