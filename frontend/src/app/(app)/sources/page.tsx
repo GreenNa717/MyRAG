@@ -541,11 +541,14 @@ export default function SourcesPage() {
       ) : null}
 
       {paged.length > 0 && view === "card" ? (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <div className="flex flex-wrap gap-3">
           {paged.map((source) => {
             const busy = busyId === source.id;
             return (
-              <div key={source.id} className="card flex flex-col gap-2.5 p-4">
+              <div
+                key={source.id}
+                className="card flex min-w-0 grow basis-full flex-col gap-2.5 p-4 md:basis-[calc(50%_-_0.375rem_-_0.01px)] xl:basis-[calc((100%_-_1.5rem)/3_-_0.01px)]"
+              >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-1 text-[14px] font-semibold text-ink">
                     {sourceDisplayName(source.name, source.kind)}

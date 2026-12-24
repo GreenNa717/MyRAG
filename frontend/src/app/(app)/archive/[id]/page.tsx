@@ -369,9 +369,12 @@ export default function ProjectDetailPage() {
             }
           />
         ) : fileView === "card" ? (
-          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="flex flex-wrap gap-3 p-4">
             {pagedFiles.map((file) => (
-              <div key={file.id} className="card flex min-w-0 flex-col gap-2 p-3.5">
+              <div
+                key={file.id}
+                className="card flex min-w-0 grow basis-full flex-col gap-2 p-3.5 md:basis-[calc(50%_-_0.375rem_-_0.01px)] xl:basis-[calc((100%_-_1.5rem)/3_-_0.01px)]"
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-medium text-ink" title={file.file_name}>

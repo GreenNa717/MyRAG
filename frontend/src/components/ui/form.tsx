@@ -76,7 +76,7 @@ export function Segmented<T extends string>({
   size = "md",
 }: {
   value: T;
-  options: Array<{ value: T; label: string }>;
+  options: Array<{ value: T; label: ReactNode; title?: string; ariaLabel?: string }>;
   onChange: (value: T) => void;
   className?: string;
   size?: "sm" | "md";
@@ -148,6 +148,11 @@ export function Segmented<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
+            title={option.title}
+            aria-label={
+              option.ariaLabel ??
+              (typeof option.label === "string" ? option.label : option.title)
+            }
             onClick={() => onChange(option.value)}
             className={cn(
               "relative z-10 inline-flex items-center justify-center whitespace-nowrap rounded-full font-medium transition-colors duration-150",
