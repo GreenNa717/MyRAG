@@ -285,8 +285,31 @@ async def checks(root: Path, port: int) -> None:
                 assert done["answer_mode"] == "strict_quote"
                 # 严格逐字模式不接受归纳性改写，整句被拒绝时返回未能核对提示
                 assert "YOLOv8 做目标检测" not in answer and answer and "0.21" not in answer, answer
+
+            _, _, refs = await ask(reader, "推理耗时是多少ms？")
+            chunks = await retrieval.visible_chunks(session, [uuid.UUID(refs[0]["chunk_id"])], retrieval.SearchFilters())
+            base = next(iter(chunks.values()))
+            single_value = replace(
+                base,
+                section_path=None,
+                content="单张推理耗时从 42ms 降到 18ms，显存占用为 1.2GB。",
+            )
+
+            async def single_number(messages):
+                yield "优化后单张推理耗时为 18。 [1]\n"
+                yield "优化前单张推理耗时为 42。 [1]\n"
+                yield "优化后单张推理耗时为 42。 [1]\n"
+                yield "优化后单张推理耗时为 18s。 [1]\n"
+
+            with patch.object(chat, "hybrid_retrieve", return_value=[single_value]):
+                with patch.object(ai_client, "chat", new=single_number):
+                    done, answer, refs = await ask(reader, "推理耗时是多少ms？")
+                    assert done["answer_mode"] == "grounded"
+                    assert answer == "优化后单张推理耗时为 18 [1]\n\n优化前单张推理耗时为 42 [1]", answer
+                    assert refs and len(refs) == 1
             print("通过：拒绝无角标、越界和原文数值不符的结论，跨包角标仅保留实际引用并重编号")
             print("通过：grounded 归纳总结接纳合理改写、拒绝颠倒方向，strict_quote 维持逐字严格核对")
+            print("通过：grounded 单值变化纯数字可匹配带单位同值，拒绝变化前值与单位不符")
 
             latest, _, _ = await ask(reader, examples[1][0])
             source = await session.scalar(select(DataSource).where(DataSource.id == source_id))

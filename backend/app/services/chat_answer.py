@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass, replace
 
 from app.core.ai_client import ai_client
@@ -46,7 +46,7 @@ _GROUNDED_CITATION = re.compile(r"(?<![a-zA-Z0-9_\)])\[(\d{1,4})\]")
 # 句子切分：句末标点后允许紧跟空白与角标（如「结论。 [1]」），角标归属当前句
 _SENTENCE = re.compile(r"[^。！？；!?;]+(?:[。！？；!?;]+(?:\s*(?:\[\d{1,4}\]\s*)*)?|$)")
 _HEADING = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
-_NUMBER = re.compile(r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:%|ms|毫秒|秒|分钟|元|张|个百分点|次|倍))?")
+_NUMBER = re.compile(r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:%|ms|s(?![a-z])|毫秒|秒|分钟|元|张|个百分点|次|倍))?")
 _CHANGE = re.compile(rf"(?:从|由)\s*({_NUMBER.pattern})\s*(?:[\u3400-\u9fff]{{0,4}}[到至为])\s*({_NUMBER.pattern})")
 _OPERATION_COST = re.compile(r"(?:单次|每次|单步|每步)([^，,。；;]{0,24}?)的?(?:时间|空间)?复杂度")
 _DIRECTIONS = (
@@ -420,6 +420,16 @@ def _bare_number(value: str) -> str:
     return re.sub(r"[^\d.+-]", "", value)
 
 
+def _quantity_matches(value: str, quantities: Collection[str]) -> bool:
+    """量值比对：精确一致；结论只写纯数字时允许匹配正文中带单位的同值；带单位仍要求单位一致。"""
+    if value in quantities:
+        return True
+    bare = _bare_number(value)
+    if not bare or bare != value:
+        return False
+    return any(_bare_number(quantity) == bare for quantity in quantities)
+
+
 def _grounded_token_supported(word: str, combined: str) -> bool:
     """单个主题词是否能在被引用正文中找到支撑。
 
@@ -450,7 +460,7 @@ def _grounded_change_value_supported(
     initial = bool(re.search(r"原先|原来|最初|此前|优化前|调整前", sentence))
     for body in bodies:
         for clause in re.split(r"[,;。\n]", body):
-            if value not in _quantities(clause):
+            if not _quantity_matches(value, _quantities(clause)):
                 continue
             # 同一数值可能属于其他指标（如节点数 2000），分句须与结论主题有词面关联
             if not any(_grounded_token_supported(word, normalize(clause)) for word in words):
@@ -458,7 +468,7 @@ def _grounded_change_value_supported(
             change = _CHANGE.search(clause)
             if change:
                 expected = change.group(1) if initial else change.group(2)
-                if value in _quantities(expected):
+                if _quantity_matches(value, _quantities(expected)):
                     return True
             else:
                 return True
@@ -482,15 +492,9 @@ def _grounded_supported(claim: str, refs: list[int], evidence: list[Evidence]) -
     bodies = [normalize(evidence[ref - 1].hit.body) for ref in refs]
     claimed = _quantities(sentence)
     body_quantities = {quantity for body in bodies for quantity in _quantities(body)}
-    body_numbers = {_bare_number(quantity) for quantity in body_quantities}
     for quantity in claimed:
-        if quantity in body_quantities:
-            continue
-        bare = _bare_number(quantity)
-        # 句子只写纯数字时允许匹配正文中带单位的同值；带单位则要求单位一致
-        if bare and bare == quantity and bare in body_numbers:
-            continue
-        return False
+        if not _quantity_matches(quantity, body_quantities):
+            return False
     for pattern in _DIRECTIONS:
         if pattern.search(sentence) and not any(pattern.search(body) for body in bodies):
             return False

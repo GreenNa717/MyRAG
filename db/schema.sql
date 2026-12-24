@@ -1,5 +1,5 @@
 -- =============================================================================
--- 竞赛团队 NAS 智能档案馆 —— 全量建表脚本
+-- 通用 RAG 知识库 —— 全量建表脚本
 -- 目标库：PostgreSQL 16 / 17 / 18
 --
 -- 设计要点：
@@ -13,7 +13,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 -- -----------------------------------------------------------------------------
 -- 1. 用户表
---    毕业离队不删行，只把 status 改为 graduated：禁止登录但保留作者署名。
+--    账号停用归档不删行，只把 status 改为 graduated（停用归档）：禁止登录但保留作者署名。
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS users (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -22,13 +22,13 @@ CREATE TABLE IF NOT EXISTS users (
     display_name    VARCHAR(64)  NOT NULL,                 -- 展示名，如「24届张三」
     role            VARCHAR(16)  NOT NULL DEFAULT 'member' CHECK (role IN ('member','admin')),
     status          VARCHAR(16)  NOT NULL DEFAULT 'active' CHECK (status IN ('active','graduated')),
-    cohort_year     INT,                                   -- 届别，如 2024
+    cohort_year     INT,                                   -- 分组/批次备注年份（可选），如 2024
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
 -- -----------------------------------------------------------------------------
--- 2. 比赛项目表（档案馆卡片）
---    source 记录卡片来源：AI 自动建议生成 or 管理员手工建立。
+-- 2. 知识集合表（projects 兼容既有表名）
+--    source 记录集合来源：AI 自动建议生成 or 管理员手工建立。
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS projects (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -54,7 +54,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_tags   ON projects USING gin (tags);
 
 -- -----------------------------------------------------------------------------
 -- 3. 项目成员表
---    支撑「队员只能修改自己参与的 draft 项目」这条权限规则。
+--    支撑「成员只能修改自己参与的 draft 集合」这条权限规则。
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS project_members (
     project_id      UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS project_members (
 CREATE TABLE IF NOT EXISTS upload_batches (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     submitted_by    UUID REFERENCES users(id) ON DELETE SET NULL,
-    user_note       TEXT,                                  -- 队员投递时的大白话附言
+    user_note       TEXT,                                  -- 提交人投递时的备注
     source_type     VARCHAR(24) NOT NULL DEFAULT 'web_upload'
                     CONSTRAINT ck_batches_source_type
                     CHECK (source_type IN ('web_upload','nas_scan','local_scan','s3_scan','db_scan')),
@@ -160,7 +160,7 @@ CREATE INDEX IF NOT EXISTS idx_file_links_code ON file_links(code_file_id);
 -- 6. 智能入库审核单表
 --    ai_suggestion 结构示例（JSONB，可随版本扩展而不用改表）：
 --    {
---      "project_proposal": {"name":"2025国赛A题_智慧调度","year":2025,"track":"A题","tags":["Dijkstra"]},
+--      "project_proposal": {"name":"示例集合_智慧调度","year":2025,"track":"专题A","tags":["Dijkstra"]},
 --      "duplicate_files":  [{"file_id":"...","reason":"sha256"}],
 --      "similar_versions": [{"file_id":"...","score":0.86,"newer":"self","completeness":"self"}],
 --      "pairing_suggestions": [{"project_id":"...","score":0.78}]
