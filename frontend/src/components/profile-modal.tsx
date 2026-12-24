@@ -13,7 +13,15 @@ import { Field, Input } from "@/components/ui/form";
 import { ApiError, updateMe } from "@/lib/api";
 import { useCurrentUser } from "@/components/session-provider";
 
-export function ProfileModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function ProfileModal({
+  open,
+  onClose,
+  onLogout,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onLogout?: () => void;
+}) {
   const { user, updateUser } = useCurrentUser();
   const [displayName, setDisplayName] = useState(user.display_name);
   const [oldPassword, setOldPassword] = useState("");
@@ -88,6 +96,15 @@ export function ProfileModal({ open, onClose }: { open: boolean; onClose: () => 
       description={`登录账号 @${user.username}，修改后当前会话立即生效。`}
       footer={
         <>
+          {onLogout ? (
+            <Button
+              variant="outline"
+              className="mr-auto border-danger/40 text-danger hover:bg-danger-soft"
+              onClick={onLogout}
+            >
+              退出登录
+            </Button>
+          ) : null}
           <Button variant="outline" onClick={onClose}>取消</Button>
           <Button onClick={submit} disabled={saving}>{saving ? "保存中…" : "保存修改"}</Button>
         </>

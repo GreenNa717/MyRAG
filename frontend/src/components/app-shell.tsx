@@ -301,9 +301,16 @@ export function AppShell({
           </button>
           <div className={cn("flex items-center gap-1", collapsed ? "flex-col" : "justify-between")}>
             <ThemeToggle compact={collapsed} />
-            <Button variant="ghost" size="sm" onClick={onLogout} title="退出登录" className="px-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onLogout}
+              title="退出登录"
+              aria-label="退出登录"
+              className="px-2"
+            >
               <IconLogout size={16} />
-              {!collapsed ? <span className="text-[12px]">退出</span> : null}
+              {!collapsed ? <span className="text-[12px]">退出登录</span> : null}
             </Button>
           </div>
         </div>
@@ -324,8 +331,16 @@ export function AppShell({
               >
                 {user.display_name.trim().slice(0, 1) || "M"}
               </button>
-              <Button variant="ghost" size="sm" onClick={onLogout} className="px-2" aria-label="退出登录">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={onLogout}
+                className="px-2"
+                title="退出登录"
+                aria-label="退出登录"
+              >
                 <IconLogout size={16} />
+                <span className="text-[12px]">退出登录</span>
               </Button>
             </div>
           </div>
@@ -350,7 +365,7 @@ export function AppShell({
         <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">{children}</main>
       </div>
 
-      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
+      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} onLogout={onLogout} />
     </div>
   );
 }

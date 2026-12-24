@@ -22,6 +22,14 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class RegisterRequest(BaseModel):
+    """自助注册入参。"""
+
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+    display_name: str | None = Field(default=None, max_length=64)
+
+
 def user_public(user: User) -> dict:
     """用户信息的对外投影，绝不包含密码哈希。"""
     return {
@@ -46,6 +54,35 @@ async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户名或密码不正确")
     if user.status != "active":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号已停用，无法登录")
+
+    token = create_access_token(str(user.id), {"role": user.role})
+    return {"token": token, "user": user_public(user)}
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register(body: RegisterRequest, session: AsyncSession = Depends(get_session)) -> dict:
+    """自助注册普通成员账号，成功后直接返回登录凭证。"""
+    username = body.username.strip()
+    if len(username) < 2:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "账号至少 2 位")
+    if any(ch.isspace() for ch in username):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "账号不能包含空格")
+    exists = (
+        await session.execute(select(User.id).where(User.username == username))
+    ).scalar_one_or_none()
+    if exists:
+        raise HTTPException(status.HTTP_409_CONFLICT, "用户名已存在")
+
+    user = User(
+        username=username,
+        password_hash=hash_password(body.password),
+        display_name=(body.display_name or "").strip()[:64] or username[:64],
+        role="member",
+        status="active",
+    )
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
 
     token = create_access_token(str(user.id), {"role": user.role})
     return {"token": token, "user": user_public(user)}

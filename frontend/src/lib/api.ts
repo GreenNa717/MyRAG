@@ -126,6 +126,15 @@ export function login(username: string, password: string): Promise<LoginResult> 
   return sendJson<LoginResult>("/api/auth/login", "POST", { username, password });
 }
 
+/** 自助注册普通成员账号，成功后直接返回登录凭证。 */
+export function register(payload: {
+  username: string;
+  password: string;
+  display_name?: string;
+}): Promise<LoginResult> {
+  return sendJson<LoginResult>("/api/auth/register", "POST", payload);
+}
+
 /** 校验当前 token 并取用户信息。 */
 export function fetchMe(): Promise<User> {
   return request<User>("/api/auth/me");
