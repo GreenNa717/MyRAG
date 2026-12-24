@@ -237,7 +237,7 @@ export default function ArchivePage() {
       ) : null}
 
       {filtered.length > 0 && view === "card" ? (
-        <div className="flex flex-wrap gap-3.5">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
           {paged.map((project) => {
             const ready = project.ready_count ?? 0;
             const processing = project.processing_count ?? 0;
@@ -245,7 +245,7 @@ export default function ArchivePage() {
             return (
               <div
                 key={project.id}
-                className="card group flex min-w-0 grow basis-full flex-col gap-2.5 p-4 transition-all duration-150 hover:-translate-y-px hover:border-line2 hover:shadow-sm sm:basis-[calc(50%_-_0.4375rem_-_0.01px)] xl:basis-[calc((100%_-_1.75rem)/3_-_0.01px)]"
+                className="card group flex flex-col gap-2.5 p-4 transition-all duration-150 hover:-translate-y-px hover:border-line2 hover:shadow-sm"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">

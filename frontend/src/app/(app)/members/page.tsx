@@ -329,15 +329,12 @@ export default function MembersPage() {
               }
             />
           ) : view === "card" ? (
-            <div className="flex flex-wrap gap-3 p-4">
+            <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
               {pagedMembers.map((member) => {
                 const graduated = member.status === "graduated";
                 const busy = busyId === member.id;
                 return (
-                  <div
-                    key={member.id}
-                    className="card flex min-w-0 grow basis-full flex-col gap-2.5 p-4 md:basis-[calc(50%_-_0.375rem_-_0.01px)] xl:basis-[calc((100%_-_1.5rem)/3_-_0.01px)]"
-                  >
+                  <div key={member.id} className="card flex flex-col gap-2.5 p-4">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
