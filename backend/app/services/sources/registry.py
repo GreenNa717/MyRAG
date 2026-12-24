@@ -97,7 +97,7 @@ async def get_source(session: AsyncSession, source_id: uuid.UUID | str) -> DataS
 
 
 async def get_upload_source(session: AsyncSession) -> DataSource:
-    """取内置的网页投递数据源，不存在则创建。"""
+    """取内置的本地上传数据源，不存在则创建。"""
     row = (
         await session.execute(
             select(DataSource)
@@ -108,7 +108,7 @@ async def get_upload_source(session: AsyncSession) -> DataSource:
     if row is not None:
         return row
     row = DataSource(
-        name="网页投递",
+        name="本地上传",
         kind="upload",
         config={"root": str(settings.upload_root_path)},
         visibility="public",
@@ -123,7 +123,7 @@ async def get_upload_source(session: AsyncSession) -> DataSource:
 
 
 async def ensure_builtin_sources(session: AsyncSession) -> None:
-    """启动引导：确保网页投递源与默认本地归档源存在。"""
+    """启动引导：确保本地上传源与默认本地归档源存在。"""
     await get_upload_source(session)
     local = (
         await session.execute(select(DataSource).where(DataSource.kind == "local").limit(1))

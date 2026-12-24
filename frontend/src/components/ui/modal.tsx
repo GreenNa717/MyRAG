@@ -4,7 +4,7 @@
  * 通用弹窗。
  *
  * 用于引用原文预览、历史对话、退回理由等场景。
- * 只做最小必要行为：Esc 关闭、点遮罩关闭、打开时锁定页面滚动。
+ * 只做最小必要行为：Esc 关闭、点遮罩关闭、打开时锁定页面滚动，并带淡入微缩放动效。
  */
 
 import { useEffect, useState, type ReactNode } from "react";
@@ -56,20 +56,20 @@ export function Modal({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-      {/* 遮罩：点击关闭。深色半透明在双主题下都成立 */}
-      <div className="absolute inset-0 bg-black/45" onClick={onClose} aria-hidden="true" />
+      {/* 遮罩：点击关闭，淡入过渡 */}
+      <div className="modal-backdrop absolute inset-0 bg-[var(--overlay)]" onClick={onClose} aria-hidden="true" />
 
       <div
         className={cn(
-          "relative flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[14px] border border-line bg-surface",
-          width === "lg" ? "max-w-[880px]" : "max-w-[600px]",
+          "modal-panel relative flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[14px] border border-line bg-surface shadow-xl",
+          width === "lg" ? "max-w-[920px]" : "max-w-[600px]",
         )}
       >
-        <header className="relative shrink-0 border-b border-line px-6 py-4 text-center">
-          {kicker ? <div className="label-mono">{kicker}</div> : null}
-          <h2 className="mt-0.5 break-all px-5 font-serif text-[17px] font-semibold text-ink">{title}</h2>
+        <header className="relative shrink-0 border-b border-line px-6 py-3.5">
+          {kicker ? <div className="text-[12px] font-medium text-ink3">{kicker}</div> : null}
+          <h2 className="mt-0.5 break-all pr-8 text-[16px] font-semibold text-ink">{title}</h2>
           {description ? (
-            <p className="mx-auto mt-1 max-w-[460px] break-all text-[12px] leading-relaxed text-ink3">{description}</p>
+            <p className="mt-1 max-w-[520px] break-all text-[12.5px] leading-relaxed text-ink3">{description}</p>
           ) : null}
           <button
             type="button"
@@ -81,10 +81,10 @@ export function Modal({
           </button>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">{children}</div>
 
         {footer ? (
-          <footer className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-t border-line px-6 py-4">
+          <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line px-6 py-3.5">
             {footer}
           </footer>
         ) : null}

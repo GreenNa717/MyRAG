@@ -1,6 +1,6 @@
-"""文件投递与引用原文预览。
+"""文件上传与引用原文预览。
 
-投递入口有两个：
+上传入口有两个：
   * 网页拖拽/选择上传（本模块）：支持大文件流式落盘与分片断点上传；
   * 数据源扫描（见 api/sources.py）：本地目录 / S3 / 外部数据库。
 
@@ -129,7 +129,7 @@ async def _create_batch_from_dir(
     target_project: Project | None = None,
     project_name: str = "",
 ) -> dict:
-    """扫描投递目录并生成文件记录、入库建议单；默认自动批准直通入库。"""
+    """扫描上传目录并生成文件记录、入库建议单；默认自动批准直通入库。"""
     files, issues = await asyncio.to_thread(
         scan_directory, settings.upload_root_path, batch_dir
     )
@@ -242,14 +242,14 @@ async def _create_batch_from_dir(
 
 @router.post("/files/upload", status_code=status.HTTP_201_CREATED)
 async def upload_files(
-    files: list[UploadFile] = File(..., description="待投递文件，支持多个，可含 zip"),
+    files: list[UploadFile] = File(..., description="待上传文件，支持多个，可含 zip"),
     note: str = Form(default="", description="可选：附言说明"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
     project_id: str | None = Form(default=None, description="可选：加入已有集合的 id"),
     project_name: str = Form(default="", description="可选：新建或复用的集合名称"),
 ) -> dict:
-    """网页投递：流式保存文件 → 生成批次 → 直通入库或生成审核单。
+    """上传文档：流式保存文件 → 生成批次 → 直通入库或生成审核单。
 
     文件保存到 upload_root（长期保留），绝不会写回任何数据源。
     """
@@ -447,14 +447,14 @@ async def complete_chunked_upload(
     if existing and existing.submitted_by == user.id and existing.source_type == "web_upload":
         review = await session.scalar(select(ReviewTask).where(ReviewTask.batch_id == existing.id))
         if review is None:
-            raise HTTPException(400, "已处理该投递，没有可入库的文件")
+            raise HTTPException(400, "已处理该上传，没有可入库的文件")
         auto_approved = bool((review.ai_suggestion or {}).get("auto_approved"))
         if review.status == "approved":
-            ret_message = "该投递已自动入队索引" if auto_approved else "该投递已批准入库"
+            ret_message = "该上传已自动入队索引" if auto_approved else "该上传已批准入库"
         elif review.status == "rejected":
-            ret_message = "该投递已被退回"
+            ret_message = "该上传已被退回"
         else:
-            ret_message = "该投递已生成审核单"
+            ret_message = "该上传已生成审核单"
         return {
             "batch_id": str(upload_id),
             "review_id": str(review.id),

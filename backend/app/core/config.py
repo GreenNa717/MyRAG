@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     # ---------- 存储 ----------
     # 兼容旧配置：默认本地数据源指向该目录，可放 NAS 挂载点 / U 盘 / 云盘目录
     nas_root: str = "./mock_nas"
-    # 网页投递暂存区，长期保留
+    # 本地上传暂存区，长期保留
     upload_root: str = "./.local/uploads"
     # 临时文件目录：S3 大文件落地、压缩包成员抽取、分片上传合并都放这里
     temp_root: str = "./.local/tmp"
@@ -190,7 +190,7 @@ class Settings(BaseSettings):
 
     @property
     def upload_root_path(self) -> Path:
-        """网页投递暂存区的绝对路径。"""
+        """本地上传暂存区的绝对路径。"""
         return self._abs(self.upload_root)
 
     @property

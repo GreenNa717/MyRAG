@@ -7,9 +7,22 @@
  * 只用 tokens 里的边框、背景、字号，保证各页面输入框完全一致。
  */
 
-import { forwardRef, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from "react";
 
 import { cn } from "@/lib/cn";
+
+import { IconChevronDown } from "./icons";
 
 const FIELD_BASE =
   "w-full rounded-[10px] border border-line bg-surface px-3 text-[13.5px] text-ink placeholder:text-ink3 transition-colors duration-150 hover:border-line2 focus:border-accent focus:outline-none disabled:opacity-50";
@@ -32,22 +45,24 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
 export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(
   function Select({ className, children, ...rest }, ref) {
     return (
-      <select
-        ref={ref}
-        className={cn(
-          FIELD_BASE,
-          "h-10 cursor-pointer appearance-none bg-[length:12px] bg-[right_12px_center] bg-no-repeat pr-8",
-          className,
-        )}
-        style={{
-          // 用内联 SVG 画一个极简下拉箭头，避免额外图标依赖
-          backgroundImage:
-            "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2 4l4 4 4-4' fill='none' stroke='%238a8a82' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/></svg>\")",
-        }}
-        {...rest}
-      >
-        {children}
-      </select>
+      <span className="relative block w-full">
+        <select
+          ref={ref}
+          className={cn(
+            FIELD_BASE,
+            "h-10 cursor-pointer appearance-none pr-8",
+            className,
+          )}
+          {...rest}
+        >
+          {children}
+        </select>
+        <IconChevronDown
+          size={12}
+          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-ink3"
+          aria-hidden="true"
+        />
+      </span>
     );
   },
 );
@@ -68,47 +83,84 @@ export function Field({
 }) {
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
-      <label htmlFor={htmlFor} className="label-mono">
+      <label htmlFor={htmlFor} className="text-[12.5px] font-medium text-ink2">
         {label}
       </label>
       {children}
-      {hint ? <span className="text-[11.5px] leading-relaxed text-ink3">{hint}</span> : null}
+      {hint ? <span className="text-[12px] leading-relaxed text-ink3">{hint}</span> : null}
     </div>
   );
 }
 
-/** 分段选择器：少量互斥选项时替代下拉框。 */
+/** 分段选择器：带流动滑动胶囊的互斥开关。 */
 export function Segmented<T extends string>({
   value,
   options,
   onChange,
   className,
+  size = "md",
 }: {
   value: T;
   options: Array<{ value: T; label: string }>;
   onChange: (value: T) => void;
   className?: string;
+  size?: "sm" | "md";
 }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [thumb, setThumb] = useState<{ left: number; width: number } | null>(null);
+
+  const measure = useCallback(() => {
+    const index = options.findIndex((option) => option.value === value);
+    const button = buttonRefs.current[index >= 0 ? index : 0];
+    if (!button) return;
+    setThumb({ left: button.offsetLeft, width: button.offsetWidth });
+  }, [options, value]);
+
+  useLayoutEffect(() => {
+    measure();
+  }, [measure]);
+
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [measure]);
+
   return (
     <div
+      ref={containerRef}
       className={cn(
-        "inline-flex items-center gap-1 rounded-full border border-line bg-surface2 p-1",
+        "relative inline-flex items-center rounded-full border border-line bg-surface2 p-1",
         className,
       )}
       role="tablist"
     >
-      {options.map((option) => {
+      {thumb ? (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-1 top-1 rounded-full bg-ink shadow-sm transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ transform: `translateX(${thumb.left}px)`, width: thumb.width }}
+        />
+      ) : null}
+      {options.map((option, index) => {
         const active = option.value === value;
         return (
           <button
             key={option.value}
+            ref={(node) => {
+              buttonRefs.current[index] = node;
+            }}
             type="button"
             role="tab"
             aria-selected={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "rounded-full px-3 py-1 font-mono text-[11px] transition-colors duration-150",
-              active ? "bg-ink text-bg" : "text-ink2 hover:text-ink",
+              "relative z-10 rounded-full font-medium transition-colors duration-150",
+              size === "sm" ? "px-2.5 py-1 text-[11.5px]" : "px-3 py-1 text-[12px]",
+              active ? "text-bg" : "text-ink2 hover:text-ink",
             )}
           >
             {option.label}

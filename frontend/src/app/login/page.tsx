@@ -53,14 +53,14 @@ export default function LoginPage() {
       <div className="pointer-events-none absolute inset-0 blueprint opacity-30" aria-hidden="true" />
 
       <Link href="/" className="relative mb-10 flex items-baseline gap-2" title="返回首页">
-        <span className="font-serif text-[24px] font-semibold tracking-wide text-ink">MyRAG</span>
-        <span className="label-mono">KNOWLEDGE BASE</span>
+        <span className="text-[24px] font-bold tracking-tight text-ink">MyRAG</span>
+        <span className="text-[12px] font-medium text-ink3">KNOWLEDGE BASE</span>
       </Link>
 
       <Card className="relative w-full max-w-[404px] p-8">
         <div className="text-center">
-          <div className="label-mono">SIGN IN · 内部账号</div>
-          <h1 className="mt-2 font-serif text-[24px] font-semibold text-ink">进入知识库</h1>
+          <div className="text-[12px] font-medium text-ink3">SIGN IN · 内部账号</div>
+          <h1 className="mt-2 text-[24px] font-semibold text-ink">进入知识库</h1>
           <p className="mt-2 text-[12.5px] leading-relaxed text-ink2">
             面向个人、科研与企业的通用 RAG 知识库。
             <br />
@@ -114,7 +114,7 @@ export default function LoginPage() {
         </p>
       </Card>
 
-      <Link href="/" className="relative mt-6 label-mono transition-colors duration-150 hover:text-ink2">
+      <Link href="/" className="relative mt-6 text-[12px] font-medium text-ink3 transition-colors duration-150 hover:text-ink2">
         ← 返回首页
       </Link>
     </div>

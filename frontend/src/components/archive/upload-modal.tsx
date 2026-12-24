@@ -1,16 +1,16 @@
 "use client";
 
 /**
- * 网页投递弹窗。
+ * 上传文档弹窗。
  *
- * 文档、报告、源码与资料压缩包拖进来即可提交：
+ * 文档、报告、源码与压缩包拖进来即可提交：
  *   * 默认直通入库：自动去重、归入或创建集合并入队索引；
  *   * 数据源开启人工审核时则生成待审建议单，由管理员在入库审核台确认；
  *   * 可选择「新建集合」或「加入已有集合」，也支持由后端按建议自动命名。
  * 组件只负责「选文件 → 选归属 → 上传 → 给出结果」。
  */
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/feedback";
@@ -27,12 +27,15 @@ const CHUNKED_THRESHOLD = 16 * 1024 * 1024;
 export function UploadModal({
   open,
   projects = [],
+  defaultProjectId,
   onClose,
   onUploaded,
 }: {
   open: boolean;
   /** 可追加的已有集合（来自知识库列表，已归档集合不可追加） */
   projects?: ProjectCard[];
+  /** 从集合详情打开时默认锁定该集合，省去重新选择 */
+  defaultProjectId?: string;
   onClose: () => void;
   /** 上传成功后的回调，父页面据此刷新集合列表等数据。 */
   onUploaded?: (result: UploadResult) => void;
@@ -49,6 +52,13 @@ export function UploadModal({
   const inputRef = useRef<HTMLInputElement>(null);
   const selectableProjects = projects.filter((project) => project.status !== "archived");
 
+  useEffect(() => {
+    if (open && defaultProjectId) {
+      setTargetMode("existing");
+      setExistingId(defaultProjectId);
+    }
+  }, [open, defaultProjectId]);
+
   /** 文件名与体积无法判断内容相同。保留所有选择，服务端在审核时按内容判重。 */
   const addFiles = useCallback((picked: FileList | null) => {
     if (!picked || picked.length === 0) return;
@@ -59,7 +69,7 @@ export function UploadModal({
     setResult(null);
   }, []);
 
-  /** 移除一个待投递文件。 */
+  /** 移除一个待上传文件。 */
   function removeFile(index: number) {
     setFiles((prev) => prev.filter((_, i) => i !== index));
     setProgress(null);
@@ -80,7 +90,7 @@ export function UploadModal({
     onClose();
   }
 
-  /** 提交投递。 */
+  /** 提交上传。 */
   async function handleSubmit() {
     if (files.length === 0) {
       setError("先选至少一个文件");
@@ -116,7 +126,7 @@ export function UploadModal({
       setProgress(null);
       onUploaded?.(uploaded);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "投递失败，请稍后再试");
+      setError(err instanceof Error ? err.message : "上传失败，请稍后再试");
     } finally {
       setUploading(false);
     }
@@ -128,9 +138,9 @@ export function UploadModal({
     <Modal
       open={open}
       onClose={handleClose}
-      title="投递资料"
-      kicker="UPLOAD · 资料投递"
-      description="文档、报告、源码与资料压缩包都可以上传，多个文件或 zip 一起传；默认自动去重并直通入库。"
+      title="上传文档"
+      kicker="UPLOAD · 上传文档"
+      description="文档、报告、源码与压缩包都可以上传，多个文件或 zip 一起传；默认自动去重并直通入库。"
       width="md"
       footer={
         <>
@@ -139,7 +149,7 @@ export function UploadModal({
           </Button>
           <Button size="sm" onClick={() => void handleSubmit()} disabled={uploading || files.length === 0}>
             <IconUpload size={14} />
-            {uploading ? "正在上传…" : error && progress ? "重试上传" : `投递 ${files.length} 个文件`}
+            {uploading ? "正在上传…" : error && progress ? "重试上传" : `上传 ${files.length} 个文件`}
           </Button>
         </>
       }
@@ -175,8 +185,8 @@ export function UploadModal({
         {files.length > 0 ? (
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="label-mono">已选 {files.length} 个文件</span>
-              <span className="font-mono text-[10.5px] text-ink3">合计 {formatBytes(totalBytes)}</span>
+              <span className="text-[12px] font-medium text-ink3">已选 {files.length} 个文件</span>
+              <span className="meta-mono tnum">合计 {formatBytes(totalBytes)}</span>
             </div>
             <ul className="flex max-h-[180px] flex-col gap-1.5 overflow-y-auto">
               {files.map((file, index) => (
@@ -204,7 +214,7 @@ export function UploadModal({
         {/* 归属集合：新建（自动/指定名称）或加入已有集合 */}
         <div className="flex flex-col gap-3 rounded-[12px] border border-line bg-surface2/40 p-4">
           <div className="flex items-center justify-between gap-3">
-            <span className="label-mono">归属集合</span>
+            <span className="text-[12px] font-medium text-ink3">归属集合</span>
             <div
               className="flex items-center rounded-[10px] border border-line bg-surface p-0.5"
               role="group"

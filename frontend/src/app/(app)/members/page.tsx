@@ -13,7 +13,7 @@
  * 非管理员引到一句清晰提示上，避免出现满屏报错。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useCurrentUser } from "@/components/session-provider";
 import { Badge } from "@/components/ui/badge";
@@ -21,8 +21,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardTitle, EmptyState, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
 import { Field, Input, Select } from "@/components/ui/form";
-import { IconPlus, IconRefresh } from "@/components/ui/icons";
+import { IconPlus, IconRefresh, IconSearch } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
+import {
+  Pagination,
+  TABLE_PAGE_SIZES,
+  usePersistentPageSize,
+} from "@/components/ui/pagination";
 import { createUser, listUsers, updateUser } from "@/lib/api";
 import { formatRelative } from "@/lib/format";
 import type { User } from "@/lib/types";
@@ -53,6 +58,31 @@ export default function MembersPage() {
 
   const [passwordTarget, setPasswordTarget] = useState<User | null>(null);
   const [newPassword, setNewPassword] = useState("");
+
+  const [keyword, setKeyword] = useState("");
+  const [roleFilter, setRoleFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = usePersistentPageSize("members", TABLE_PAGE_SIZES, 10);
+
+  useEffect(() => setPage(1), [keyword, roleFilter, statusFilter, pageSize]);
+
+  const filteredMembers = useMemo(() => {
+    const query = keyword.trim().toLowerCase();
+    return members.filter((member) => {
+      if (roleFilter !== "all" && member.role !== roleFilter) return false;
+      if (statusFilter !== "all" && member.status !== statusFilter) return false;
+      if (!query) return true;
+      return (
+        member.display_name.toLowerCase().includes(query) ||
+        member.username.toLowerCase().includes(query)
+      );
+    });
+  }, [members, keyword, roleFilter, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredMembers.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedMembers = filteredMembers.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   /** 拉取成员列表。 */
   const load = useCallback(async () => {
@@ -148,7 +178,7 @@ export default function MembersPage() {
       <PageHeader
         kicker="MEMBERS · 成员名册"
         title="成员管理"
-        description="启用账号可以登录与投递资料；停用后账号立即失效，但历史署名永久保留。"
+        description="启用账号可以登录与上传文档；停用后账号立即失效，但历史署名永久保留。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -169,37 +199,68 @@ export default function MembersPage() {
       {loading && members.length === 0 ? <LoadingBlock label="正在读取成员名册" /> : null}
 
       {members.length > 0 ? (
-        <Card>
-          <CardTitle
-            label="ROSTER"
-            title="成员名册"
-            right={<Badge tone="ok">可用 {activeCount}</Badge>}
-          />
+        <Card padded={false} className="overflow-hidden">
+          <div className="flex flex-col gap-2.5 border-b border-line px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle
+                label="ROSTER"
+                title="成员名册"
+                right={
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone="ok">可用 {activeCount}</Badge>
+                    <Badge>共 {members.length}</Badge>
+                  </div>
+                }
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[180px] flex-1">
+                <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+                <Input
+                  value={keyword}
+                  onChange={(event) => setKeyword(event.target.value)}
+                  placeholder="搜索显示名或账号"
+                  className="h-9 pl-8 text-[12.5px]"
+                  aria-label="搜索成员"
+                />
+              </div>
+              <Select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} className="h-9 w-[120px] text-[12.5px]" aria-label="筛选角色">
+                <option value="all">全部角色</option>
+                <option value="admin">管理员</option>
+                <option value="member">普通成员</option>
+              </Select>
+              <Select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="h-9 w-[120px] text-[12.5px]" aria-label="筛选状态">
+                <option value="all">全部状态</option>
+                <option value="active">可用</option>
+                <option value="graduated">已停用</option>
+              </Select>
+            </div>
+          </div>
 
-          <div className="mt-5 flex flex-col divide-y divide-[var(--line)]">
-            {members.map((member) => {
+          <div className="flex flex-col divide-y divide-line">
+            {pagedMembers.map((member) => {
               const graduated = member.status === "graduated";
               const busy = busyId === member.id;
               return (
                 <div
                   key={member.id}
-                  className="flex flex-col gap-3 py-4 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:gap-4"
+                  className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:gap-4"
                 >
                   {/* 身份 */}
-                  <div className="min-w-0 flex-1 text-center sm:text-left">
-                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
-                      <span className="text-[14px] font-medium text-ink">{member.display_name}</span>
-                      <span className="font-mono text-[10.5px] text-ink3">@{member.username}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13.5px] font-medium text-ink">{member.display_name}</span>
+                      <span className="meta-mono">@{member.username}</span>
                       {graduated ? <Badge tone="neutral">已停用</Badge> : null}
                     </div>
-                    <div className="mt-1 font-mono text-[10.5px] text-ink3">
+                    <div className="meta-mono mt-0.5">
                       {member.cohort_year ? `分组备注 ${member.cohort_year} · ` : ""}
                       {graduated ? "历史署名保留" : "可登录"}
                     </div>
                   </div>
 
                   {/* 角色 */}
-                  <div className="mx-auto w-[132px] shrink-0">
+                  <div className="w-[132px] shrink-0">
                     <Select
                       value={member.role}
                       disabled={busy}
@@ -218,7 +279,7 @@ export default function MembersPage() {
                   </div>
 
                   {/* 操作 */}
-                  <div className="flex shrink-0 flex-wrap items-center justify-center gap-2">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -252,12 +313,40 @@ export default function MembersPage() {
                 </div>
               );
             })}
+            {pagedMembers.length === 0 ? (
+              <EmptyState
+                title="没有匹配的成员"
+                description="换个关键词，或清空角色与状态筛选。"
+                action={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setKeyword("");
+                      setRoleFilter("all");
+                      setStatusFilter("all");
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                }
+              />
+            ) : null}
           </div>
+          <Pagination
+            total={filteredMembers.length}
+            page={safePage}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            pageSizeOptions={TABLE_PAGE_SIZES}
+            storageKey="members"
+          />
         </Card>
       ) : null}
 
       {members.length > 0 ? (
-        <p className="mt-6 text-center font-mono text-[10.5px] text-ink3">
+        <p className="meta-mono mt-3">
           共 {members.length} 个账号 · 最近刷新 {formatRelative(new Date().toISOString())}
         </p>
       ) : null}

@@ -1,109 +1,78 @@
 "use client";
 
 /**
- * 仪表盘。
+ * 仪表盘：紧凑 KPI 概览条 + 两栏实用面板。
  *
- * 四块内容全部来自 /api/dashboard/summary：
- *   01 资产总览、02 入库审核队列、03 索引健康、04 检索质量。
- * 页面只做展示与刷新，不在前端做二次统计。
+ * 面板包含索引健康与失败重试、问答质量与近期趋势、当前模型与运行状态、
+ * 数据源状态与近期入库集合快捷列表；默认直通入库模式下不再让待审队列独占版面。
  */
 
-import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useCurrentUser } from "@/components/session-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardTitle, PageHeader } from "@/components/ui/card";
-import { Alert, LoadingBlock } from "@/components/ui/feedback";
-import { IconRefresh } from "@/components/ui/icons";
-import { fetchDashboard, reindexProject } from "@/lib/api";
-import { formatBytes, formatMs, formatPercent } from "@/lib/format";
-import type { DashboardSummary } from "@/lib/types";
+import { Card, EmptyState, PageHeader } from "@/components/ui/card";
+import { Alert, LoadingBlock, Spinner } from "@/components/ui/feedback";
+import {
+  IconArchive,
+  IconArrowRight,
+  IconChat,
+  IconRefresh,
+  IconReview,
+  IconServer,
+  IconSettings,
+} from "@/components/ui/icons";
+import {
+  fetchDashboard,
+  fetchSystemStatus,
+  listProjects,
+  listSources,
+  reindexProject,
+} from "@/lib/api";
+import { PROJECT_STATUS_LABEL, formatRelative, sourceDisplayName } from "@/lib/format";
+import type {
+  DashboardSummary,
+  DataSource,
+  ProjectCard,
+  SystemStatus,
+} from "@/lib/types";
 
-/** 单个指标块：等宽角标 + 衬线大数字，整体居中。 */
-function Metric({
-  label,
-  value,
-  unit,
-  hint,
-}: {
-  label: string;
-  value: string;
-  unit?: string;
-  hint?: string;
-}) {
-  return (
-    <div className="flex flex-col items-center gap-1 text-center">
-      <span className="label-mono">{label}</span>
-      <span className="font-serif text-[26px] font-semibold leading-none text-ink">
-        {value}
-        {unit ? <span className="ml-1 font-mono text-[11px] font-normal text-ink3">{unit}</span> : null}
-      </span>
-      {hint ? <span className="font-mono text-[10px] text-ink3">{hint}</span> : null}
-    </div>
-  );
-}
-
-/** 细进度条，宽度由百分比决定。 */
-function Meter({
-  ratio,
-  tone = "accent",
-}: {
-  ratio: number;
-  tone?: "accent" | "ok" | "warn" | "danger" | "info";
-}) {
-  const safeRatio = Math.max(0, Math.min(1, ratio));
-  const colorClass = {
-    accent: "bg-accent",
-    ok: "bg-ok",
-    warn: "bg-warn",
-    danger: "bg-danger",
-    info: "bg-info",
-  }[tone];
-
-  return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface2">
-      <div
-        className={`h-full rounded-full ${colorClass} transition-[width] duration-200`}
-        style={{ width: `${safeRatio * 100}%` }}
-      />
-    </div>
-  );
-}
-
-/** 索引状态一行的展示配置。 */
-const INDEX_ROWS: Array<{
-  key: keyof DashboardSummary["index"];
-  label: string;
-  tone: "ok" | "info" | "warn" | "danger" | "neutral";
-}> = [
-  { key: "READY", label: "可检索", tone: "ok" },
-  { key: "EMBEDDING", label: "向量化", tone: "info" },
-  { key: "PARSING", label: "解析中", tone: "info" },
-  { key: "PENDING", label: "待处理", tone: "warn" },
-  { key: "FAILED", label: "失败", tone: "danger" },
-  { key: "SKIPPED", label: "已跳过", tone: "neutral" },
-];
+const KIND_LABEL: Record<string, string> = {
+  upload: "本地上传",
+  local: "本地目录",
+  s3: "对象存储",
+  database: "外部数据库",
+};
 
 export default function DashboardPage() {
-  const router = useRouter();
   const { user } = useCurrentUser();
-  const [data, setData] = useState<DashboardSummary | null>(null);
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [sources, setSources] = useState<DataSource[]>([]);
+  const [projects, setProjects] = useState<ProjectCard[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  /** 正在重跑索引的项目 id，用于禁用按钮。 */
-  const [retrying, setRetrying] = useState<string | null>(null);
+  const [busyProject, setBusyProject] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  /** 拉取聚合数据；刷新按钮与首次进入共用。 */
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setData(await fetchDashboard());
+      const [summaryData, statusData, sourceData, projectData] = await Promise.all([
+        fetchDashboard(),
+        fetchSystemStatus().catch(() => null),
+        listSources().catch(() => [] as DataSource[]),
+        listProjects({ limit: 500 }).catch(() => [] as ProjectCard[]),
+      ]);
+      setSummary(summaryData);
+      setStatus(statusData);
+      setSources(sourceData);
+      setProjects(projectData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "仪表盘数据读取失败");
+      setError(err instanceof Error ? err.message : "仪表盘读取失败");
     } finally {
       setLoading(false);
     }
@@ -113,205 +82,356 @@ export default function DashboardPage() {
     void load();
   }, [load]);
 
-  /** 对某个项目一键重跑索引。 */
-  async function retryIndex(projectId: string) {
-    setRetrying(projectId);
-    setError(null);
+  async function retryProject(projectId: string) {
+    setBusyProject(projectId);
     setNotice(null);
     try {
       const result = await reindexProject(projectId);
       setNotice(result.message);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "重跑索引失败");
+      setNotice(err instanceof Error ? err.message : "重试失败");
     } finally {
-      setRetrying(null);
+      setBusyProject(null);
     }
   }
 
-  const totalFiles = data?.assets.files ?? 0;
-  const ready = data?.index.READY ?? 0;
-  const failed = data?.index.FAILED ?? 0;
+  const recentProjects = useMemo(
+    () =>
+      [...projects]
+        .sort((a, b) => {
+          const at = new Date(a.updated_at ?? a.created_at ?? 0).getTime();
+          const bt = new Date(b.updated_at ?? b.created_at ?? 0).getTime();
+          return bt - at;
+        })
+        .slice(0, 5),
+    [projects],
+  );
+
+  const activeChatModel =
+    status?.chat_profiles?.active?.model || status?.ai.chat.model || "未配置";
+  const activeChatProvider =
+    status?.chat_profiles?.active?.provider || status?.ai.chat.provider || "—";
+  const activeEmbed = status?.embedding?.active;
+  const indexTotal = summary
+    ? Object.values(summary.index).reduce((sum, value) => sum + value, 0)
+    : 0;
+  const readyCount = summary?.index.READY ?? 0;
+  const readyRate = indexTotal ? Math.round((readyCount / indexTotal) * 100) : 0;
+  const failedProjects = summary?.indexing.failed_projects ?? [];
+  const enabledSources = sources.filter((item) => item.enabled).length;
+
+  const kpis: Array<{ label: string; value: string; hint?: string }> = summary
+    ? [
+        {
+          label: "知识集合",
+          value: String(summary.assets.projects),
+          hint: `整理中 ${summary.assets.projects_by_status.draft} · 已归档 ${summary.assets.projects_by_status.archived}`,
+        },
+        { label: "已入库文件", value: String(summary.assets.files), hint: "去重后的最新版本" },
+        { label: "检索分块", value: String(summary.assets.chunks), hint: `可检索率 ${readyRate}%` },
+        {
+          label: "近 7 天提问",
+          value: String(summary.retrieval.asked_7d),
+          hint: `有依据回答 ${summary.retrieval.answered_7d}`,
+        },
+        {
+          label: "无依据拒答率",
+          value: `${Math.round(summary.retrieval.no_answer_rate * 100)}%`,
+          hint: `平均耗时 ${(summary.retrieval.avg_latency_ms / 1000).toFixed(1)}s`,
+        },
+        {
+          label: "待人工审核",
+          value: String(summary.review.pending),
+          hint: status?.ingest?.require_review ? "人工审核模式" : "直通入库模式",
+        },
+      ]
+    : [];
 
   return (
-    <div className="page-wrap pb-16">
+    <div className="page-wrap pb-12">
       <PageHeader
-        kicker="DASHBOARD · 实时聚合"
+        kicker="OVERVIEW · 仪表盘"
         title="知识库总览"
-        description="资产、入库审核、索引与问答质量，四个角度看清知识库的运转情况。"
+        description="一屏查看索引健康、问答质量、当前模型与数据源状态，快速处理失败任务和最近入库的集合。"
         actions={
           <>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+            <Link href="/chat">
+              <Button size="sm">
+                <IconChat size={14} />
+                去提问
+              </Button>
+            </Link>
+            <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
               <IconRefresh size={14} />
               刷新
-            </Button>
-            <Button size="sm" onClick={() => router.push("/chat")}>
-              去提问
             </Button>
           </>
         }
       />
 
-      {loading && !data ? <LoadingBlock label="正在汇总数据" /> : null}
-      {error ? (
-        <Alert tone="danger" className="mx-auto max-w-[560px]">
-          {error}
-        </Alert>
-      ) : null}
-      {notice ? (
-        <Alert tone="ok" className="mx-auto mb-4 max-w-[560px]">
-          {notice}
-        </Alert>
-      ) : null}
+      {error ? <Alert tone="danger" className="mb-3">{error}</Alert> : null}
+      {notice ? <Alert tone="info" className="mb-3">{notice}</Alert> : null}
+      {loading && !summary ? <LoadingBlock label="正在汇总运行状态" /> : null}
 
-      {data ? (
+      {summary ? (
         <>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {/* 01 资产总览 */}
-            <Card className="p-6">
-              <CardTitle label="01 · ASSETS" title="资产总览" align="center" />
-              <div className="mt-6 grid grid-cols-2 gap-y-6">
-                <Metric label="知识集合" value={String(data.assets.projects)} unit="个" />
-                <Metric label="文件资产" value={String(data.assets.files)} unit="份" />
-                <Metric label="检索分块" value={String(data.assets.chunks)} unit="块" />
-                <Metric label="占用空间" value={formatBytes(data.assets.storage_bytes)} />
-              </div>
-              <div className="hairline mt-6 flex flex-wrap items-center justify-center gap-2 pt-4">
-                <Badge tone="info">整理中 {data.assets.projects_by_status.draft}</Badge>
-                <Badge>已归档 {data.assets.projects_by_status.archived}</Badge>
-                <Badge tone="warn">待审核 {data.assets.projects_by_status.pending_review}</Badge>
-              </div>
-            </Card>
-
-            {/* 02 待审队列 */}
-            <Card className="p-6">
-              <CardTitle label="02 · REVIEW QUEUE" title="待审队列" align="center" />
-              <div className="mt-7 flex flex-col items-center gap-2 text-center">
-                <span className="font-serif text-[46px] font-semibold leading-none text-ink">
-                  {data.review.pending}
-                </span>
-                <span className="label-mono">条待审建议单</span>
-                <p className="mt-2 max-w-[300px] text-[12.5px] leading-relaxed text-ink2">
-                  {data.review.pending === 0
-                    ? "队列已清空，数据源与网页投递的批次都已处理。"
-                    : data.review.oldest_waiting_hours !== null
-                      ? `最久的一条已等待 ${data.review.oldest_waiting_hours} 小时，建议尽快处理。`
-                      : "有新批次等待确认入库。"}
-                </p>
-              </div>
-              <div className="mt-7 flex justify-center">
-                {user.role === "admin" ? (
-                  <Button variant="outline" size="sm" onClick={() => router.push("/review")}>
-                    去入库审核
-                  </Button>
-                ) : (
-                  <span className="label-mono">审核由管理员处理</span>
-                )}
-              </div>
-            </Card>
-
-            {/* 03 索引健康 */}
-            <Card className="p-6">
-              <CardTitle
-                label="03 · INDEX HEALTH"
-                title="索引健康"
-                align="center"
-                right={<Badge tone={failed > 0 ? "danger" : "ok"}>{failed > 0 ? `失败 ${failed}` : "正常"}</Badge>}
-              />
-              <div className="mt-6 flex flex-col items-center gap-2 text-center">
-                <span className="font-serif text-[30px] font-semibold leading-none text-ink">
-                  {formatPercent(totalFiles ? ready / totalFiles : 0, 0)}
-                </span>
-                <span className="label-mono">文件可检索比例</span>
-                <div className="mt-1 w-full max-w-[320px]">
-                  <Meter ratio={totalFiles ? ready / totalFiles : 0} tone="ok" />
-                </div>
-              </div>
-              <div className="mt-6 flex flex-col gap-2.5">
-                {INDEX_ROWS.filter((row) => row.key === "READY" || (data.index[row.key] ?? 0) > 0).map(
-                  (row) => {
-                    const count = data.index[row.key] ?? 0;
-                    const ratio = totalFiles ? count / totalFiles : 0;
-                    return (
-                      <div key={row.key} className="flex items-center gap-3">
-                        <span className="w-[52px] font-mono text-[10.5px] text-ink3">{row.label}</span>
-                        <div className="flex-1">
-                          <Meter ratio={ratio} tone={row.tone === "neutral" ? "accent" : row.tone} />
-                        </div>
-                        <span className="w-[36px] text-right font-mono text-[11px] text-ink2">{count}</span>
-                      </div>
-                    );
-                  },
-                )}
-              </div>
-              {failed > 0 ? (
-                <div className="mt-4 flex flex-col gap-2 border-t border-line pt-4">
-                  <p className="text-center text-[11.5px] leading-relaxed text-danger">
-                    有 {failed} 个文件索引失败，可在这里直接重跑。
-                  </p>
-                  {data.indexing.failed_projects.map((item) => (
-                    <div
-                      key={item.project_id}
-                      className="flex items-center justify-between gap-3 rounded-[8px] bg-surface2 px-3 py-2"
-                    >
-                      <span className="min-w-0 flex-1 truncate text-left text-[12px] text-ink2">
-                        {item.project_name}
-                        <span className="ml-2 font-mono text-[10.5px] text-danger">{item.count} 个</span>
-                      </span>
-                      {user.role === "admin" ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={retrying === item.project_id}
-                          onClick={() => void retryIndex(item.project_id)}
-                        >
-                          {retrying === item.project_id ? "排队中…" : "重试"}
-                        </Button>
-                      ) : (
-                        <span className="label-mono shrink-0">联系管理员</span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="hairline mt-4 flex flex-wrap items-center justify-center gap-2 pt-4">
-                <span className="label-mono">近 7 天索引 {data.indexing.indexed_7d} 个文件</span>
-                <span className="label-mono">·</span>
-                <span className="label-mono">
-                  平均耗时 {data.indexing.avg_seconds > 0 ? `${data.indexing.avg_seconds}s` : "—"}
-                </span>
-              </div>
-            </Card>
-
-            {/* 04 检索质量 */}
-            <Card className="p-6">
-              <CardTitle label="04 · RETRIEVAL · 近 7 天" title="问答与引用" align="center" />
-              <div className="mt-6 grid grid-cols-2 gap-y-6">
-                <Metric label="提问次数" value={String(data.retrieval.asked_7d)} unit="次" />
-                <Metric label="已完成回复" value={String(data.retrieval.answered_7d)} unit="次" />
-                <Metric
-                  label="无引用率"
-                  value={data.retrieval.answered_7d ? formatPercent(data.retrieval.no_answer_rate, 1) : "暂无"}
-                  hint="含拒答和澄清，不能据此判断回答对错"
-                />
-                <Metric
-                  label="平均首字"
-                  value={data.retrieval.answered_7d ? formatMs(data.retrieval.avg_latency_ms) : "暂无"}
-                  hint="从提问到第一个字"
-                />
-              </div>
-              <div className="hairline mt-6 flex items-center justify-center gap-3 pt-4">
-                <span className="label-mono">累计会话 {data.retrieval.sessions}</span>
-                <span className="label-mono">·</span>
-                <span className="label-mono">窗口 7 DAYS</span>
-              </div>
-            </Card>
+          {/* 紧凑 KPI 概览条 */}
+          <div className="mb-3.5 grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-6">
+            {kpis.map((item) => (
+              <Card key={item.label} className="px-3.5 py-3">
+                <div className="text-[12px] font-medium text-ink3">{item.label}</div>
+                <div className="tnum mt-1 text-[24px] font-semibold leading-none text-ink">{item.value}</div>
+                {item.hint ? <div className="mt-1.5 truncate text-[11.5px] text-ink3">{item.hint}</div> : null}
+              </Card>
+            ))}
           </div>
 
-          <p className="mt-8 text-center font-mono text-[10.5px] leading-relaxed text-ink3">
-            数据由 PostgreSQL 实时聚合 · 点击刷新即更新
-          </p>
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+            {/* 左栏：索引健康 + 问答趋势 */}
+            <div className="flex flex-col gap-4 xl:col-span-7">
+              <Card>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[12px] font-medium text-ink3">INDEX HEALTH</div>
+                    <h2 className="mt-0.5 text-[15px] font-semibold text-ink">索引健康与失败重试</h2>
+                  </div>
+                  <Badge tone={summary.index.FAILED > 0 ? "danger" : "ok"}>
+                    {summary.index.FAILED > 0 ? `${summary.index.FAILED} 个失败` : "运行良好"}
+                  </Badge>
+                </div>
+
+                <div className="mt-3 flex h-2 overflow-hidden rounded-full bg-surface2">
+                  {(
+                    [
+                      ["READY", "bg-ok"],
+                      ["PARSING", "bg-accent"],
+                      ["EMBEDDING", "bg-warn"],
+                      ["PENDING", "bg-ink3"],
+                      ["FAILED", "bg-danger"],
+                      ["SKIPPED", "bg-line2"],
+                    ] as const
+                  ).map(([key, color]) =>
+                    summary.index[key] > 0 ? (
+                      <div
+                        key={key}
+                        className={color}
+                        style={{ width: `${(summary.index[key] / Math.max(1, indexTotal)) * 100}%` }}
+                        title={`${key}: ${summary.index[key]}`}
+                      />
+                    ) : null,
+                  )}
+                </div>
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-ink2">
+                  <span>可检索 <b className="tnum font-semibold text-ink">{summary.index.READY}</b></span>
+                  <span>处理中 <b className="tnum font-semibold text-ink">{summary.index.PENDING + summary.index.PARSING + summary.index.EMBEDDING}</b></span>
+                  <span>失败 <b className="tnum font-semibold text-ink">{summary.index.FAILED}</b></span>
+                  <span>可检索率 <b className="tnum font-semibold text-ink">{readyRate}%</b></span>
+                </div>
+
+                {failedProjects.length > 0 ? (
+                  <div className="mt-3 divide-y divide-line rounded-[9px] border border-line">
+                    {failedProjects.slice(0, 4).map((item) => (
+                      <div key={item.project_id} className="flex items-center justify-between gap-2 px-3 py-2">
+                        <div className="min-w-0">
+                          <Link href={`/archive/${item.project_id}`} className="block truncate text-[12.5px] font-medium text-ink hover:text-accent">
+                            {item.project_name}
+                          </Link>
+                          <span className="text-[11.5px] text-danger">{item.count} 个文件索引失败</span>
+                        </div>
+                        {user.role === "admin" ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busyProject === item.project_id}
+                            onClick={() => void retryProject(item.project_id)}
+                          >
+                            {busyProject === item.project_id ? <Spinner size={12} /> : null}
+                            重试
+                          </Button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-3 text-[12.5px] text-ink3">暂无失败任务，索引队列平稳。</p>
+                )}
+                <div className="meta-mono mt-2.5">
+                  队列：排队 {status?.index_jobs.pending ?? "—"} · 运行 {status?.index_jobs.running ?? "—"} · 失败 {status?.index_jobs.failed ?? "—"}
+                </div>
+              </Card>
+
+              <Card>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[12px] font-medium text-ink3">QA QUALITY</div>
+                    <h2 className="mt-0.5 text-[15px] font-semibold text-ink">问答质量与近期趋势</h2>
+                  </div>
+                  <Link href="/chat" className="text-[12px] text-accent hover:underline">
+                    去提问 →
+                  </Link>
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
+                    <div className="text-[12px] font-medium text-ink3">近 7 天提问</div>
+                    <div className="tnum text-[20px] font-semibold text-ink">{summary.retrieval.asked_7d}</div>
+                  </div>
+                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
+                    <div className="text-[12px] font-medium text-ink3">有依据回答</div>
+                    <div className="tnum text-[20px] font-semibold text-ink">{summary.retrieval.answered_7d}</div>
+                  </div>
+                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
+                    <div className="text-[12px] font-medium text-ink3">无依据拒答率</div>
+                    <div className="tnum text-[20px] font-semibold text-ink">{Math.round(summary.retrieval.no_answer_rate * 100)}%</div>
+                  </div>
+                  <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2.5">
+                    <div className="text-[12px] font-medium text-ink3">平均耗时</div>
+                    <div className="tnum text-[20px] font-semibold text-ink">{(summary.retrieval.avg_latency_ms / 1000).toFixed(1)}s</div>
+                  </div>
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] text-ink2">
+                  <span>近 7 天新索引 <b className="tnum text-ink">{summary.indexing.indexed_7d}</b> 个文件</span>
+                  <span>平均索引耗时 <b className="tnum text-ink">{summary.indexing.avg_seconds.toFixed(1)}s</b></span>
+                  <span>累计会话 <b className="tnum text-ink">{summary.retrieval.sessions}</b></span>
+                </div>
+              </Card>
+            </div>
+
+            {/* 右栏：当前模型与系统状态 + 数据源与近期集合 */}
+            <div className="flex flex-col gap-4 xl:col-span-5">
+              <Card>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[12px] font-medium text-ink3">MODELS & SYSTEM</div>
+                    <h2 className="mt-0.5 text-[15px] font-semibold text-ink">当前模型与系统运行状态</h2>
+                  </div>
+                  <Link href="/models" className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline">
+                    <IconSettings size={13} />
+                    模型设置
+                  </Link>
+                </div>
+                <div className="mt-3 divide-y divide-line text-[12.5px]">
+                  <div className="flex items-start justify-between gap-3 py-2">
+                    <span className="text-ink3">对话模型</span>
+                    <span className="min-w-0 text-right">
+                      <span className="block truncate font-medium text-ink">{activeChatModel}</span>
+                      <span className="meta-mono">{activeChatProvider}</span>
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 py-2">
+                    <span className="text-ink3">本地向量模型</span>
+                    <span className="min-w-0 text-right">
+                      <span className="block truncate font-medium text-ink">
+                        {activeEmbed?.model || status?.ai.embed.model || "—"}
+                      </span>
+                      <span className="meta-mono">
+                        {activeEmbed?.dim ?? status?.ai.embed.dim ?? 1024} 维 · {activeEmbed?.provider || status?.ai.embed.provider || "—"}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 py-2">
+                    <span className="text-ink3">重排模型</span>
+                    <span className="min-w-0 text-right">
+                      <span className="block truncate font-medium text-ink">{status?.ai.rerank.model || "—"}</span>
+                      <span className="meta-mono">{status?.ai.rerank.provider || "—"}</span>
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 py-2">
+                    <span className="text-ink3">入库策略</span>
+                    <span className="text-right font-medium text-ink">
+                      {status?.ingest?.require_review ? "默认人工审核" : "默认直通入库"}
+                      <span className="meta-mono block">
+                        默认问答 {status?.ingest?.default_answer_mode === "strict_quote" ? "严格逐字" : "归纳引用"}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 py-2">
+                    <span className="text-ink3">向量库</span>
+                    <span className="min-w-0 text-right">
+                      <span className="block font-medium text-ink">{status?.vector.backend || "—"}</span>
+                      <span className="meta-mono">{status?.vector.mode || "—"} · {status?.vector.dim ?? "—"} 维</span>
+                    </span>
+                  </div>
+                </div>
+              </Card>
+
+              <Card>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[12px] font-medium text-ink3">SOURCES & RECENT</div>
+                    <h2 className="mt-0.5 text-[15px] font-semibold text-ink">数据源状态与近期入库</h2>
+                  </div>
+                  <Link href="/sources" className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline">
+                    <IconServer size={13} />
+                    数据源
+                  </Link>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {sources.slice(0, 4).map((source) => (
+                    <span
+                      key={source.id}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface2/50 px-2.5 py-1 text-[11.5px] text-ink2"
+                    >
+                      <span className={source.enabled ? "h-1.5 w-1.5 rounded-full bg-ok" : "h-1.5 w-1.5 rounded-full bg-ink3"} />
+                      <span className="max-w-[140px] truncate">
+                        {sourceDisplayName(source.name, source.kind)}
+                      </span>
+                      <span className="text-ink3">{KIND_LABEL[source.kind] ?? source.kind}</span>
+                    </span>
+                  ))}
+                  {sources.length === 0 ? <span className="text-[12px] text-ink3">暂无数据源</span> : null}
+                </div>
+                <div className="mt-1.5 text-[11.5px] text-ink3">
+                  已启用 {enabledSources} / {sources.length} 个数据源
+                </div>
+
+                <div className="mt-3 divide-y divide-line rounded-[9px] border border-line">
+                  {recentProjects.map((project) => (
+                    <div key={project.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div className="min-w-0">
+                        <Link href={`/archive/${project.id}`} className="block truncate text-[12.5px] font-medium text-ink hover:text-accent">
+                          {project.name}
+                        </Link>
+                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-ink3">
+                          <span>{project.file_count} 文件</span>
+                          <span>{PROJECT_STATUS_LABEL[project.status] ?? project.status}</span>
+                          <span>{formatRelative(project.updated_at ?? project.created_at)}</span>
+                        </div>
+                      </div>
+                      <Link
+                        href={`/chat?project_id=${project.id}`}
+                        title="就这个集合提问"
+                        className="shrink-0 rounded-[7px] border border-line px-2 py-1 text-[11.5px] text-ink2 transition-colors hover:border-accent/40 hover:bg-accent-soft hover:text-accent"
+                      >
+                        提问
+                      </Link>
+                    </div>
+                  ))}
+                  {recentProjects.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-[12px] text-ink3">
+                      <EmptyState title="暂无集合" description="上传文档后，最近入库的集合会显示在这里。" />
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <Link href="/archive" className="inline-flex items-center gap-1 rounded-[8px] border border-line px-2.5 py-1.5 text-[12px] text-ink2 transition-colors hover:border-line2 hover:text-ink">
+                    <IconArchive size={13} />
+                    全部集合
+                    <IconArrowRight size={12} />
+                  </Link>
+                  {user.role === "admin" ? (
+                    <Link href="/review" className="inline-flex items-center gap-1 rounded-[8px] border border-line px-2.5 py-1.5 text-[12px] text-ink2 transition-colors hover:border-line2 hover:text-ink">
+                      <IconReview size={13} />
+                      入库审核
+                      <IconArrowRight size={12} />
+                    </Link>
+                  ) : null}
+                </div>
+              </Card>
+            </div>
+          </div>
         </>
       ) : null}
     </div>

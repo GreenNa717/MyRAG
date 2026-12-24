@@ -87,7 +87,7 @@ class ProjectMember(Base):
 
 
 class UploadBatch(Base):
-    """投放批次：一次网页投递或一次 NAS 扫描，审核的原子单位。"""
+    """上传/扫描批次：一次本地上传或一次目录扫描，审核与审计的原子单位。"""
 
     __tablename__ = "upload_batches"
 
@@ -367,6 +367,26 @@ class EmbeddingProfile(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ChatProfile(Base):
+    """对话模型档案：问答生成模型可切换；不影响向量模型与已有向量。"""
+
+    __tablename__ = "chat_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, server_default="mock")
+    base_url: Mapped[str] = mapped_column(String(500), nullable=False, server_default="")
+    api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    model: Mapped[str] = mapped_column(String(160), nullable=False, server_default="")
+    temperature: Mapped[float] = mapped_column(Float, nullable=False, server_default="0.2")
+    max_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default="2048")
+    reasoning_effort: Mapped[str] = mapped_column(String(16), nullable=False, server_default="")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class ScanJob(Base):

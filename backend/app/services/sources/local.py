@@ -126,7 +126,7 @@ class LocalAdapter:
 
 
 class UploadAdapter(LocalAdapter):
-    """网页投递内置数据源：根目录固定为 upload_root。"""
+    """本地上传内置数据源：根目录固定为 upload_root。"""
 
     kind = "upload"
 
@@ -135,5 +135,5 @@ class UploadAdapter(LocalAdapter):
         super().__init__(merged, kind="upload")
 
     async def list_groups(self) -> list[SourceGroup]:
-        """网页投递不走分组扫描，文件由上传接口直接生成批次。"""
+        """本地上传不走分组扫描，文件由上传接口直接生成批次。"""
         return []

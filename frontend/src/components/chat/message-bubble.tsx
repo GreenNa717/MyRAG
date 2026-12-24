@@ -3,87 +3,72 @@
 /**
  * 对话消息气泡。
  *
- * 负责三件事：
- *   1. 区分用户与助手的排版；
- *   2. 把回答里的 [1][2] 角标渲染成可点击的小按钮；
- *   3. 在回答下方列出引用条，点击后由上层拉取原文。
+ * 区分用户与助手排版；助手回复走 Markdown 渲染并保留 [n] 可点击引用角标；
+ * 底部提供复制回答、重新生成操作与引用清单。
  */
 
+import { useState } from "react";
+
+import { MarkdownAnswer } from "@/components/chat/markdown-answer";
+import { TypingDots } from "@/components/ui/feedback";
+import { IconCopy, IconRefresh } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import type { Citation, ChatMessage } from "@/lib/types";
-
-import { TypingDots } from "@/components/ui/feedback";
-
-/** 把纯文本回答切成「文字 + 角标按钮」片段。 */
-function renderAnswer(
-  content: string,
-  citations: Citation[],
-  onCitation: (citation: Citation) => void,
-) {
-  // 只解析每条结论末尾的角标，保留源码中的数组下标和原文自带的编号。
-  const segments = content.split(/(\[[1-9]\d{0,3}\])(?=(?:\[[1-9]\d{0,3}\])*[。.!！]?[ \t]*$)/gm);
-  return segments.map((segment, index) => {
-    const match = /^\[(\d+)\]$/.exec(segment);
-    if (!match) return <span key={index}>{segment}</span>;
-
-    const citationIndex = Number(match[1]);
-    const citation = citations.find((item) => item.index === citationIndex);
-    if (!citation) return <span key={index}>{segment}</span>;
-
-    return (
-      <button
-        key={index}
-        type="button"
-        onClick={() => onCitation(citation)}
-        title={`${citation.project} · ${citation.path}`}
-        aria-label={`查看引用 ${citationIndex} 的原文`}
-        className="mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-accent/35 bg-accent-soft px-1 align-super font-mono text-[10px] leading-none text-accent transition-colors duration-150 hover:bg-accent hover:text-white"
-      >
-        {citationIndex}
-      </button>
-    );
-  });
-}
 
 export function MessageBubble({
   message,
   onCitation,
+  onRegenerate,
 }: {
   message: ChatMessage;
   onCitation: (citation: Citation) => void;
+  onRegenerate?: () => void;
 }) {
   const isUser = message.role === "user";
+  const [copied, setCopied] = useState(false);
+
+  async function copyAnswer() {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   return (
-    <article className={cn("flex flex-col gap-2", isUser ? "items-end" : "items-start")}>
-      <div className="label-mono max-w-full truncate">
-        {isUser ? "YOU · 提问" : "MyRAG · 回答"}
+    <article className={cn("flex flex-col gap-1.5", isUser ? "items-end" : "items-start")}>
+      <div className="flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-ink3">
+        <span className="font-medium text-ink2">{isUser ? "你" : "MyRAG"}</span>
         {!isUser && message.answer_mode ? (
-          <span className="ml-2 text-ink3">
-            {message.answer_mode === "strict_quote" ? "严格逐字" : "归纳引用"}
-          </span>
+          <span>{message.answer_mode === "strict_quote" ? "严格逐字" : "归纳引用"}</span>
+        ) : null}
+        {!isUser && message.chat_model ? (
+          <span className="meta-mono truncate">{message.chat_model}</span>
         ) : null}
         {message.followUp && message.citations.length > 0 ? (
-          <span className="ml-3 text-ink2">接续提问 · {message.citations[0].project}</span>
+          <span className="truncate text-ink3">接续提问 · {message.citations[0].project}</span>
         ) : null}
       </div>
 
       <div
         className={cn(
-          "rounded-[14px] px-5 py-4 text-[13.5px] leading-[1.85]",
+          "rounded-[14px] px-4 py-3.5",
           isUser
-            ? "max-w-[82%] bg-surface2 text-ink"
+            ? "max-w-[82%] bg-surface2 text-[13.5px] leading-relaxed text-ink"
             : "w-full border border-line bg-surface text-ink",
           message.error && "border-danger/35",
         )}
       >
         {message.content ? (
-          <div className="whitespace-pre-wrap break-words">
-            {renderAnswer(message.content, message.citations, onCitation)}
-          </div>
+          isUser ? (
+            <div className="whitespace-pre-wrap break-words text-[13.5px]">{message.content}</div>
+          ) : (
+            <MarkdownAnswer content={message.content} citations={message.citations} onCitation={onCitation} />
+          )
         ) : null}
 
-        {/* 还没有任何正文时显示状态：先检索、再生成 */}
         {!message.content && message.pending ? (
           <div className="flex items-center gap-2 text-[12.5px] text-ink3">
             <TypingDots />
@@ -94,7 +79,7 @@ export function MessageBubble({
         {message.pending && message.content ? (
           <div className="mt-2 flex items-center gap-2">
             <TypingDots />
-            <span className="font-mono text-[10.5px] text-ink3">{message.status || "生成中"}</span>
+            <span className="text-[11.5px] text-ink3">{message.status || "生成中"}</span>
           </div>
         ) : null}
 
@@ -103,7 +88,6 @@ export function MessageBubble({
         ) : null}
       </div>
 
-      {/* 引用条：角标之外再给一份可读清单，便于直接打开原文 */}
       {message.citations.length > 0 ? (
         <div className="flex w-full flex-wrap items-center gap-1.5">
           {message.citations.map((citation) => (
@@ -112,29 +96,51 @@ export function MessageBubble({
               type="button"
               onClick={() => onCitation(citation)}
               title={citation.snippet}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-[3px] text-left transition-colors duration-150 hover:border-line2 hover:bg-surface2"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-[3px] text-left transition-all duration-150 hover:-translate-y-px hover:border-line2 hover:bg-surface2"
             >
-              <span className="font-mono text-[10px] text-accent">[{citation.index}]</span>
-              <span className="truncate text-[11.5px] text-ink2">{citation.path}</span>
+              <span className="meta-mono text-accent">[{citation.index}]</span>
+              <span className="max-w-[240px] truncate text-[11.5px] text-ink2">{citation.path}</span>
               {citation.page_start || citation.page_num ? (
-                <span className="shrink-0 font-mono text-[10px] text-ink3">
+                <span className="meta-mono shrink-0">
                   {citation.page_start && citation.page_end && citation.page_end !== citation.page_start
                     ? `P${citation.page_start}-${citation.page_end}`
                     : `P${citation.page_start ?? citation.page_num}`}
                 </span>
               ) : citation.line_range ? (
-                <span className="shrink-0 font-mono text-[10px] text-ink3">{citation.line_range}</span>
+                <span className="meta-mono shrink-0">{citation.line_range}</span>
               ) : citation.section_path ? (
-                <span className="max-w-[42%] truncate text-[10.5px] text-ink3">{citation.section_path}</span>
+                <span className="max-w-[160px] truncate text-[11px] text-ink3">{citation.section_path}</span>
               ) : null}
             </button>
           ))}
         </div>
       ) : null}
 
-      {message.latency_ms != null ? (
-        <div className="label-mono">
-          {message.citations.length} 条引用 · {(message.latency_ms / 1000).toFixed(2)}s
+      {!isUser && !message.pending && message.content ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink3">
+          <button
+            type="button"
+            onClick={() => void copyAnswer()}
+            className="inline-flex items-center gap-1 rounded-[7px] px-1.5 py-1 transition-colors duration-150 hover:bg-surface2 hover:text-ink"
+          >
+            <IconCopy size={13} />
+            {copied ? "已复制" : "复制回答"}
+          </button>
+          {onRegenerate ? (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="inline-flex items-center gap-1 rounded-[7px] px-1.5 py-1 transition-colors duration-150 hover:bg-surface2 hover:text-ink"
+            >
+              <IconRefresh size={13} />
+              重新生成
+            </button>
+          ) : null}
+          {message.latency_ms != null ? (
+            <span className="meta-mono tnum ml-1">
+              {message.citations.length} 条引用 · {(message.latency_ms / 1000).toFixed(2)}s
+            </span>
+          ) : null}
         </div>
       ) : null}
     </article>

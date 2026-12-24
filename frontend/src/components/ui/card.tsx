@@ -1,8 +1,7 @@
 /**
  * 卡片与页面标题组件。
  *
- * 卡片统一「平面 + 细线 + 24px 内边距」，页面标题统一居中排版，
- * 与首页的出版物气质保持一致。
+ * 统一为宽屏工作台风格：卡片「平面 + 细线 + 紧凑内边距」，页面头部左对齐紧凑排布。
  */
 
 import type { ReactNode } from "react";
@@ -18,7 +17,7 @@ export function Card({
 }: {
   children: ReactNode;
   className?: string;
-  /** 是否使用默认内边距（24px）；列表型卡片可关闭后自行控制。 */
+  /** 是否使用默认内边距（20px）；列表型卡片可关闭后自行控制。 */
   padded?: boolean;
   /** 是否启用悬停边框反馈（可点击卡片用）。 */
   hover?: boolean;
@@ -27,8 +26,8 @@ export function Card({
     <div
       className={cn(
         "card",
-        padded && "p-6",
-        hover && "transition-colors duration-150 hover:border-line2",
+        padded && "p-5",
+        hover && "transition-all duration-150 hover:border-line2 hover:shadow-sm",
         className,
       )}
     >
@@ -37,16 +36,12 @@ export function Card({
   );
 }
 
-/** 小号等宽角标，用于卡片上方的一行说明。 */
+/** 小号角标，用于卡片上方的一行说明。 */
 export function Kicker({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("label-mono text-center", className)}>{children}</div>;
+  return <div className={cn("text-[12px] font-medium text-ink3", className)}>{children}</div>;
 }
 
-/**
- * 页面头部：kicker + 衬线标题 + 说明 + 操作区，整体居中。
- *
- * 操作区单独成行居中，避免标题和按钮抢视觉重心。
- */
+/** 页面头部：左对齐紧凑工作台顶栏，标题说明与操作区同行排布。 */
 export function PageHeader({
   kicker,
   title,
@@ -61,20 +56,29 @@ export function PageHeader({
   className?: string;
 }) {
   return (
-    <header className={cn("flex flex-col items-center gap-3 pb-8 pt-10 text-center", className)}>
-      {kicker ? <Kicker>{kicker}</Kicker> : null}
-      <h1 className="font-serif text-[26px] font-semibold leading-tight tracking-wide text-ink md:text-[30px]">
-        {title}
-      </h1>
-      {description ? (
-        <p className="max-w-[560px] text-[13px] leading-relaxed text-ink2">{description}</p>
+    <header
+      className={cn(
+        "flex flex-wrap items-start justify-between gap-3 pb-4 pt-5",
+        className,
+      )}
+    >
+      <div className="min-w-0 flex-1">
+        {kicker ? <div className="mb-0.5 text-[12px] font-medium text-ink3">{kicker}</div> : null}
+        <h1 className="text-[22px] font-semibold leading-tight tracking-tight text-ink">
+          {title}
+        </h1>
+        {description ? (
+          <p className="mt-1 max-w-[780px] text-[13px] leading-snug text-ink2">{description}</p>
+        ) : null}
+      </div>
+      {actions ? (
+        <div className="flex flex-wrap items-center gap-2 pt-1">{actions}</div>
       ) : null}
-      {actions ? <div className="mt-2 flex flex-wrap items-center justify-center gap-2">{actions}</div> : null}
     </header>
   );
 }
 
-/** 卡片内的分区标题：左侧等宽角标 + 右侧可选操作。 */
+/** 卡片内的分区标题：左侧标签与标题 + 右侧可选操作。 */
 export function CardTitle({
   label,
   title,
@@ -94,15 +98,15 @@ export function CardTitle({
       )}
     >
       <div className={cn(align === "center" && "text-center")}>
-        {label ? <div className="label-mono">{label}</div> : null}
-        <h2 className="mt-1 font-serif text-[16px] font-semibold text-ink">{title}</h2>
+        {label ? <div className="text-[12px] font-medium text-ink3">{label}</div> : null}
+        <h2 className="mt-0.5 text-[15px] font-semibold leading-snug text-ink">{title}</h2>
       </div>
       {right ? <div className="shrink-0">{right}</div> : null}
     </div>
   );
 }
 
-/** 空状态：居中提示 + 可选操作。 */
+/** 空状态：紧凑提示 + 可选操作。 */
 export function EmptyState({
   title,
   description,
@@ -113,17 +117,25 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
-      <div className="font-serif text-[17px] text-ink">{title}</div>
-      {description ? <p className="max-w-[420px] text-[13px] leading-relaxed text-ink2">{description}</p> : null}
+    <div className="flex flex-col items-center gap-2.5 px-6 py-10 text-center">
+      <div className="text-[15px] font-semibold text-ink">{title}</div>
+      {description ? (
+        <p className="max-w-[460px] text-[13px] leading-relaxed text-ink2">{description}</p>
+      ) : null}
       {action}
     </div>
   );
 }
 
 /** 一行说明文字（页脚、提示条共用）。 */
-export function Hint({ children, tone = "muted" }: { children: ReactNode; tone?: "muted" | "danger" | "ok" }) {
+export function Hint({
+  children,
+  tone = "muted",
+}: {
+  children: ReactNode;
+  tone?: "muted" | "danger" | "ok";
+}) {
   const toneClass =
     tone === "danger" ? "text-danger" : tone === "ok" ? "text-ok" : "text-ink3";
-  return <p className={cn("text-center text-[12px] leading-relaxed", toneClass)}>{children}</p>;
+  return <p className={cn("text-left text-[12.5px] leading-relaxed", toneClass)}>{children}</p>;
 }

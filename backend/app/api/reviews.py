@@ -12,9 +12,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
@@ -66,19 +66,30 @@ async def _load_review(session: AsyncSession, review_id: uuid.UUID, *, lock: boo
 
 @router.get("")
 async def list_reviews(
+    response: Response,
     review_status: str | None = Query(default="pending", alias="status"),
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    """待审核 / 已处理建议单列表。摘要直接由 ai_suggestion 压成一句话。"""
-    stmt = select(ReviewTask, UploadBatch).join(
-        UploadBatch, UploadBatch.id == ReviewTask.batch_id
-    ).order_by(ReviewTask.created_at.desc())
+    """待审核 / 已处理建议单列表，支持分页并用 X-Total-Count 返回总数。"""
+    conditions = []
     if review_status and review_status != "all":
-        stmt = stmt.where(ReviewTask.status == review_status)
-
-    rows = (await session.execute(stmt.limit(limit))).all()
+        conditions.append(ReviewTask.status == review_status)
+    total = int((await session.execute(
+        select(func.count(ReviewTask.id)).where(*conditions)
+    )).scalar_one() or 0)
+    response.headers["X-Total-Count"] = str(total)
+    stmt = (
+        select(ReviewTask, UploadBatch)
+        .join(UploadBatch, UploadBatch.id == ReviewTask.batch_id)
+        .where(*conditions)
+        .order_by(ReviewTask.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    rows = (await session.execute(stmt)).all()
     return [
         {
             "id": str(r.id),

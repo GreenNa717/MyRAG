@@ -13,14 +13,29 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { FileHistory, type PreviewTarget } from "@/components/archive/file-history";
 import { RelatedLinks } from "@/components/archive/related-links";
+import { UploadModal } from "@/components/archive/upload-modal";
 import { CitationPreview } from "@/components/chat/citation-preview";
 import { useCurrentUser } from "@/components/session-provider";
 import { Badge, docTypeTone, indexTone, projectTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, PageHeader } from "@/components/ui/card";
+import { Card, EmptyState, PageHeader } from "@/components/ui/card";
 import { Alert, LoadingBlock } from "@/components/ui/feedback";
-import { IconArrowLeft, IconChat, IconFile, IconLock, IconRefresh } from "@/components/ui/icons";
+import { Input, Select } from "@/components/ui/form";
+import {
+  IconArrowLeft,
+  IconChat,
+  IconFile,
+  IconLock,
+  IconRefresh,
+  IconSearch,
+  IconUpload,
+} from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
+import {
+  Pagination,
+  TABLE_PAGE_SIZES,
+  usePersistentPageSize,
+} from "@/components/ui/pagination";
 import { archiveProject, getProject, reindexProject } from "@/lib/api";
 import {
   DOC_TYPE_LABEL,
@@ -46,6 +61,16 @@ export default function ProjectDetailPage() {
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState("");
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [fileKeyword, setFileKeyword] = useState("");
+  const [fileType, setFileType] = useState("all");
+  const [fileStatus, setFileStatus] = useState("all");
+  const [filePage, setFilePage] = useState(1);
+  const [filePageSize, setFilePageSize] = usePersistentPageSize(
+    `project-files-${projectId}`,
+    TABLE_PAGE_SIZES,
+    20,
+  );
 
   /** 拉取项目详情。 */
   const load = useCallback(async () => {
@@ -74,6 +99,36 @@ export default function ProjectDetailPage() {
     });
     return counts;
   }, [project]);
+
+  const filteredFiles = useMemo(() => {
+    const files = project?.files ?? [];
+    const keyword = fileKeyword.trim().toLowerCase();
+    return files.filter((file) => {
+      if (fileType !== "all" && file.doc_type !== fileType) return false;
+      if (fileStatus === "ready" && file.index_status !== "READY") return false;
+      if (
+        fileStatus === "processing" &&
+        !["PENDING", "PARSING", "EMBEDDING"].includes(file.index_status)
+      ) {
+        return false;
+      }
+      if (fileStatus === "failed" && file.index_status !== "FAILED") return false;
+      if (!keyword) return true;
+      return (
+        file.file_name.toLowerCase().includes(keyword) ||
+        file.relative_path.toLowerCase().includes(keyword)
+      );
+    });
+  }, [project, fileKeyword, fileType, fileStatus]);
+
+  const totalFilePages = Math.max(1, Math.ceil(filteredFiles.length / filePageSize));
+  const safeFilePage = Math.min(filePage, totalFilePages);
+  const pagedFiles = filteredFiles.slice(
+    (safeFilePage - 1) * filePageSize,
+    safeFilePage * filePageSize,
+  );
+
+  useEffect(() => setFilePage(1), [fileKeyword, fileType, fileStatus, filePageSize]);
 
   async function retryIndex() {
     setRetrying(true);
@@ -155,8 +210,12 @@ export default function ProjectDetailPage() {
         description={project.summary ?? "这个集合还没有摘要，文件清单已经整理在下面。"}
         actions={
           <>
-            <Link href="/chat">
-              <Button size="sm" variant="outline">
+            <Button size="sm" variant="outline" disabled={archived} onClick={() => setUploadOpen(true)}>
+              <IconUpload size={14} />
+              上传文件
+            </Button>
+            <Link href={`/chat?project_id=${project.id}`}>
+              <Button size="sm">
                 <IconChat size={14} />
                 就这个集合提问
               </Button>
@@ -191,64 +250,122 @@ export default function ProjectDetailPage() {
       ) : null}
 
       {/* 基本信息 */}
-      <Card className="mb-4">
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <Badge tone={projectTone(project.status)}>
-            {PROJECT_STATUS_LABEL[project.status] ?? project.status}
-          </Badge>
-          {project.competition ? <Badge tone="info">{project.competition}</Badge> : null}
-          {project.track ? <Badge tone="warn">{project.track}</Badge> : null}
-          {project.tags.map((tag) => (
-            <Badge key={tag}>{tag}</Badge>
-          ))}
+      <Card className="mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone={projectTone(project.status)}>
+              {PROJECT_STATUS_LABEL[project.status] ?? project.status}
+            </Badge>
+            {project.competition ? <Badge tone="info">{project.competition}</Badge> : null}
+            {project.track ? <Badge tone="warn">{project.track}</Badge> : null}
+            {project.tags.map((tag) => (
+              <Badge key={tag}>{tag}</Badge>
+            ))}
+          </div>
+          <span className="meta-mono tnum">
+            创建 {formatDateTime(project.created_at)}
+            {project.locked_at ? ` · 锁定 ${formatDateTime(project.locked_at)}` : ""}
+          </span>
         </div>
 
-        <div className="mt-5 grid grid-cols-2 gap-y-4 sm:grid-cols-4">
-          <div className="flex flex-col items-center gap-1 text-center">
-            <span className="label-mono">文件</span>
-            <span className="font-serif text-[22px] leading-none text-ink">{project.file_count}</span>
+        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2">
+            <div className="text-[12px] font-medium text-ink3">文件</div>
+            <div className="tnum text-[21px] font-semibold leading-tight text-ink">{project.file_count}</div>
           </div>
-          <div className="flex flex-col items-center gap-1 text-center">
-            <span className="label-mono">可检索</span>
-            <span className="font-serif text-[22px] leading-none text-ink">{indexCounts.READY ?? 0}</span>
+          <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2">
+            <div className="text-[12px] font-medium text-ink3">可检索</div>
+            <div className="tnum text-[21px] font-semibold leading-tight text-ink">{indexCounts.READY ?? 0}</div>
           </div>
-          <div className="flex flex-col items-center gap-1 text-center">
-            <span className="label-mono">处理中</span>
-            <span className="font-serif text-[22px] leading-none text-ink">
+          <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2">
+            <div className="text-[12px] font-medium text-ink3">处理中</div>
+            <div className="tnum text-[21px] font-semibold leading-tight text-ink">
               {(indexCounts.PENDING ?? 0) + (indexCounts.PARSING ?? 0) + (indexCounts.EMBEDDING ?? 0)}
-            </span>
+            </div>
           </div>
-          <div className="flex flex-col items-center gap-1 text-center">
-            <span className="label-mono">索引失败</span>
-            <span className="font-serif text-[22px] leading-none text-ink">{indexCounts.FAILED ?? 0}</span>
+          <div className="rounded-[9px] border border-line bg-surface2/40 px-3 py-2">
+            <div className="text-[12px] font-medium text-ink3">索引失败</div>
+            <div className="tnum text-[21px] font-semibold leading-tight text-ink">{indexCounts.FAILED ?? 0}</div>
           </div>
         </div>
-
-        <p className="hairline mt-5 pt-3 text-center font-mono text-[10.5px] text-ink3">
-          创建 {formatDateTime(project.created_at)}
-          {project.locked_at ? ` · 锁定 ${formatDateTime(project.locked_at)}` : ""}
-        </p>
       </Card>
 
       {/* 文件清单 */}
       <Card padded={false} className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
-          <span className="label-mono">FILES · 文件清单</span>
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[13.5px] font-semibold text-ink">文件清单</span>
+            <span className="meta-mono tnum">{filteredFiles.length} / {project.files.length} 份</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
             {user.role === "admin" && !archived && canRetry ? (
               <Button size="sm" variant="outline" disabled={retrying} onClick={() => void retryIndex()}>
                 {retrying ? "排队中…" : pendingOcr && project.ocr_enabled ? "重试索引与补识别" : "重试索引"}
               </Button>
             ) : null}
-            <span className="font-mono text-[10.5px] text-ink3">{project.files.length} 份</span>
+            <div className="relative">
+              <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+              <Input
+                value={fileKeyword}
+                onChange={(event) => setFileKeyword(event.target.value)}
+                placeholder="搜索文件名或路径"
+                className="h-8 w-[190px] rounded-[8px] pl-8 text-[12px]"
+                aria-label="搜索文件名"
+              />
+            </div>
+            <Select
+              value={fileType}
+              onChange={(event) => setFileType(event.target.value)}
+              className="h-8 w-[118px] rounded-[8px] text-[12px]"
+              aria-label="筛选文档类型"
+            >
+              <option value="all">全部类型</option>
+              <option value="report">文档/报告</option>
+              <option value="rule">规范/说明</option>
+              <option value="code">源码</option>
+              <option value="ppt">演示文稿</option>
+              <option value="other">其他</option>
+            </Select>
+            <Select
+              value={fileStatus}
+              onChange={(event) => setFileStatus(event.target.value)}
+              className="h-8 w-[112px] rounded-[8px] text-[12px]"
+              aria-label="筛选索引状态"
+            >
+              <option value="all">全部状态</option>
+              <option value="ready">可检索</option>
+              <option value="processing">处理中</option>
+              <option value="failed">失败</option>
+            </Select>
           </div>
         </div>
 
         {project.files.length === 0 ? (
-          <p className="px-5 py-12 text-center text-[12.5px] text-ink3">集合里还没有文件。</p>
+          <EmptyState
+            title="集合里还没有文件"
+            description={archived ? "该集合已归档锁定，不能再追加文件。" : "点击右上角「上传文件」，直接向这个集合追加文档或源码。"}
+          />
+        ) : filteredFiles.length === 0 ? (
+          <EmptyState
+            title="没有匹配的文件"
+            description="换个关键词，或清空类型与状态筛选。"
+            action={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setFileKeyword("");
+                  setFileType("all");
+                  setFileStatus("all");
+                }}
+              >
+                清空筛选
+              </Button>
+            }
+          />
         ) : (
           <ul>
-            {project.files.map((file, index) => (
+            {pagedFiles.map((file, index) => (
               <li
                 key={file.id}
                 className={index === 0 ? "" : "border-t border-line"}
@@ -313,7 +430,26 @@ export default function ProjectDetailPage() {
             ))}
           </ul>
         )}
+        {filteredFiles.length > 0 ? (
+          <Pagination
+            total={filteredFiles.length}
+            page={safeFilePage}
+            pageSize={filePageSize}
+            onPageChange={setFilePage}
+            onPageSizeChange={setFilePageSize}
+            pageSizeOptions={TABLE_PAGE_SIZES}
+            storageKey={`project-files-${projectId}`}
+          />
+        ) : null}
       </Card>
+
+      <UploadModal
+        open={uploadOpen}
+        projects={[project]}
+        defaultProjectId={project.id}
+        onClose={() => setUploadOpen(false)}
+        onUploaded={() => void load()}
+      />
 
       <p className="mt-6 text-center text-[11.5px] leading-relaxed text-ink3">
         知识库对所有数据源只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。

@@ -387,7 +387,15 @@ async def hybrid_retrieve(
     if not candidates:
         return []
 
-    rerank_scores = await ai_client.rerank(focus or query, [c.content for c in candidates])
+    # 追问的中文细节在英文资料里没有字面命中时，仅用细节词做精排会丢失上一轮主题，
+    # 此时回退到补全了主题的完整检索问题，避免跨语言追问被无关分块挤掉。
+    rerank_query = focus or query
+    if focus and focus != query and not keyword_hits:
+        # 保留上一轮的英文主题标识符（如 shared_buffers），但去掉文件名和冗长背景句，
+        # 让精排既能理解跨语言细节，又不会把多个候选分块都推到相近的最高分。
+        subject_tokens = [w for w in terms(query) if w.isascii() and len(w) >= 4 and "_" in w]
+        rerank_query = " ".join([*subject_tokens, focus]).strip() or query
+    rerank_scores = await ai_client.rerank(rerank_query, [c.content for c in candidates])
     if metrics is not None:
         metrics["reranked"] = len(rerank_scores)
     # 缺分数时不得把原始向量相似度当成精排分数使用。

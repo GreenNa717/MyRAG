@@ -67,6 +67,8 @@ export interface ChatMessage {
   followUp?: boolean;
   /** 该条回复使用的问答模式：grounded 归纳引用 / strict_quote 严格逐字 */
   answer_mode?: string | null;
+  /** 本次回复实际使用的对话模型名称（仅当前会话内展示） */
+  chat_model?: string | null;
 }
 
 /** 历史会话摘要。 */
@@ -126,8 +128,12 @@ export interface ProjectCard {
   status: "pending_review" | "draft" | "archived";
   source: "ai_generated" | "manual";
   file_count: number;
+  ready_count?: number;
+  processing_count?: number;
+  chunks_count?: number;
   locked_at: string | null;
   created_at: string | null;
+  updated_at?: string | null;
 }
 
 /** 集合内单个文件。 */
@@ -438,6 +444,37 @@ export interface EmbeddingSwitchResult extends EmbeddingProfileInfo {
   message: string;
 }
 
+/** 对话模型档案（脱敏，不含密钥）。 */
+export interface ChatProfileInfo {
+  id: string;
+  name: string;
+  provider: "mock" | "openai-compatible" | "openai" | "ollama" | string;
+  base_url: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  reasoning_effort: string;
+  is_default: boolean;
+  enabled: boolean;
+  has_api_key: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 新建/修改对话模型档案入参。 */
+export interface ChatProfilePayload {
+  name?: string;
+  provider?: string;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  temperature?: number;
+  max_tokens?: number;
+  reasoning_effort?: string;
+  enabled?: boolean;
+  is_default?: boolean;
+}
+
 /** 系统状态：模型、向量库、任务队列。 */
 export interface SystemStatus {
   ai: {
@@ -458,6 +495,10 @@ export interface SystemStatus {
   embedding?: {
     active: EmbeddingProfileInfo | null;
     profiles: EmbeddingProfileInfo[];
+  };
+  chat_profiles?: {
+    active: ChatProfileInfo | null;
+    profiles: ChatProfileInfo[];
   };
   sources: number;
   /** 入库与问答默认策略（旧版后端可能缺省）。 */

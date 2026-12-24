@@ -104,6 +104,12 @@ export const ANSWER_MODE_LABEL: Record<string, string> = {
   strict_quote: "严格逐字",
 };
 
+/** 内置上传数据源展示名：兼容旧库遗留的「网页投递」名称，统一中性展示。 */
+export function sourceDisplayName(name: string, kind?: string): string {
+  if (kind === "upload" && (name === "网页投递" || !name)) return "本地上传";
+  return name;
+}
+
 /** 截断过长文本，保留完整语义的单位为字符。 */
 export function truncate(text: string, limit: number): string {
   if (text.length <= limit) return text;

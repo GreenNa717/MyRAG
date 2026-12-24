@@ -31,6 +31,7 @@ from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.core.security import hash_password
 from app.models.entities import User
+from app.services.chat_profiles import sync_env_profile as sync_chat_profile
 from app.services.embedding_profiles import sync_env_profile
 from app.services.ingest import start_workers, stop_workers
 from app.services.scan_queue import start_scan_workers, stop_scan_workers
@@ -71,6 +72,13 @@ async def _bootstrap() -> None:
         except Exception as exc:
             logger.warning("向量模型档案同步失败：%s", exc)
 
+        # 同步环境变量里的对话模型为默认档案（幂等，不影响向量模型与向量数据）
+        try:
+            chat_profile = await sync_chat_profile(session)
+            logger.info("当前默认对话模型：%s", chat_profile.model)
+        except Exception as exc:
+            logger.warning("对话模型档案同步失败：%s", exc)
+
         # 探测向量库能力（pgvector 不可用时自动退回应用层计算），按当前生效维度建表
         try:
             async with AsyncSessionLocal() as probe_session:
@@ -108,6 +116,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
 
 for module in (

@@ -1,50 +1,79 @@
 "use client";
 
 /**
- * AI 对话页（登录后的默认落地页）。
+ * AI 对话工作台。
  *
- * 结构：顶部模式切换 → 中部消息流 → 底部固定输入框。
- * 交互要点：
- *   * 走 SSE 逐条接收已核对的结论，检索阶段先显示状态文案；
- *   * 回答里的 [n] 角标与下方引用条都可点击，弹出原文片段；
- *   * 支持停止生成、新对话、载入历史会话。
+ * 结构：左侧常驻对话历史（2 级侧栏，移动端退化为抽屉）+ 右侧主对话区。
+ * 支持：按次切换对话模型、归纳引用/严格逐字模式、数据源与集合双筛选、
+ * 历史搜索/重命名/删除/加载更多、回答 Markdown 渲染与复制/重新生成。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CitationPreview } from "@/components/chat/citation-preview";
-import { HistoryModal } from "@/components/chat/history-modal";
 import { MessageBubble } from "@/components/chat/message-bubble";
 import { Button } from "@/components/ui/button";
-import { EmptyState } from "@/components/ui/card";
 import { Alert, Spinner } from "@/components/ui/feedback";
-import { Select, Textarea } from "@/components/ui/form";
-import { IconHistory, IconPlus, IconSend, IconStop } from "@/components/ui/icons";
-import { fetchSystemStatus, listChatMessages, listSources, streamChat } from "@/lib/api";
-import { cn } from "@/lib/cn";
+import { Segmented, Select, Textarea } from "@/components/ui/form";
+import {
+  IconCheck,
+  IconClose,
+  IconEdit,
+  IconPlus,
+  IconSearch,
+  IconSend,
+  IconStop,
+  IconTrash,
+} from "@/components/ui/icons";
+import {
+  deleteChatSession,
+  fetchSystemStatus,
+  listChatMessages,
+  listChatProfiles,
+  listChatSessions,
+  listProjects,
+  listSources,
+  renameChatSession,
+  streamChat,
+} from "@/lib/api";
 import type { AnswerMode } from "@/lib/api";
-import type { ChatMessage, ChatSessionSummary, Citation, DataSource } from "@/lib/types";
+import { cn } from "@/lib/cn";
+import { sourceDisplayName } from "@/lib/format";
+import type {
+  ChatMessage,
+  ChatProfileInfo,
+  ChatSessionSummary,
+  Citation,
+  DataSource,
+  ProjectCard,
+  SystemStatus,
+} from "@/lib/types";
 
-/** 空状态展示的示例问题，点一下即可填入输入框。 */
+/** 通用知识库示例问题，点一下即可填入输入框。 */
 const EXAMPLES: string[] = [
-  "图像识别方案用了哪些算法？",
-  "智慧调度平台单次取最小值的复杂度是多少？",
-  "build_path 在目标不可达时返回什么？",
-  "小目标召回率提升了多少个百分点？",
+  "汇总当前文档中的核心架构与关键参数",
+  "对比不同方案的优缺点与适用条件",
+  "列出配置项的默认值与注意事项",
+  "提取文中的风险提示与排查步骤",
 ];
 
-/** 问答风格选项：默认归纳引用，可切换为严格逐字。 */
-const ANSWER_MODES: Array<{ value: AnswerMode; label: string; title: string }> = [
-  { value: "grounded", label: "归纳引用", title: "基于召回资料做总结、归纳与对比，每条结论附引用角标" },
-  { value: "strict_quote", label: "严格逐字", title: "只允许逐字摘录原文，禁止改写与归纳" },
+const ANSWER_MODES: Array<{ value: AnswerMode; label: string }> = [
+  { value: "grounded", label: "归纳引用" },
+  { value: "strict_quote", label: "严格逐字" },
 ];
 
-/** 生成消息 id；优先用浏览器原生 UUID，老环境退回时间戳。 */
+const HISTORY_PAGE = 30;
+
 function newId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
   return `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function providerLabel(provider: string): string {
+  if (provider === "mock") return "Mock";
+  if (provider === "ollama") return "Ollama";
+  if (provider === "openai") return "OpenAI";
+  return "兼容接口";
 }
 
 export default function ChatPage() {
@@ -55,67 +84,123 @@ export default function ChatPage() {
   const [statusText, setStatusText] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [preview, setPreview] = useState<Citation | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
-  // 数据源过滤：只检索某个数据源下的资料，空串表示全部可见数据源
-  const [sources, setSources] = useState<DataSource[]>([]);
-  const [sourceFilter, setSourceFilter] = useState("");
-  // 问答风格：默认归纳引用（grounded），可按次切换严格逐字（strict_quote）
-  const [answerMode, setAnswerMode] = useState<AnswerMode>("grounded");
-  // 从本次可见来源读取管理员配置的提问，避免把私有项目名写进浏览器静态资源。
-  const exampleGroups = sources
-    .filter((source) => source.enabled && (!sourceFilter || source.id === sourceFilter))
-    .map((source) => source.config.example_questions)
-    .filter(Array.isArray)
-    .map((items) => items.filter((item): item is string => typeof item === "string" && !!item.trim()));
-  const examples = Array.from(new Set([0, 1, 2, 3].flatMap((index) =>
-    exampleGroups.flatMap((items) => items[index] ? [items[index]] : []),
-  ))).slice(0, 4);
-  const questions = examples.length || sourceFilter ? examples : EXAMPLES;
 
-  useEffect(() => {
-    listSources()
-      .then(setSources)
-      .catch(() => setSources([]));
-    // 尊重后端全局默认问答风格（默认 grounded），旧版后端缺省时保持 grounded
-    fetchSystemStatus()
-      .then((status) => {
-        const preferred = status.ingest?.default_answer_mode;
-        if (preferred === "grounded" || preferred === "strict_quote") setAnswerMode(preferred);
-      })
-      .catch(() => undefined);
-  }, []);
+  const [sources, setSources] = useState<DataSource[]>([]);
+  const [projects, setProjects] = useState<ProjectCard[]>([]);
+  const [sourceFilter, setSourceFilter] = useState("");
+  const [projectFilter, setProjectFilter] = useState("");
+  const [projectName, setProjectName] = useState("");
+  const [answerMode, setAnswerMode] = useState<AnswerMode>("grounded");
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+
+  const [chatProfiles, setChatProfiles] = useState<ChatProfileInfo[]>([]);
+  const [chatProfileId, setChatProfileId] = useState("");
+
+  const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE);
+  const [historyListLoading, setHistoryListLoading] = useState(false);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [historyOpenMobile, setHistoryOpenMobile] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const historyRequest = useRef(0);
 
+  useEffect(() => {
+    // 解析 URL 中携带的集合锁定参数：/chat?project_id=...
+    const params = new URLSearchParams(window.location.search);
+    const pid = params.get("project_id");
+    if (pid) setProjectFilter(pid);
+  }, []);
+
+  useEffect(() => {
+    listSources().then(setSources).catch(() => setSources([]));
+    listProjects({ limit: 500 }).then(setProjects).catch(() => setProjects([]));
+    listChatProfiles().then(setChatProfiles).catch(() => setChatProfiles([]));
+    fetchSystemStatus()
+      .then((value) => {
+        setStatus(value);
+        const preferred = value.ingest?.default_answer_mode;
+        if (preferred === "grounded" || preferred === "strict_quote") setAnswerMode(preferred);
+        const profiles = value.chat_profiles?.profiles ?? [];
+        if (profiles.length) setChatProfiles(profiles);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // 默认选中默认对话模型（或第一个可用模型）
+  useEffect(() => {
+    const enabled = chatProfiles.filter((item) => item.enabled);
+    if (!enabled.length) return;
+    if (chatProfileId && enabled.some((item) => item.id === chatProfileId)) return;
+    const preferred = enabled.find((item) => item.is_default) ?? enabled[0];
+    setChatProfileId(preferred.id);
+  }, [chatProfiles, chatProfileId]);
+
+  // 同步集合名称（来自集合列表；URL 直达时也能显示）
+  useEffect(() => {
+    if (!projectFilter) {
+      setProjectName("");
+      return;
+    }
+    const found = projects.find((project) => project.id === projectFilter);
+    if (found) setProjectName(found.name);
+    else if (!projectName) setProjectName("当前集合");
+  }, [projectFilter, projects, projectName]);
+
+  const activeProfile = useMemo(
+    () => chatProfiles.find((item) => item.id === chatProfileId) ?? null,
+    [chatProfiles, chatProfileId],
+  );
+  const embeddingLabel =
+    status?.embedding?.active?.model || status?.ai.embed.model || "本地向量模型";
+
+  // 对话历史：关键词 + 加载更多（防抖）
+  useEffect(() => {
+    let alive = true;
+    setHistoryListLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const rows = await listChatSessions({ q: historySearch, limit: historyLimit, offset: 0 });
+        if (alive) setSessions(rows);
+      } catch {
+        if (alive) setSessions([]);
+      } finally {
+        if (alive) setHistoryListLoading(false);
+      }
+    }, 220);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [historySearch, historyLimit, historyRefresh]);
+
   useEffect(() => () => {
     historyRequest.current += 1;
     abortRef.current?.abort();
   }, []);
 
-  /** 按 id 局部更新某条消息，避免整个列表重建。 */
   const patchMessage = useCallback((id: string, patch: Partial<ChatMessage>) => {
     setMessages((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }, []);
 
-  /** 追加流式文本。 */
   const appendDelta = useCallback((id: string, text: string) => {
     setMessages((prev) =>
       prev.map((item) => (item.id === id ? { ...item, content: item.content + text } : item)),
     );
   }, []);
 
-  /** 新内容到达时滚动到底部。 */
   useEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
   }, [messages, streaming]);
 
-  /** 输入框高度随内容增长，最多 160px。 */
   useEffect(() => {
     const element = textareaRef.current;
     if (!element) return;
@@ -123,22 +208,16 @@ export default function ChatPage() {
     element.style.height = `${Math.min(element.scrollHeight, 160)}px`;
   }, [input]);
 
-  /** 发送问题。空内容或正在生成时直接忽略。 */
+  /** 发送问题（或重新生成最后一条回答时复用相同问题文本）。 */
   const send = useCallback(
-    async (raw: string) => {
-      const query = raw.trim();
+    async (raw: string, options: { regenerateId?: string; query?: string } = {}) => {
+      const query = (options.query ?? raw).trim();
       if (!query || streaming || historyLoading || abortRef.current) return;
 
       setLoadError(null);
-      setInput("");
+      if (!options.regenerateId) setInput("");
 
       const assistantId = newId();
-      const userMessage: ChatMessage = {
-        id: newId(),
-        role: "user",
-        content: query,
-        citations: [],
-      };
       const assistantMessage: ChatMessage = {
         id: assistantId,
         role: "assistant",
@@ -147,14 +226,36 @@ export default function ChatPage() {
         pending: true,
         status: "正在检索资料…",
         answer_mode: answerMode,
+        chat_model: activeProfile?.model,
       };
 
-      setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      if (options.regenerateId) {
+        setMessages((prev) => {
+          const index = prev.findIndex((item) => item.id === options.regenerateId);
+          const kept = index >= 0 ? prev.slice(0, index) : prev;
+          return [...kept, assistantMessage];
+        });
+      } else {
+        const userMessage: ChatMessage = {
+          id: newId(),
+          role: "user",
+          content: query,
+          citations: [],
+        };
+        setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      }
+
       setStreaming(true);
       setStatusText("正在检索资料…");
 
       const controller = new AbortController();
       abortRef.current = controller;
+      const filters: {
+        source_ids?: string[];
+        project_ids?: string[];
+      } = {};
+      if (sourceFilter) filters.source_ids = [sourceFilter];
+      if (projectFilter) filters.project_ids = [projectFilter];
 
       try {
         await streamChat(
@@ -162,8 +263,9 @@ export default function ChatPage() {
             query,
             session_id: sessionId,
             mode: "qa",
-            filters: sourceFilter ? { source_ids: [sourceFilter] } : undefined,
+            filters: Object.keys(filters).length ? filters : undefined,
             answer_mode: answerMode,
+            chat_profile_id: chatProfileId || null,
           },
           {
             onSession: (sid) => {
@@ -176,23 +278,27 @@ export default function ChatPage() {
             },
             onCitations: (citations) => patchMessage(assistantId, { citations }),
             onDelta: (text) => appendDelta(assistantId, text),
-            onDone: (payload) =>
+            onDone: (payload) => {
               patchMessage(assistantId, {
                 pending: false,
                 status: undefined,
                 latency_ms: payload.latency_ms,
                 answer_mode: payload.answer_mode ?? answerMode,
+                chat_model: payload.chat_model || activeProfile?.model,
                 followUp: Boolean(payload.rewritten_query && payload.rewritten_query !== query),
-              }),
-            onError: (message) =>
-              patchMessage(assistantId, { pending: false, status: undefined, error: message }),
+              });
+              setHistoryRefresh((value) => value + 1);
+            },
+            onError: (message) => {
+              patchMessage(assistantId, { pending: false, status: undefined, error: message });
+              setHistoryRefresh((value) => value + 1);
+            },
           },
           controller.signal,
         );
       } catch (err) {
         if (abortRef.current !== controller) return;
         if (err instanceof DOMException && err.name === "AbortError") {
-          // 用户主动停止：保留已经生成的内容，仅收尾
           setMessages((prev) =>
             prev.map((item) =>
               item.id === assistantId
@@ -218,16 +324,25 @@ export default function ChatPage() {
         }
       }
     },
-    [answerMode, appendDelta, historyLoading, patchMessage, sessionId, sourceFilter, streaming],
+    [
+      activeProfile?.model,
+      answerMode,
+      appendDelta,
+      chatProfileId,
+      historyLoading,
+      patchMessage,
+      projectFilter,
+      sessionId,
+      sourceFilter,
+      streaming,
+    ],
   );
 
-  /** 点击示例问题：填入输入框并聚焦，不直接发送。 */
   function useExample(example: string) {
     setInput(example);
     textareaRef.current?.focus();
   }
 
-  /** 开始新对话：中止当前流并清空上下文。 */
   function startNewChat() {
     historyRequest.current += 1;
     setHistoryLoading(false);
@@ -240,14 +355,17 @@ export default function ChatPage() {
     setSessionId(null);
     setLoadError(null);
     setInput("");
+    setHistoryOpenMobile(false);
   }
 
-  /** 载入某条历史会话。 */
   async function loadSession(session: ChatSessionSummary) {
     const request = ++historyRequest.current;
-    setHistoryOpen(false);
+    setHistoryOpenMobile(false);
     setHistoryLoading(true);
     setLoadError(null);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
     try {
       const stored = await listChatMessages(session.id);
       if (request !== historyRequest.current) return;
@@ -271,13 +389,45 @@ export default function ChatPage() {
     }
   }
 
-  /** 表单提交：发送输入框内容。 */
+  async function saveRename(id: string) {
+    const title = editingTitle.trim();
+    if (!title) {
+      setEditingId(null);
+      return;
+    }
+    try {
+      const updated = await renameChatSession(id, title);
+      setSessions((prev) => prev.map((item) => (item.id === id ? { ...item, title: updated.title } : item)));
+      setEditingId(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "重命名失败");
+    }
+  }
+
+  async function removeSession(id: string) {
+    if (!window.confirm("确定删除这条对话吗？删除后无法恢复。")) return;
+    try {
+      await deleteChatSession(id);
+      setSessions((prev) => prev.filter((item) => item.id !== id));
+      if (sessionId === id) startNewChat();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "删除失败");
+    }
+  }
+
+  function chooseProject(id: string) {
+    setProjectFilter(id);
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("project_id", id);
+    else url.searchParams.delete("project_id");
+    window.history.replaceState(null, "", url.toString());
+  }
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void send(input);
   }
 
-  /** 回车发送、Shift+回车换行；输入法组词阶段的回车不拦截。 */
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -285,174 +435,408 @@ export default function ChatPage() {
     }
   }
 
+  const lastAssistantId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index].role === "assistant") return messages[index].id;
+    }
+    return null;
+  }, [messages]);
+
+  function regenerate(assistantId: string) {
+    if (streaming) return;
+    const assistantIndex = messages.findIndex((item) => item.id === assistantId);
+    if (assistantIndex < 0) return;
+    let query = "";
+    for (let index = assistantIndex - 1; index >= 0; index -= 1) {
+      if (messages[index].role === "user") {
+        query = messages[index].content;
+        break;
+      }
+    }
+    if (query) void send("", { regenerateId: assistantId, query });
+  }
+
+  const enabledProfiles = chatProfiles.filter((item) => item.enabled);
   const empty = messages.length === 0;
+  const hasMoreHistory = sessions.length >= historyLimit;
 
-  return (
+  const historyPanel = (
     <div className="flex h-full min-h-0 flex-col">
-      {/* 顶部：模式切换与快捷操作 */}
-      <header className="shrink-0 border-b border-line bg-bg/80 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-[860px] flex-wrap items-center justify-between gap-3 px-5 py-3">
-          <div className="min-w-0">
-            <h1 className="font-serif text-[17px] font-semibold text-ink">问知识库</h1>
-            <div className="label-mono mt-0.5">RAG · 只依据知识库资料作答</div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* 问答风格切换：默认归纳引用，可切严格逐字 */}
-            <div
-              className="flex items-center rounded-[10px] border border-line bg-surface p-0.5"
-              role="group"
-              aria-label="问答风格"
-            >
-              {ANSWER_MODES.map((item) => {
-                const active = answerMode === item.value;
-                return (
-                  <button
-                    key={item.value}
-                    type="button"
-                    title={item.title}
-                    aria-pressed={active}
-                    disabled={streaming || historyLoading}
-                    onClick={() => setAnswerMode(item.value)}
-                    className={cn(
-                      "rounded-[8px] px-2.5 py-1.5 text-[12px] transition-colors duration-150 disabled:cursor-not-allowed",
-                      active ? "bg-ink text-bg" : "text-ink2 hover:text-ink",
-                    )}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="w-[150px]">
-              <Select
-                value={sourceFilter}
-                onChange={(event) => setSourceFilter(event.target.value)}
-                disabled={streaming || historyLoading}
-                aria-label="限定数据源"
-              >
-                <option value="">全部数据源</option>
-                {sources.map((source) => (
-                  <option key={source.id} value={source.id}>
-                    {source.name}
-                  </option>
-                ))}
-              </Select>
-            </div>
-            <Button variant="outline" size="sm" disabled={streaming || historyLoading} onClick={() => setHistoryOpen(true)}>
-              <IconHistory size={15} />
-              历史
-            </Button>
-            <Button variant="ghost" size="sm" onClick={startNewChat}>
-              <IconPlus size={15} />
-              新对话
-            </Button>
-          </div>
+      <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
+        <div>
+          <div className="text-[13.5px] font-semibold text-ink">对话历史</div>
+          <div className="text-[11.5px] text-ink3">共 {sessions.length} 条{hasMoreHistory ? "+" : ""}</div>
         </div>
-      </header>
-
-      {/* 消息流 */}
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6 px-5 py-8">
-          {empty ? (
-            <div className="pt-8">
-              <div className="text-center">
-                <div className="label-mono">ASK THE KNOWLEDGE BASE</div>
-                <h2 className="mt-3 font-serif text-[30px] font-semibold leading-tight text-ink">
-                  想了解什么？
-                </h2>
-                <p className="mx-auto mt-3 max-w-[440px] text-[13px] leading-relaxed text-ink2">
-                  检索已入库的文档、报告与源码。点击回答中的引用编号，可以核对原文和出处。
-                </p>
-              </div>
-
-              {questions.length > 0 && <div className="mx-auto mt-9 grid w-full max-w-[700px] grid-cols-1 gap-3 sm:grid-cols-2">
-                {questions.map((example) => (
-                  <button
-                    key={example}
-                    type="button"
-                    onClick={() => useExample(example)}
-                    className="rounded-[12px] border border-line bg-surface px-4 py-3 text-center text-[12.5px] leading-relaxed text-ink2 transition-colors duration-150 hover:border-line2 hover:text-ink"
-                  >
-                    {example}
-                  </button>
-                ))}
-              </div>}
-
-              <p className={cn("mt-8 text-center text-[11.5px] text-ink3")}>
-                可以接着问“引用 [1] 的原文是什么？”，也可以在上方切换数据源与问答风格。
-              </p>
-            </div>
-          ) : (
-            messages.map((message) => (
-              <MessageBubble key={message.id} message={message} onCitation={setPreview} />
-            ))
-          )}
-
-          {historyLoading ? (
-            <div className="flex items-center justify-center gap-2 py-4">
-              <Spinner size={14} />
-              <span className="label-mono">正在载入历史会话</span>
-            </div>
-          ) : null}
-
-          {loadError ? <Alert tone="danger">{loadError}</Alert> : null}
+        <Button size="sm" onClick={startNewChat} className="h-8 px-2.5 text-[12px]">
+          <IconPlus size={14} />
+          新建对话
+        </Button>
+      </div>
+      <div className="px-3 pb-2">
+        <div className="relative">
+          <IconSearch size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink3" />
+          <input
+            value={historySearch}
+            onChange={(event) => {
+              setHistorySearch(event.target.value);
+              setHistoryLimit(HISTORY_PAGE);
+            }}
+            placeholder="搜索历史会话关键词"
+            aria-label="搜索历史会话"
+            className="h-8.5 w-full rounded-[8px] border border-line bg-surface py-1.5 pl-8 pr-2.5 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink3 focus:border-accent"
+          />
         </div>
       </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        {historyListLoading && sessions.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 py-6 text-[12px] text-ink3">
+            <Spinner size={13} /> 正在读取…
+          </div>
+        ) : null}
+        {!historyListLoading && sessions.length === 0 ? (
+          <div className="px-2 py-8 text-center text-[12.5px] text-ink3">
+            {historySearch ? "没有匹配的历史会话" : "还没有历史对话"}
+          </div>
+        ) : null}
+        <div className="flex flex-col gap-0.5">
+          {sessions.map((session) => {
+            const active = session.id === sessionId;
+            const editing = editingId === session.id;
+            return (
+              <div
+                key={session.id}
+                className={cn(
+                  "group relative flex items-center gap-1 rounded-[8px] border px-2 py-1.5 transition-colors duration-150",
+                  active
+                    ? "border-line bg-surface2 text-ink"
+                    : "border-transparent text-ink2 hover:bg-surface2/70 hover:text-ink",
+                )}
+              >
+                {active ? <span className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-accent" /> : null}
+                {editing ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-1">
+                    <input
+                      autoFocus
+                      value={editingTitle}
+                      onChange={(event) => setEditingTitle(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void saveRename(session.id);
+                        if (event.key === "Escape") setEditingId(null);
+                      }}
+                      className="h-7 min-w-0 flex-1 rounded-[6px] border border-accent bg-surface px-1.5 text-[12px] outline-none"
+                    />
+                    <button
+                      type="button"
+                      aria-label="保存标题"
+                      onClick={() => void saveRename(session.id)}
+                      className="rounded p-1 text-ok hover:bg-surface"
+                    >
+                      <IconCheck size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="取消重命名"
+                      onClick={() => setEditingId(null)}
+                      className="rounded p-1 text-ink3 hover:bg-surface"
+                    >
+                      <IconClose size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void loadSession(session)}
+                      className="min-w-0 flex-1 truncate py-0.5 text-left text-[12.5px]"
+                      title={session.title}
+                    >
+                      {session.title}
+                    </button>
+                    <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                      <button
+                        type="button"
+                        aria-label="重命名会话"
+                        title="重命名"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setEditingId(session.id);
+                          setEditingTitle(session.title);
+                        }}
+                        className="rounded p-1 text-ink3 transition-colors hover:bg-surface hover:text-ink"
+                      >
+                        <IconEdit size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="删除会话"
+                        title="删除"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void removeSession(session.id);
+                        }}
+                        className="rounded p-1 text-ink3 transition-colors hover:bg-danger-soft hover:text-danger"
+                      >
+                        <IconTrash size={12} />
+                      </button>
+                    </span>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {hasMoreHistory ? (
+          <button
+            type="button"
+            onClick={() => setHistoryLimit((value) => value + HISTORY_PAGE)}
+            disabled={historyListLoading}
+            className="mt-1.5 w-full rounded-[8px] border border-line bg-surface px-2 py-1.5 text-[12px] text-ink2 transition-colors hover:border-line2 hover:bg-surface2 disabled:opacity-50"
+          >
+            {historyListLoading ? "加载中…" : "加载更多历史"}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
 
-      {/* 底部固定输入框 */}
-      <div className="shrink-0 border-t border-line bg-bg/95 backdrop-blur">
-        <div className="mx-auto w-full max-w-[860px] px-5 pb-4 pt-3">
-          <form onSubmit={handleSubmit}>
-            <div className="flex items-end gap-2 rounded-[14px] border border-line bg-surface p-2 transition-colors duration-150 focus-within:border-line2">
-              <Textarea
-                ref={textareaRef}
-                rows={1}
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="问文档、问报告、问源码…（Enter 发送，Shift+Enter 换行）"
-                className="max-h-[160px] min-h-[40px] resize-none border-0 bg-transparent px-3 py-2 text-[13.5px] focus:border-0"
-                disabled={streaming || historyLoading}
-                maxLength={2000}
-              />
+  return (
+    <div className="flex h-full min-h-0 w-full">
+      {/* 2 级上下文侧栏：桌面常驻对话历史 */}
+      <aside className="hidden w-[272px] shrink-0 flex-col border-r border-line bg-surface/55 lg:flex">
+        {historyPanel}
+      </aside>
 
-              {streaming ? (
-                <Button
-                  variant="outline"
-                  size="md"
-                  onClick={() => abortRef.current?.abort()}
-                  className="mb-[1px] shrink-0"
-                >
-                  <IconStop size={14} />
-                  停止
-                </Button>
-              ) : (
-                <Button
-                  type="submit"
-                  size="md"
-                  disabled={historyLoading || !input.trim()}
-                  className="mb-[1px] shrink-0 px-4"
-                  aria-label="发送"
-                >
-                  <IconSend size={15} />
-                  发送
-                </Button>
-              )}
+      {/* 移动端历史抽屉 */}
+      {historyOpenMobile ? (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div className="modal-backdrop absolute inset-0 bg-[var(--overlay)]" onClick={() => setHistoryOpenMobile(false)} />
+          <aside className="modal-panel relative h-full w-[290px] max-w-[86vw] border-r border-line bg-surface shadow-xl">
+            {historyPanel}
+          </aside>
+        </div>
+      ) : null}
+
+      {/* 主对话区 */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="shrink-0 border-b border-line bg-bg/85 backdrop-blur">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 xl:px-6">
+            <div className="flex min-w-0 items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="px-2 lg:hidden"
+                onClick={() => setHistoryOpenMobile(true)}
+                aria-label="打开对话历史"
+              >
+                <IconSearch size={15} />
+              </Button>
+              <div className="min-w-0">
+                <h1 className="text-[17px] font-semibold leading-tight text-ink">对话</h1>
+                <div className="text-[11.5px] text-ink3">只依据知识库资料作答并标注原文引用</div>
+              </div>
             </div>
-          </form>
 
-          <div className="mt-2 flex items-center justify-between gap-3">
-            <span className="label-mono truncate">
-              {streaming ? statusText || "正在组织回答…" : "ENTER 发送 · SHIFT+ENTER 换行"}
-            </span>
-            <span className="label-mono shrink-0">{sessionId ? "会话已保存" : "新会话"}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {/* 对话模型选择 */}
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11.5px] text-ink3">对话模型</span>
+                <Select
+                  value={chatProfileId}
+                  onChange={(event) => setChatProfileId(event.target.value)}
+                  disabled={streaming || historyLoading || enabledProfiles.length === 0}
+                  aria-label="选择对话模型"
+                  className="h-8 w-[180px] rounded-[8px] text-[12px]"
+                >
+                  {enabledProfiles.length === 0 ? <option value="">默认模型</option> : null}
+                  {enabledProfiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.name} · {profile.model}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <span
+                className="hidden max-w-[210px] truncate rounded-full border border-line bg-surface2 px-2.5 py-1 text-[11.5px] text-ink3 md:inline-block"
+                title={`当前本地向量模型：${embeddingLabel}`}
+              >
+                检索 · {embeddingLabel}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-line/60 px-4 py-2 xl:px-6">
+            <div
+              title="基于召回资料做总结、归纳与对比"
+              className={cn((streaming || historyLoading) && "pointer-events-none opacity-60")}
+            >
+              <Segmented
+                value={answerMode}
+                options={ANSWER_MODES}
+                onChange={setAnswerMode}
+                size="sm"
+              />
+            </div>
+            <Select
+              value={sourceFilter}
+              onChange={(event) => setSourceFilter(event.target.value)}
+              disabled={streaming || historyLoading}
+              aria-label="限定数据源"
+              className="h-8 w-[150px] rounded-[8px] text-[12px]"
+            >
+              <option value="">全部数据源</option>
+              {sources.map((source) => (
+                <option key={source.id} value={source.id}>
+                  {sourceDisplayName(source.name, source.kind)}
+                </option>
+              ))}
+            </Select>
+            <Select
+              value={projectFilter}
+              onChange={(event) => chooseProject(event.target.value)}
+              disabled={streaming || historyLoading}
+              aria-label="限定集合"
+              className="h-8 w-[170px] rounded-[8px] text-[12px]"
+            >
+              <option value="">全部集合</option>
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+            </Select>
+            {projectFilter ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent-soft px-2 py-1 text-[11.5px] font-medium text-accent">
+                已锁定：{projectName || "当前集合"}
+                <button
+                  type="button"
+                  onClick={() => chooseProject("")}
+                  disabled={streaming || historyLoading}
+                  aria-label="清除集合锁定"
+                  className="rounded-full p-0.5 hover:bg-accent/15"
+                >
+                  <IconClose size={12} />
+                </button>
+              </span>
+            ) : null}
+            {activeProfile ? (
+              <span className="ml-auto hidden text-[11.5px] text-ink3 sm:inline">
+                {providerLabel(activeProfile.provider)} · 温度 {activeProfile.temperature}
+              </span>
+            ) : null}
+          </div>
+        </header>
+
+        {/* 消息流 */}
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-5 px-4 py-6 xl:px-6">
+            {empty ? (
+              <div className="pt-8">
+                <div className="text-center">
+                  <div className="text-[12px] font-medium text-ink3">知识库问答</div>
+                  <h2 className="mt-2 text-[26px] font-semibold leading-tight tracking-tight text-ink">
+                    想了解什么？
+                  </h2>
+                  <p className="mx-auto mt-2 max-w-[480px] text-[13px] leading-relaxed text-ink2">
+                    检索已入库的文档、报告与源码。点击回答中的引用编号，可以核对原文和出处。
+                  </p>
+                </div>
+
+                <div className="mx-auto mt-7 grid w-full max-w-[760px] grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {EXAMPLES.map((example) => (
+                    <button
+                      key={example}
+                      type="button"
+                      onClick={() => useExample(example)}
+                      className="rounded-[11px] border border-line bg-surface px-4 py-3 text-left text-[13px] leading-relaxed text-ink2 transition-all duration-150 hover:-translate-y-px hover:border-line2 hover:text-ink hover:shadow-sm"
+                    >
+                      {example}
+                    </button>
+                  ))}
+                </div>
+
+                <p className="mt-6 text-center text-[12px] text-ink3">
+                  可以接着问“引用 [1] 的原文是什么？”，也可以在顶部切换数据源、集合、对话模型与问答风格。
+                </p>
+              </div>
+            ) : (
+              messages.map((message) => (
+                <MessageBubble
+                  key={message.id}
+                  message={message}
+                  onCitation={setPreview}
+                  onRegenerate={
+                    message.id === lastAssistantId && !streaming && !message.pending
+                      ? () => regenerate(message.id)
+                      : undefined
+                  }
+                />
+              ))
+            )}
+
+            {historyLoading ? (
+              <div className="flex items-center justify-center gap-2 py-4">
+                <Spinner size={14} />
+                <span className="text-[12px] text-ink3">正在载入历史对话</span>
+              </div>
+            ) : null}
+
+            {loadError ? <Alert tone="danger">{loadError}</Alert> : null}
+          </div>
+        </div>
+
+        {/* 底部输入框 */}
+        <div className="shrink-0 border-t border-line bg-bg/95 backdrop-blur">
+          <div className="mx-auto w-full max-w-[1080px] px-4 pb-3 pt-2.5 xl:px-6">
+            <form onSubmit={handleSubmit}>
+              <div className="flex items-end gap-2 rounded-[14px] border border-line bg-surface p-2 transition-colors duration-150 focus-within:border-line2">
+                <Textarea
+                  ref={textareaRef}
+                  rows={1}
+                  value={input}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="问文档、问报告、问源码…（Enter 发送，Shift+Enter 换行）"
+                  className="max-h-[160px] min-h-[40px] resize-none border-0 bg-transparent px-3 py-2 text-[13.5px] focus:border-0"
+                  disabled={streaming || historyLoading}
+                  maxLength={2000}
+                />
+
+                {streaming ? (
+                  <Button
+                    variant="outline"
+                    size="md"
+                    onClick={() => abortRef.current?.abort()}
+                    className="mb-[1px] shrink-0"
+                  >
+                    <IconStop size={14} />
+                    停止
+                  </Button>
+                ) : (
+                  <Button
+                    type="submit"
+                    size="md"
+                    disabled={historyLoading || !input.trim()}
+                    className="mb-[1px] shrink-0 px-4"
+                    aria-label="发送"
+                  >
+                    <IconSend size={15} />
+                    发送
+                  </Button>
+                )}
+              </div>
+            </form>
+
+            <div className="mt-1.5 flex items-center justify-between gap-3 text-[11.5px] text-ink3">
+              <span className="truncate">
+                {streaming ? statusText || "正在组织回答…" : "Enter 发送 · Shift+Enter 换行"}
+              </span>
+              <span className="shrink-0">{sessionId ? "会话已保存" : "新会话"}</span>
+            </div>
           </div>
         </div>
       </div>
 
       <CitationPreview chunkId={preview?.chunk_id ?? null} excerpt={preview?.snippet} onClose={() => setPreview(null)} />
-      <HistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} onPick={loadSession} />
     </div>
   );
 }

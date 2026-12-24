@@ -206,6 +206,7 @@ class OpenAICompatibleClient:
         temperature: float = 0.2,
         max_tokens: int = 2048,
         provider_name: str = "openai-compatible",
+        reasoning_effort: str = "",
     ) -> None:
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
@@ -215,6 +216,7 @@ class OpenAICompatibleClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.provider_name = provider_name
+        self.reasoning_effort = reasoning_effort or ""
 
     def _headers(self) -> dict[str, str]:
         """构造请求头；未配置 Key 时仍允许本地服务（如 Ollama）调用。"""
@@ -313,9 +315,10 @@ class OpenAICompatibleClient:
             "max_tokens": self.max_tokens,
         }
         url = self._url("chat/completions")
-        if settings.ai_chat_reasoning_effort and self.base_url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}:
+        effort = self.reasoning_effort or settings.ai_chat_reasoning_effort
+        if effort and self.base_url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}:
             payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = settings.ai_chat_reasoning_effort
+            payload["reasoning_effort"] = effort
         queue: asyncio.Queue[Any] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
@@ -475,9 +478,16 @@ class AIService:
 
     async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
         """流式对话；仅在尚未产出任何内容时失败才退回 mock，避免拼接出重复回答。"""
+        async for chunk in self.chat_with(self._chat_client, messages):
+            yield chunk
+
+    async def chat_with(
+        self, client: AIClient, messages: Sequence[dict[str, str]]
+    ) -> AsyncIterator[str]:
+        """使用指定对话客户端流式生成；未产出内容前失败可按配置降级到 mock。"""
         emitted = False
         try:
-            async for chunk in self._chat_client.chat(messages):
+            async for chunk in client.chat(messages):
                 emitted = True
                 yield chunk
         except Exception as exc:
@@ -526,6 +536,7 @@ def _build_client(
     dim: int = 1024,
     temperature: float = 0.2,
     max_tokens: int = 2048,
+    reasoning_effort: str = "",
 ) -> AIClient:
     """按供应商名构造单个能力的客户端。"""
     name = (provider or "mock").strip()
@@ -546,6 +557,7 @@ def _build_client(
             temperature=temperature,
             max_tokens=max_tokens,
             provider_name=name,
+            reasoning_effort=reasoning_effort,
         )
     raise RuntimeError(
         f"未注册的 AI 供应商：{name}（{purpose}）。当前可用：mock / openai-compatible / ollama / dashscope（重排）"
@@ -576,6 +588,7 @@ def build_ai_service() -> AIService:
         timeout=settings.ai_chat_timeout,
         temperature=settings.ai_chat_temperature,
         max_tokens=settings.ai_chat_max_tokens,
+        reasoning_effort=settings.ai_chat_reasoning_effort,
     )
     rerank_client = _build_client(
         purpose="rerank",

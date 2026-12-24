@@ -12,6 +12,8 @@
 import { clearSession, getCachedUser, getToken } from "./session";
 import type {
   ApproveResult,
+  ChatProfileInfo,
+  ChatProfilePayload,
   ChatSessionSummary,
   ChunkPreview,
   Citation,
@@ -129,6 +131,34 @@ export function fetchMe(): Promise<User> {
   return request<User>("/api/auth/me");
 }
 
+/** 当前用户自助修改显示名或密码。 */
+export function updateMe(payload: {
+  display_name?: string;
+  old_password?: string;
+  new_password?: string;
+}): Promise<User> {
+  return sendJson<User>("/api/auth/me", "PATCH", payload);
+}
+
+/** 带总数响应头的分页请求（X-Total-Count）。 */
+async function requestWithTotal<T>(path: string, init: RequestInit = {}): Promise<{ items: T[]; total: number }> {
+  const headers = new Headers(init.headers);
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  if (response.status === 401) {
+    if (getToken() === token) clearSession();
+    throw new ApiError("登录已失效，请重新登录", 401);
+  }
+  if (!response.ok) throw new ApiError(await readError(response), response.status);
+  const items = (await response.json()) as T[];
+  const header = Number(response.headers.get("X-Total-Count"));
+  return { items, total: Number.isFinite(header) && header > 0 ? header : items.length };
+}
+
 /* ------------------------------ 问答 ------------------------------ */
 
 /** 发起问答时的检索过滤条件。 */
@@ -150,15 +180,19 @@ export interface ChatStreamRequest {
   filters?: ChatFilters | null;
   /** 为空时使用后端默认 CHAT_DEFAULT_ANSWER_MODE（默认 grounded） */
   answer_mode?: AnswerMode | null;
+  /** 本次问答使用的对话模型档案；为空使用默认档案（不影响向量模型） */
+  chat_profile_id?: string | null;
 }
 
 /** 问答完成时的元数据，旧版服务无检索改写。 */
-interface ChatDone {
+export interface ChatDone {
   message_id: string;
   session_id: string;
   latency_ms: number;
   rewritten_query?: string;
   answer_mode?: AnswerMode;
+  chat_model?: string;
+  chat_profile_id?: string;
   /** 指定历史引用时跳过召回和重排，只返回前置处理耗时。 */
   retrieval?: {
     keyword?: number;
@@ -288,9 +322,28 @@ export async function streamChat(
   }
 }
 
-/** 历史会话列表。 */
-export function listChatSessions(): Promise<ChatSessionSummary[]> {
-  return request<ChatSessionSummary[]>("/api/chat/sessions");
+/** 历史会话列表：支持关键词搜索与分页加载。 */
+export function listChatSessions(params: {
+  q?: string;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<ChatSessionSummary[]> {
+  const search = new URLSearchParams();
+  if (params.q?.trim()) search.set("q", params.q.trim());
+  if (params.limit) search.set("limit", String(params.limit));
+  if (params.offset) search.set("offset", String(params.offset));
+  const suffix = search.toString() ? `?${search.toString()}` : "";
+  return request<ChatSessionSummary[]>(`/api/chat/sessions${suffix}`);
+}
+
+/** 重命名自己的会话。 */
+export function renameChatSession(sessionId: string, title: string): Promise<ChatSessionSummary> {
+  return sendJson<ChatSessionSummary>(`/api/chat/sessions/${sessionId}`, "PATCH", { title });
+}
+
+/** 删除自己的会话。 */
+export function deleteChatSession(sessionId: string): Promise<void> {
+  return request<void>(`/api/chat/sessions/${sessionId}`, { method: "DELETE" });
 }
 
 /** 某个会话的历史消息。 */
@@ -321,6 +374,18 @@ export interface ProjectQuery {
   status?: string;
   track?: string;
   limit?: number;
+}
+
+/** 管理员新建空集合。 */
+export function createProject(payload: {
+  name: string;
+  summary?: string | null;
+  year?: number | null;
+  competition?: string | null;
+  track?: string | null;
+  tags?: string[];
+}): Promise<ProjectCard> {
+  return sendJson<ProjectCard>("/api/projects", "POST", payload);
 }
 
 /** 查询知识集合列表。 */
@@ -378,6 +443,20 @@ export function reindexProject(projectId: string): Promise<ReindexResult> {
 /** 审核单列表。status 传 all 查全部。 */
 export function listReviews(reviewStatus = "pending"): Promise<ReviewSummary[]> {
   return request<ReviewSummary[]>(`/api/reviews?status=${encodeURIComponent(reviewStatus)}`);
+}
+
+/** 审核单分页列表：返回当前页与总数（X-Total-Count）。 */
+export function listReviewsPage(
+  reviewStatus = "pending",
+  offset = 0,
+  limit = 20,
+): Promise<{ items: ReviewSummary[]; total: number }> {
+  const params = new URLSearchParams({
+    status: reviewStatus,
+    offset: String(offset),
+    limit: String(limit),
+  });
+  return requestWithTotal<ReviewSummary>(`/api/reviews?${params.toString()}`);
 }
 
 /** 审核单详情。 */
@@ -512,6 +591,49 @@ export function switchEmbeddingProfile(profileId: string): Promise<EmbeddingSwit
   );
 }
 
+/* ------------------------------ 对话模型档案 ------------------------------ */
+
+/** 列出可用对话模型档案（登录可读，脱敏）。 */
+export function listChatProfiles(): Promise<ChatProfileInfo[]> {
+  return request<ChatProfileInfo[]>("/api/system/chat-profiles");
+}
+
+/** 新建对话模型档案（管理员）。 */
+export function createChatProfile(
+  payload: ChatProfilePayload,
+): Promise<ChatProfileInfo & { message: string }> {
+  return sendJson<ChatProfileInfo & { message: string }>(
+    "/api/system/chat-profiles",
+    "POST",
+    payload,
+  );
+}
+
+/** 修改对话模型档案（管理员）。api_key 留空表示不修改。 */
+export function updateChatProfile(
+  profileId: string,
+  payload: ChatProfilePayload,
+): Promise<ChatProfileInfo & { message: string }> {
+  return sendJson<ChatProfileInfo & { message: string }>(
+    `/api/system/chat-profiles/${profileId}`,
+    "PATCH",
+    payload,
+  );
+}
+
+/** 删除非默认对话模型档案（管理员）。 */
+export function deleteChatProfile(profileId: string): Promise<{ status: string; message: string }> {
+  return sendJson(`/api/system/chat-profiles/${profileId}`, "DELETE");
+}
+
+/** 将指定对话模型档案设为默认（管理员）。 */
+export function setDefaultChatProfile(profileId: string): Promise<ChatProfileInfo & { message: string }> {
+  return sendJson<ChatProfileInfo & { message: string }>(
+    `/api/system/chat-profiles/${profileId}/default`,
+    "POST",
+  );
+}
+
 /* ------------------------------ 系统状态与工具 ------------------------------ */
 
 /** 当前模型、向量库与任务队列概况。 */
@@ -529,9 +651,9 @@ export function listTools(): Promise<ToolInfo[]> {
   return request<ToolInfo[]>("/api/tools");
 }
 
-/* ------------------------------ 网页投递 ------------------------------ */
+/* ------------------------------ 上传文档 ------------------------------ */
 
-/** 投递结果：默认直通入库已自动批准入队，开启人工审核时保留待审建议单。 */
+/** 上传结果：默认直通入库已自动批准入队，开启人工审核时保留待审建议单。 */
 export interface UploadResult {
   batch_id: string;
   review_id: string;
@@ -541,14 +663,14 @@ export interface UploadResult {
   message: string;
 }
 
-/** 网页投递的可选集合归属：加入已有集合，或新建/复用指定名称的集合。 */
+/** 上传文档的可选集合归属：加入已有集合，或新建/复用指定名称的集合。 */
 export interface UploadTarget {
   project_id?: string | null;
   project_name?: string;
 }
 
 /**
- * 网页投递资料。
+ * 上传文档。
  *
  * 用 multipart 一次上传多个文件（可混入 zip），后端自动解包、去重并入队索引
  * （数据源开启人工审核时改为生成待审建议单）。

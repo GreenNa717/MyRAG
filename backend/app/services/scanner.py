@@ -59,7 +59,7 @@ class ScannedFile:
     sha256: str
     file_size: int
     mtime: datetime | None
-    origin_archive: str | None  # 解压来源包，直接投递时为 None
+    origin_archive: str | None  # 解压来源包，直接上传时为 None
     preview: str                # 供生成建议单与摘要用的正文前若干字符
     metrics: dict = field(default_factory=dict)  # 行数、字符数等度量
     locator: dict = field(default_factory=dict)  # 数据源内定位：路径/key/主键
@@ -272,7 +272,7 @@ def scan_directory(root: Path, group_dir: Path, *, knowledge_only: bool = False)
             continue
 
         if ext in {".rar", ".7z"}:
-            issues.append(ScanIssue(rel, "暂不支持 rar/7z，请解压为 zip 或目录后再投递"))
+            issues.append(ScanIssue(rel, "暂不支持 rar/7z，请解压为 zip 或目录后再上传"))
             continue
 
         if should_skip_file(path, stat.st_size):

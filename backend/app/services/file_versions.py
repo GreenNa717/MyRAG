@@ -13,7 +13,7 @@ from app.models.entities import FileAsset
 
 
 def upload_path(path: str) -> str:
-    """只去掉投递入口生成的两段随机标识，保留压缩包名称和全部内部路径。"""
+    """只去掉上传入口生成的两段随机标识，保留压缩包名称和全部内部路径。"""
     return re.sub(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/[0-9a-f]{8}_", "", path.replace("\\", "/"))
 
 

@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass, replace
 
 from app.core.ai_client import ai_client
+from app.core.config import settings
 from app.core.lexical import coverage, match_word, normalize, terms
 from app.services.classify import redact_knowledge
 from app.services.chat_context import Question
@@ -46,8 +47,22 @@ _GROUNDED_CITATION = re.compile(r"(?<![a-zA-Z0-9_\)])\[(\d{1,4})\]")
 # 句子切分：句末标点后允许紧跟空白与角标（如「结论。 [1]」），角标归属当前句
 _SENTENCE = re.compile(r"[^。！？；!?;]+(?:[。！？；!?;]+(?:\s*(?:\[\d{1,4}\]\s*)*)?|$)")
 _HEADING = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
-_NUMBER = re.compile(r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:%|ms|s(?![a-z])|毫秒|秒|分钟|元|张|个百分点|次|倍))?")
+_NUMBER = re.compile(
+    r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?(?:\s*(?:%|ms|s(?![a-z])|毫秒|秒|分钟|元|张|个百分点|次|倍"
+    r"|kb|mb|gb|tb|kib|mib|gib|tib|bytes?|b(?![a-z])))?"
+)
 _CHANGE = re.compile(rf"(?:从|由)\s*({_NUMBER.pattern})\s*(?:[\u3400-\u9fff]{{0,4}}[到至为])\s*({_NUMBER.pattern})")
+_CJK = re.compile(r"[\u3400-\u9fff]")
+_EN_CHANGE = re.compile(
+    rf"(?:from|between)\s+({_NUMBER.pattern})\s+(?:\w+\s+){{0,2}}?(?:to|and)\s+({_NUMBER.pattern})"
+)
+_EN_DIRECTIONS = (
+    re.compile(r"\b(?:increas\w*|grow\w*|ris(?:e|es|ing|en)|rais\w*|higher|more|expand\w*|boost\w*|up)\b"),
+    re.compile(r"\b(?:decreas\w*|reduc\w*|lower\w*|drop\w*|fall\w*|fell|shrink\w*|less|down|below|under|minimi[sz]\w*|cut)\b"),
+)
+_CROSS_NEGATION = re.compile(
+    r"\b(?:not|no|never|without|cannot|can't|unable|disabled?|forbids?|forbidden|prevent\w*)\b"
+)
 _OPERATION_COST = re.compile(r"(?:单次|每次|单步|每步)([^，,。；;]{0,24}?)的?(?:时间|空间)?复杂度")
 _DIRECTIONS = (
     re.compile(r"增[加长]|升[高至到]|提升|提高|上升|增长|变大"),
@@ -127,7 +142,9 @@ def _previous_topic(question: Question) -> str:
 
 def _display_excerpt(excerpt: str) -> str:
     """只在发送给模型和比对回答时合并版式换行，角标和原文预览保留原始字符串。"""
-    return re.sub(r"[ \t]*\r?\n[ \t]*", "", excerpt)
+    # 英文 PDF 自动折行处需要保留空格，避免 "default\nis" 被粘成一个词。
+    text = re.sub(r"(?<=[A-Za-z])\r?\n(?=[A-Za-z(])", " ", excerpt)
+    return re.sub(r"[ \t]*\r?\n[ \t]*", "", text)
 
 
 def _passages(hit: RetrievalHit) -> list[str]:
@@ -150,7 +167,15 @@ def _passages(hit: RetrievalHit) -> list[str]:
         merged: list[str] = []
         previous = ""
         for line in lines:
-            if len(previous.strip()) >= 15 and _SOFT_BREAK.search(previous.rstrip("\r\n")[-2:] + "\n" + line[:3]) and not re.match(r"\s*[一二三四五六七八九十]+、", line):
+            prev_clean = previous.rstrip()
+            cjk_wrap = _SOFT_BREAK.search(prev_clean[-2:] + "\n" + line[:3])
+            # 英文 PDF 的软换行同样不能把“默认值”和它的数值拆成两段。
+            latin_wrap = (
+                len(prev_clean) >= 25
+                and bool(re.search(r"[A-Za-z,;]$", prev_clean))
+                and bool(re.match(r"[a-z(]", line))
+            )
+            if len(prev_clean) >= 15 and (cjk_wrap or latin_wrap) and not re.match(r"\s*[一二三四五六七八九十]+、", line):
                 merged[-1] += line
             else:
                 merged.append(line)
@@ -234,7 +259,87 @@ def _matches_rate(query: str, rate: str, passage: str) -> bool:
     return False
 
 
-def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Evidence]:
+# 跨语言追问/提问时，中文细节词需要映射到英文资料里的常见表达再核对。
+_DETAIL_ALIASES: dict[str, tuple[str, ...]] = {
+    "默认值": ("default", "default value"),
+    "默认": ("default",),
+    "最大值": ("maximum", "max", "maximum value"),
+    "最小值": ("minimum", "min", "minimum value"),
+    "取值": ("value", "values"),
+    "值": ("value",),
+    "单位": ("unit", "units"),
+    "大小": ("size", "memory"),
+    "数量": ("number", "count", "amount"),
+    "长度": ("length",),
+    "格式": ("format",),
+    "位置": ("location", "path"),
+    "路径": ("path",),
+    "步骤": ("step", "steps"),
+    "示例": ("example", "examples"),
+    "原因": ("reason", "cause"),
+    "效果": ("effect",),
+    "性能": ("performance",),
+    "风险": ("risk",),
+    "限制": ("limit", "limitation"),
+    "要求": ("require", "requirement"),
+    "配置": ("configuration", "config"),
+    "命令": ("command",),
+}
+
+
+def _term_match(word: str, text: str) -> float:
+    best = match_word(word, text)
+    for alias in _DETAIL_ALIASES.get(word, ()):
+        best = max(best, match_word(alias, text))
+    return best
+
+
+def _fallback_excerpt(hit: RetrievalHit, words: tuple[str, ...]) -> str:
+    """字面过滤未命中时，从高分命中里选与问题最相关的原文段落；必须是 hit.body 子串。"""
+    best, best_score = "", -1.0
+    for passage in _passages(hit):
+        if not passage or passage not in hit.body:
+            continue
+        score = coverage(words, normalize(passage)) if words else 0.0
+        if score > best_score:
+            best, best_score = passage, score
+    if best:
+        return best[:600]
+    return hit.body[:600]
+
+
+def _grounded_fallback(
+    question: Question,
+    hits: list[RetrievalHit],
+    words: tuple[str, ...],
+    specific: tuple[str, ...],
+) -> list[Evidence]:
+    """grounded 模式：高分召回但字面规则过滤为空时保留命中分块，避免跨语言/泛问被误拒。"""
+    ranked = sorted(hits, key=lambda item: item.score, reverse=True)
+    if not ranked or ranked[0].score < 0.6:
+        return []
+    top_body = normalize(ranked[0].body)
+    cross_language = bool(_CJK.search(question.query)) and (
+        len(_CJK.findall(top_body)) / max(1, len(re.sub(r"\s+", "", top_body))) < 0.2
+    )
+    # 同语言提问仍要求主题名词都在最高分正文里出现；只有跨语言或泛问才放宽
+    if not cross_language and any(match_word(word, top_body) < 0.3 for word in specific):
+        return []
+    floor = max(0.6, ranked[0].score * 0.75)
+    results: list[Evidence] = []
+    for hit in ranked:
+        if hit.score < floor:
+            continue
+        excerpt = _fallback_excerpt(hit, words)
+        if not excerpt:
+            continue
+        results.append(Evidence(hit, excerpt, hit.score))
+        if len(results) >= 3:
+            break
+    return results
+
+
+def select_evidence(question: Question, hits: list[RetrievalHit], mode: str = "grounded") -> list[Evidence]:
     """先核对本轮的主题与所问细节，再选可供用户直接对照的原句。"""
     if question.pinned and (question.previous_excerpt or question.focus == "函数说明"):
         excerpt = _pinned_excerpt(question, question.pinned)
@@ -257,6 +362,15 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
     needs_value = _DETAIL.search(question.query) and "复杂度" not in question.focus
     rate = _RATE.search(question.query) if needs_value else None
     topic = _previous_topic(question)
+    # 跨语言追问时，把上一轮出现的英文参数名/标识符作为主题提示：
+    # 若它恰好是某个分块的小节标题，优先保留该分块，避免其他同名默认值混入。
+    subject_tokens: tuple[str, ...] = ()
+    if question.history and detail in _DETAIL_ALIASES:
+        previous_terms = set(terms(question.history[-1].question))
+        subject_tokens = tuple(
+            word for word in terms(question.rewritten)
+            if word.isascii() and len(word) >= 4 and word in previous_terms
+        )
     by_chunk: dict[str, Evidence] = {}
     for hit in (section for candidate in hits for section in _sections(candidate)):
         if series and series[0] not in hit.file_name and series[0] not in (hit.section_path or ""):
@@ -273,14 +387,14 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
         if topic and topic not in body and topic not in normalize(hit.section_path or ""):
             continue
         # 召回允许词组部分匹配，回答则需核对名词末尾的限定成分。“数据”不能证实“数据库”。
-        detail_match = match_word(detail, body)
+        detail_match = _term_match(detail, body)
         if detail in _GENERIC:
             if not detail_match and coverage(words, body) < 0.5:
                 continue
         elif detail_match < 1 and (len(detail) <= 3 or detail[-2:] not in body or detail_match < 0.4):
             continue
         context = normalize(hit.content)
-        if any(match_word(word, context) < 0.3 for word in specific):
+        if any(_term_match(word, context) < 0.3 for word in specific):
             continue
         best, best_score = "", 0.0
         for passage in _passages(hit):
@@ -297,9 +411,13 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
                 continue
             if rate and not _matches_rate(question.query, rate[0], normalized):
                 continue
-            if needs_value and detail not in _GENERIC and match_word(detail, normalized) < 1 and detail[-2:] not in normalized:
+            if needs_value and detail not in _GENERIC and _term_match(detail, normalized) < 1 and detail[-2:] not in normalized:
                 continue
-            score = 0.55 * match_word(detail, normalized) + 0.45 * coverage(words, passage)
+            score = 0.55 * _term_match(detail, normalized) + 0.45 * coverage(words, passage)
+            if subject_tokens and any(
+                re.search(rf"(?im)^{re.escape(token)}\s*(?:\(|$)", hit.body) for token in subject_tokens
+            ):
+                score += 0.5
             if hit.doc_type == "code" and detail.isascii() and re.search(
                 rf"(?:^|\s){re.escape(detail)}\s*\([^)]*\)\s*(?::|\{{|=>)", normalized,
             ):
@@ -326,9 +444,16 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
     results = sorted(by_chunk.values(), key=lambda item: (item.relevance, item.hit.doc_type != "code"), reverse=True)
     # 剔除仅部分重合的弱候选，避免本来已找到准确原句还并列展示无关段落。
     unique: dict[tuple[str, str], Evidence] = {}
-    for item in results:
-        if item.relevance >= results[0].relevance * 0.8:
-            unique.setdefault((item.hit.project_id, _display_excerpt(item.excerpt)), item)
+    if results:
+        for item in results:
+            if item.relevance >= results[0].relevance * 0.8:
+                unique.setdefault((item.hit.project_id, _display_excerpt(item.excerpt)), item)
+    # 问具体数值/指标/复杂度的句子若字面规则都找不到对应原句，不能靠兜底把近似段落当答案
+    asks_specific_value = bool(
+        needs_value or rate or "复杂度" in question.focus or is_range or wants_filename or wants_people
+    )
+    if not unique and mode == "grounded" and not asks_specific_value:
+        return _grounded_fallback(question, hits, words, specific)
     return list(unique.values())
 
 
@@ -490,35 +615,86 @@ def _grounded_supported(claim: str, refs: list[int], evidence: list[Evidence]) -
     if not sentence or sentence == "no_evidence":
         return False
     bodies = [normalize(evidence[ref - 1].hit.body) for ref in refs]
+    # 跨语言：被引用正文以非中文为主，而结论是中文归纳时，放宽中文词面重合，保留硬事实校验
+    cross_language = bool(_CJK.search(sentence)) and all(
+        len(_CJK.findall(body)) / max(1, len(re.sub(r"\s+", "", body))) < 0.2 for body in bodies
+    )
     claimed = _quantities(sentence)
     body_quantities = {quantity for body in bodies for quantity in _quantities(body)}
     for quantity in claimed:
         if not _quantity_matches(quantity, body_quantities):
             return False
-    for pattern in _DIRECTIONS:
-        if pattern.search(sentence) and not any(pattern.search(body) for body in bodies):
-            return False
+    for index, pattern in enumerate(_DIRECTIONS):
+        if pattern.search(sentence):
+            matched = any(
+                pattern.search(body)
+                or (cross_language and _EN_DIRECTIONS[index].search(body))
+                for body in bodies
+            )
+            if not matched:
+                return False
     # 「百分点」描述的是变化量，缺少方向词时不能当作水平值断言
     if "百分点" in sentence and not any(pattern.search(sentence) for pattern in _DIRECTIONS):
         return False
     for change in _CHANGE.finditer(sentence):
-        pair = (_normalize_quantity(change.group(1)), _normalize_quantity(change.group(2)))
-        pairs = {
-            (_normalize_quantity(match.group(1)), _normalize_quantity(match.group(2)))
-            for body in bodies
-            for match in _CHANGE.finditer(body)
-        }
+        if cross_language:
+            pair = (_bare_number(_normalize_quantity(change.group(1))), _bare_number(_normalize_quantity(change.group(2))))
+        else:
+            pair = (_normalize_quantity(change.group(1)), _normalize_quantity(change.group(2)))
+        pairs = set()
+        for body in bodies:
+            if cross_language:
+                pairs |= {
+                    (_bare_number(match.group(1)), _bare_number(match.group(2)))
+                    for match in _EN_CHANGE.finditer(body)
+                }
+            pairs |= {
+                (_normalize_quantity(match.group(1)), _normalize_quantity(match.group(2)))
+                for match in _CHANGE.finditer(body)
+            }
         if pair not in pairs:
             return False
     if any(marker in sentence for marker in _NEGATION_MARKERS):
-        if not any(marker in body for body in bodies for marker in _NEGATION_MARKERS):
+        if cross_language:
+            matched = any(_CROSS_NEGATION.search(body) for body in bodies)
+        else:
+            matched = any(marker in body for body in bodies for marker in _NEGATION_MARKERS)
+        if not matched:
             return False
     words = terms(_NUMBER.sub(" ", sentence))
     if not words:
         return False
     if len(claimed) == 1 and len(body_quantities) > 1:
-        if not _grounded_change_value_supported(sentence, words, claimed[0], bodies):
+        if cross_language:
+            initial = bool(re.search(r"原先|原来|最初|此前|优化前|调整前", sentence))
+            valid = False
+            for body in bodies:
+                for clause in re.split(r"[,;。\n]", body):
+                    if not _quantity_matches(claimed[0], _quantities(clause)):
+                        continue
+                    change = _EN_CHANGE.search(clause) or _CHANGE.search(clause)
+                    if change:
+                        expected = change.group(1) if initial else change.group(2)
+                        if _quantity_matches(claimed[0], _quantities(expected)):
+                            valid = True
+                            break
+                    else:
+                        valid = True
+                        break
+                if valid:
+                    break
+            if not valid:
+                return False
+        elif not _grounded_change_value_supported(sentence, words, claimed[0], bodies):
             return False
+    if cross_language:
+        body_text = "\n".join(bodies)
+        for word in words:
+            if not word.isascii() or word in _EN_FILLER:
+                continue
+            if match_word(word, body_text) <= 0:
+                return False
+        return True
     # 主题词允许来自正文，也允许来自集合名 / 文件路径 / 章节等引用元信息
     support = "\n".join(bodies)
     for ref in refs:
@@ -587,6 +763,8 @@ async def answer_lines(
     evidence: list[Evidence],
     citations: list[dict],
     mode: str = "grounded",
+    *,
+    chat_client=None,
 ) -> AsyncIterator[str]:
     """按行按句核对证据，角标可跨任意多个 delta。只给通过核对的引用分配连续编号。
 
@@ -634,7 +812,12 @@ async def answer_lines(
     check = check_grounded if mode == "grounded" else check_strict
     buffer = ""
     refused = False
-    async for delta in ai_client.chat(messages):
+    stream = (
+        ai_client.chat_with(chat_client, messages)
+        if chat_client is not None
+        else ai_client.chat(messages)
+    )
+    async for delta in stream:
         buffer += delta
         while "\n" in buffer:
             line, buffer = buffer.split("\n", 1)

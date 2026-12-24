@@ -67,13 +67,13 @@ CREATE TABLE IF NOT EXISTS project_members (
 
 -- -----------------------------------------------------------------------------
 -- 4. 投放批次表
---    审核的原子单位。一次网页投递或一次 NAS 目录扫描 = 一条批次，
+--    审核的原子单位。一次本地上传或一次目录扫描 = 一条批次，
 --    批次下挂若干文件，管理员对批次整体批准（可勾选子集）。
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS upload_batches (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     submitted_by    UUID REFERENCES users(id) ON DELETE SET NULL,
-    user_note       TEXT,                                  -- 提交人投递时的备注
+    user_note       TEXT,                                  -- 提交人上传时的备注
     source_type     VARCHAR(24) NOT NULL DEFAULT 'web_upload'
                     CONSTRAINT ck_batches_source_type
                     CHECK (source_type IN ('web_upload','nas_scan','local_scan','s3_scan','db_scan')),
@@ -251,7 +251,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, created_at);
 
 -- -----------------------------------------------------------------------------
--- 9. 数据源表（NAS 只是其中一种：本地目录 / 网页投递 / S3 / 外部数据库）
+-- 9. 数据源表（本地目录 / 本地上传 / S3 / 外部数据库）
 --    config 里的敏感字段（密码、密钥）由应用层加密后存储。
 --    visibility=public 时全员可读；restricted 时仅 ACL 中的用户与管理员可读。
 -- -----------------------------------------------------------------------------
@@ -423,6 +423,28 @@ CREATE TABLE IF NOT EXISTS embedding_profiles (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_embedding_profiles_active
     ON embedding_profiles (is_active) WHERE is_active = TRUE;
+
+-- -----------------------------------------------------------------------------
+-- 16. 对话模型档案
+--     仅管理问答生成模型（mock / OpenAI 兼容 / Ollama），不影响向量模型与已有向量。
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS chat_profiles (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name             VARCHAR(100) NOT NULL,
+    provider         VARCHAR(32)  NOT NULL DEFAULT 'mock',
+    base_url         VARCHAR(500) NOT NULL DEFAULT '',
+    api_key          TEXT         NOT NULL DEFAULT '',      -- 加密后的密钥
+    model            VARCHAR(160) NOT NULL DEFAULT '',
+    temperature      DOUBLE PRECISION NOT NULL DEFAULT 0.2,
+    max_tokens       INT          NOT NULL DEFAULT 2048,
+    reasoning_effort VARCHAR(16)  NOT NULL DEFAULT '',
+    is_default       BOOLEAN      NOT NULL DEFAULT FALSE,
+    enabled          BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_profiles_default
+    ON chat_profiles (is_default) WHERE is_default = TRUE;
 
 CREATE TABLE IF NOT EXISTS system_settings (
     key        VARCHAR(100) PRIMARY KEY,

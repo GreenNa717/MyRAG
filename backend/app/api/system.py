@@ -13,7 +13,14 @@ from app.api.deps import get_current_user, require_admin
 from app.core.ai_client import ai_client
 from app.core.config import settings
 from app.core.db import get_session
-from app.models.entities import DataSource, EmbeddingProfile, IndexJob, ScanJob, User
+from app.models.entities import ChatProfile, DataSource, EmbeddingProfile, IndexJob, ScanJob, User
+from app.services.chat_profiles import (
+    create_chat_profile,
+    delete_chat_profile,
+    list_chat_profiles,
+    set_default_chat_profile,
+    update_chat_profile,
+)
 from app.services.embedding_profiles import (
     coverage_stats,
     create_profile,
@@ -46,6 +53,35 @@ class EmbeddingProfileCreate(BaseModel):
     dim: int = Field(default=1024, ge=1, le=8192)
 
 
+class ChatProfileCreate(BaseModel):
+    """新建对话模型档案入参。"""
+
+    name: str = Field(default="", max_length=100)
+    provider: str = Field(default="openai-compatible", max_length=32)
+    base_url: str = Field(default="", max_length=500)
+    api_key: str = Field(default="", max_length=2000)
+    model: str = Field(default="", max_length=160)
+    temperature: float = Field(default=0.2, ge=0, le=2)
+    max_tokens: int = Field(default=2048, ge=1, le=32768)
+    reasoning_effort: str = Field(default="", max_length=16)
+    enabled: bool = True
+    is_default: bool = False
+
+
+class ChatProfileUpdate(BaseModel):
+    """修改对话模型档案：字段全部可选，api_key 留空不修改。"""
+
+    name: str | None = Field(default=None, max_length=100)
+    provider: str | None = Field(default=None, max_length=32)
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=2000)
+    model: str | None = Field(default=None, max_length=160)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=32768)
+    reasoning_effort: str | None = Field(default=None, max_length=16)
+    enabled: bool | None = None
+
+
 @router.get("/system/status")
 async def system_status(
     _: User = Depends(get_current_user),
@@ -69,12 +105,24 @@ async def system_status(
     ).scalar_one()
     profiles = await list_embedding_profiles(session)
     active_profile = next((item for item in profiles if item["is_active"]), None)
+    chat_profiles = await list_chat_profiles(session)
+    active_chat = next((item for item in chat_profiles if item["is_default"]), None)
+    ai_info = ai_client.describe()
+    if active_chat is not None:
+        ai_info["chat"] = {
+            "provider": active_chat["provider"],
+            "model": active_chat["model"],
+        }
     return {
-        "ai": ai_client.describe(),
+        "ai": ai_info,
         "vector": await vector_store.health(session),
         "embedding": {
             "active": active_profile,
             "profiles": profiles,
+        },
+        "chat_profiles": {
+            "active": active_chat,
+            "profiles": chat_profiles,
         },
         "index_jobs": {
             "pending": job_counts.get("pending", 0),
@@ -172,6 +220,103 @@ async def switch_embedding_profile(
         "queued_files": result["queued_files"],
         "message": result["message"],
     }
+
+
+@router.get("/system/chat-profiles")
+async def get_chat_profiles(
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[dict]:
+    """列出脱敏后的对话模型档案（登录用户可读，供对话页下拉选择）。"""
+    return await list_chat_profiles(session)
+
+
+@router.post("/system/chat-profiles")
+async def add_chat_profile(
+    body: ChatProfileCreate,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """新建对话模型档案（管理员）。"""
+    try:
+        profile = await create_chat_profile(
+            session,
+            name=body.name,
+            provider=body.provider,
+            base_url=body.base_url,
+            api_key=body.api_key,
+            model=body.model,
+            temperature=body.temperature,
+            max_tokens=body.max_tokens,
+            reasoning_effort=body.reasoning_effort,
+            enabled=body.enabled,
+            is_default=body.is_default,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    from app.services.chat_profiles import profile_public
+
+    return {**profile_public(profile), "message": "对话模型档案已创建"}
+
+
+@router.patch("/system/chat-profiles/{profile_id}")
+async def edit_chat_profile(
+    profile_id: uuid.UUID,
+    body: ChatProfileUpdate,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """修改对话模型档案（管理员）。"""
+    profile = await session.get(ChatProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "对话模型档案不存在")
+    try:
+        updated = await update_chat_profile(
+            session,
+            profile,
+            **body.model_dump(exclude_unset=True),
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    from app.services.chat_profiles import profile_public
+
+    return {**profile_public(updated), "message": "对话模型档案已更新"}
+
+
+@router.delete("/system/chat-profiles/{profile_id}")
+async def remove_chat_profile(
+    profile_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """删除非默认对话模型档案（管理员）。"""
+    profile = await session.get(ChatProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "对话模型档案不存在")
+    try:
+        await delete_chat_profile(session, profile)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    return {"status": "deleted", "message": "对话模型档案已删除"}
+
+
+@router.post("/system/chat-profiles/{profile_id}/default")
+async def make_default_chat_profile(
+    profile_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """将指定对话模型档案设为默认（管理员）。"""
+    profile = await session.get(ChatProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "对话模型档案不存在")
+    try:
+        updated = await set_default_chat_profile(session, profile)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    from app.services.chat_profiles import profile_public
+
+    return {**profile_public(updated), "message": "已设为默认对话模型"}
 
 
 @router.get("/system/index-jobs")

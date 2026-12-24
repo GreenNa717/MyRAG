@@ -141,7 +141,7 @@ function PreviewBody({ originalId, originalExcerpt, onClose }: {
 
           {data.related_files.length ? (
             <div className="flex flex-col gap-2 border-t border-line pt-3">
-              <span className="label-mono">{data.doc_type === "code" ? "反查报告" : "查看相关源码"}</span>
+              <span className="text-[12px] font-medium text-ink3">{data.doc_type === "code" ? "反查报告" : "查看相关源码"}</span>
               <RelatedLinks links={data.related_files} onOpen={setTarget} />
             </div>
           ) : null}

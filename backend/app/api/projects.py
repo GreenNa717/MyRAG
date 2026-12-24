@@ -48,8 +48,15 @@ class UpdateProjectRequest(BaseModel):
     status: str | None = Field(default=None, pattern="^(pending_review|draft|archived)$")
 
 
-def project_public(p: Project, file_count: int = 0) -> dict:
-    """集合卡片的对外结构。file_count 由调用方聚合后传入，避免 N+1 查询。"""
+def project_public(
+    p: Project,
+    file_count: int = 0,
+    *,
+    ready_count: int = 0,
+    processing_count: int = 0,
+    chunks_count: int = 0,
+) -> dict:
+    """集合卡片的对外结构；统计字段由调用方聚合后传入，避免 N+1 查询。"""
     return {
         "id": str(p.id),
         "name": p.name,
@@ -61,8 +68,12 @@ def project_public(p: Project, file_count: int = 0) -> dict:
         "status": p.status,
         "source": p.source,
         "file_count": file_count,
+        "ready_count": ready_count,
+        "processing_count": processing_count,
+        "chunks_count": chunks_count,
         "locked_at": p.locked_at.isoformat() if p.locked_at else None,
         "created_at": p.created_at.isoformat() if p.created_at else None,
+        "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
 
 
@@ -80,28 +91,37 @@ async def list_projects(
 ) -> list[dict]:
     """集合卡片列表，支持年份 / 专题 / 状态 / 关键词筛选。"""
     # 同一批次的集合可能有相同时间戳，用主键固定分页顺序。
-    stmt = select(Project).order_by(Project.year.desc().nullslast(), Project.created_at.desc(), Project.id)
     allowed = await allowed_source_ids(session, user)
-    if comparable:
-        stmt = stmt.where(comparable_project(allowed))
-    else:
-        stmt = stmt.where(project_scope(user, allowed))
+    conditions = [comparable_project(allowed) if comparable else project_scope(user, allowed)]
     if year is not None:
-        stmt = stmt.where(Project.year == year)
+        conditions.append(Project.year == year)
     if track:
-        stmt = stmt.where(Project.track == track)
+        conditions.append(Project.track == track)
     if project_status:
-        stmt = stmt.where(Project.status == project_status)
+        conditions.append(Project.status == project_status)
     if q:
-        stmt = stmt.where(Project.name.ilike(f"%{q}%"))
+        conditions.append(Project.name.ilike(f"%{q}%"))
+    stmt = (
+        select(Project)
+        .where(*conditions)
+        .order_by(Project.year.desc().nullslast(), Project.created_at.desc(), Project.id)
+    )
     projects = (await session.execute(stmt.offset(offset).limit(limit))).scalars().all()
 
-    # 一次聚合所有集合的文件数，避免逐行查询
-    counts: dict[uuid.UUID, int] = {}
+    # 一次聚合所有集合的文件数、可检索/处理中数量与分块数，避免逐行查询
+    counts: dict[uuid.UUID, tuple[int, int, int, int]] = {}
     if projects:
         rows = (
             await session.execute(
-                select(FileAsset.project_id, func.count(FileAsset.id))
+                select(
+                    FileAsset.project_id,
+                    func.count(FileAsset.id),
+                    func.count(FileAsset.id).filter(FileAsset.index_status == "READY"),
+                    func.count(FileAsset.id).filter(
+                        FileAsset.index_status.in_(("PENDING", "PARSING", "EMBEDDING"))
+                    ),
+                    func.coalesce(func.sum(FileAsset.chunks_count), 0),
+                )
                 .where(
                     FileAsset.project_id.in_([p.id for p in projects]),
                     latest_version(), source_scope(allowed),
@@ -109,9 +129,25 @@ async def list_projects(
                 .group_by(FileAsset.project_id)
             )
         ).all()
-        counts = {pid: cnt for pid, cnt in rows if pid}
+        counts = {
+            pid: (int(total or 0), int(ready or 0), int(processing or 0), int(chunks or 0))
+            for pid, total, ready, processing, chunks in rows
+            if pid
+        }
 
-    return [project_public(p, counts.get(p.id, 0)) for p in projects]
+    result = []
+    for p in projects:
+        total, ready, processing, chunks = counts.get(p.id, (0, 0, 0, 0))
+        result.append(
+            project_public(
+                p,
+                total,
+                ready_count=ready,
+                processing_count=processing,
+                chunks_count=chunks,
+            )
+        )
+    return result
 
 
 @router.get("/{project_id}")

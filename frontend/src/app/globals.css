@@ -48,6 +48,7 @@
   --hatch: rgba(18, 32, 51, 0.05);
   --mark-bg: rgba(245, 194, 107, 0.32);
   --glass: rgba(241, 244, 248, 0.92);
+  --overlay: rgba(9, 19, 33, 0.45);
 }
 
 /* ---------- 夜幕主题（深海蓝图） ---------- */
@@ -87,6 +88,7 @@
   --hatch: rgba(185, 210, 240, 0.055);
   --mark-bg: rgba(245, 194, 107, 0.22);
   --glass: rgba(9, 19, 33, 0.9);
+  --overlay: rgba(2, 8, 18, 0.62);
 }
 
 /* ---------- 把令牌映射成 Tailwind 语义类 ---------- */
@@ -114,13 +116,15 @@
   --color-violet: var(--violet);
   --color-violet-soft: var(--violet-soft);
 
-  /* Windows 优先微软雅黑 UI；衬线字体缺失时回退到带真实粗体的字体，避免浏览器假粗发虚 */
-  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
-    system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* 现代无衬线工作台字体栈：纯本地字体，离线内网不依赖外网 CDN */
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong",
     "Microsoft YaHei", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Menlo, Consolas,
     "Courier New", monospace;
+
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
 
   --radius-card: 14px;
   --radius-control: 10px;
@@ -146,11 +150,13 @@ body {
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.65;
-  font-synthesis: none;
-  -webkit-font-smoothing: auto;
-  -moz-osx-font-smoothing: auto;
-  text-rendering: auto;
+  font-weight: 400;
+  line-height: 1.6;
+  /* 明确允许字重合成，避免微软雅黑等字族缺失 600 时退化成 400 细体 */
+  font-synthesis: weight style;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 * {
@@ -184,13 +190,25 @@ body {
 
 /* ---------- 可复用的语义类 ---------- */
 
-/* 等宽小角标：用于维度、状态、路径等辅助信息 */
-.label-mono {
+/* 仅用于真实技术元数据：路径、行号、页码、模型名、耗时 */
+.meta-mono {
   font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 11.5px;
+  letter-spacing: 0.01em;
   color: var(--ink-3);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 流动式侧栏与面板过渡 */
+.fluid-width {
+  transition: width 220ms var(--ease-fluid);
+}
+
+.fluid-transform {
+  transition: transform 220ms var(--ease-fluid), opacity 180ms ease;
 }
 
 /* 标准卡片：平面、细线、留白充足 */
@@ -262,18 +280,142 @@ body {
   background-position: center top;
 }
 
-/* 内容区统一最大宽度，避免宽屏拉散 */
+/* 宽屏工作台内容容器 */
 .page-wrap {
   width: 100%;
-  max-width: 1080px;
+  max-width: 1440px;
   margin: 0 auto;
-  padding: 0 28px;
+  padding: 0 24px;
+}
+
+/* 对话页、审核台等需要铺满可用宽度 */
+.page-wrap-fluid {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0 20px;
 }
 
 @media (max-width: 720px) {
-  .page-wrap {
-    padding: 0 16px;
+  .page-wrap,
+  .page-wrap-fluid {
+    padding: 0 14px;
   }
+}
+
+/* 弹窗与遮罩微动效 */
+@keyframes modal-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes modal-pop {
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.modal-backdrop {
+  animation: modal-fade 180ms ease forwards;
+}
+
+.modal-panel {
+  animation: modal-pop 220ms var(--ease-fluid) forwards;
+}
+
+/* 通用技术文档 Markdown 渲染 */
+.md-body {
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--ink);
+}
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 14px 0 6px;
+  color: var(--ink);
+}
+.md-body h1 { font-size: 18px; }
+.md-body h2 { font-size: 16px; }
+.md-body h3 { font-size: 14.5px; }
+.md-body h4 { font-size: 13.5px; }
+.md-body p { margin: 7px 0; }
+.md-body ul, .md-body ol { margin: 6px 0 8px; padding-left: 22px; }
+.md-body ul { list-style: disc; }
+.md-body ol { list-style: decimal; }
+.md-body li { margin: 3px 0; }
+.md-body strong { font-weight: 600; }
+.md-body code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.md-body pre {
+  margin: 8px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.md-body pre code {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+}
+.md-body table {
+  width: 100%;
+  margin: 8px 0;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.md-body th, .md-body td {
+  border: 1px solid var(--line);
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+}
+.md-body th {
+  background: var(--surface-2);
+  font-weight: 600;
+}
+.md-body blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--line-strong);
+  color: var(--ink-2);
+}
+.md-body hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.citation-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 3px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  vertical-align: 1px;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+.citation-chip:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
 }
 
 /* 降低动效偏好：所有过渡与动画立即结束 */
@@ -284,5 +426,6 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

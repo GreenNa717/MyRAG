@@ -426,7 +426,7 @@ async def approve_review_core(
 
     batch = await session.get(UploadBatch, review.batch_id)
     if batch is None:
-        raise ReviewError(404, "投递批次不存在")
+        raise ReviewError(404, "上传批次不存在")
     await lock_source_inventory(session, batch.source_id)
     files = (
         await session.execute(
@@ -478,7 +478,7 @@ async def approve_review_core(
             except ValueError:
                 target_id = None
 
-    # 全部重复时正常办结审核单，保留投递记录，不创建空集合。
+    # 全部重复时正常办结审核单，保留上传记录，不创建空集合。
     project: Project | None = None
     if approved and target_id is not None:
         project = await session.get(Project, target_id, with_for_update=True)

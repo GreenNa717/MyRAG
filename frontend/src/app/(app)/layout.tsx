@@ -33,16 +33,14 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-4 bg-bg">
         <Spinner size={20} />
-        <span className="label-mono">正在校验登录状态</span>
+        <span className="text-[12.5px] text-ink3">正在校验登录状态</span>
       </div>
     );
   }
 
   return (
     <SessionProvider user={user} logout={logout}>
-      <AppShell user={user} onLogout={logout}>
-        {children}
-      </AppShell>
+      <AppShell onLogout={logout}>{children}</AppShell>
     </SessionProvider>
   );
 }

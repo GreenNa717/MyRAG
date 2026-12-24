@@ -18,7 +18,7 @@ import time
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +30,7 @@ from app.core.db import AsyncSessionLocal
 from app.models.entities import ChatMessage, ChatSession, User
 from app.services.chat_answer import NO_EVIDENCE, answer_lines, build_messages, select_evidence
 from app.services.chat_context import citation_ids, prepare_question
+from app.services.chat_profiles import resolve_chat_model
 from app.services.permissions import allowed_source_ids
 from app.services.retrieval import SearchFilters, hybrid_retrieve, visible_chunk_ids
 
@@ -62,6 +63,8 @@ class ChatRequest(BaseModel):
     filters: ChatFilters | None = None
     # 问答模式：为空时使用全局默认 CHAT_DEFAULT_ANSWER_MODE（默认 grounded）
     answer_mode: Literal["grounded", "strict_quote"] | None = None
+    # 对话模型档案：为空时使用默认档案（只影响生成，不触碰向量模型）
+    chat_profile_id: uuid.UUID | None = None
 
     @field_validator("query", mode="before")
     @classmethod
@@ -90,6 +93,13 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                 await session.commit()
                 yield _sse("session", {"session_id": str(chat_session.id)})
 
+                # 1.5) 解析本次使用的对话模型（只切生成模型，不动向量模型）
+                try:
+                    chat_client, chat_profile = await resolve_chat_model(session, body.chat_profile_id)
+                except ValueError as exc:
+                    yield _sse("error", {"message": str(exc)})
+                    return
+
                 # 2) 在写入本轮问题前读取历史，先校验会话归属和本次筛选范围。
                 yield _sse("status", {"step": "retrieving", "message": "正在检索文档与源码…"})
                 filters = (body.filters or ChatFilters()).scope(await allowed_source_ids(session, user))
@@ -109,7 +119,7 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                     else:
                         hits = await hybrid_retrieve(session, question.rewritten, question.filters,
                                                      focus=question.focus, metrics=retrieval)
-                    evidence = select_evidence(question, hits)
+                    evidence = select_evidence(question, hits, answer_mode)
                     await session.commit()
                 retrieval["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 citations: list[dict] = []
@@ -122,7 +132,9 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                     yield _sse("status", {"step": "generating", "message": "正在生成并核对回答…"})
                     messages = build_messages(question, evidence, answer_mode)
                     sent = -1
-                    async for line in answer_lines(messages, evidence, citations, answer_mode):
+                    async for line in answer_lines(
+                        messages, evidence, citations, answer_mode, chat_client=chat_client
+                    ):
                         if sent != len(citations):
                             yield _sse("citations", citations)
                             sent = len(citations)
@@ -161,6 +173,8 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                         "latency_ms": latency_ms,
                         "rewritten_query": question.rewritten,
                         "answer_mode": answer_mode,
+                        "chat_model": chat_profile.model,
+                        "chat_profile_id": str(chat_profile.id),
                         "retrieval": retrieval,
                         "usage": {
                             "prompt_tokens": message.prompt_tokens,
@@ -200,16 +214,29 @@ async def _ensure_session(session: AsyncSession, user_id: uuid.UUID, body: ChatR
 @router.get("/sessions")
 async def list_sessions(
     user: User = Depends(get_current_user),
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
 ) -> list[dict]:
-    """当前用户的会话列表，按最近活跃排序。"""
+    """当前用户的会话列表，按最近活跃排序；支持关键词与分页加载。"""
+    limit = max(1, min(200, int(limit)))
+    offset = max(0, int(offset))
     async with AsyncSessionLocal() as session:
         latest = select(func.max(ChatMessage.created_at)).where(ChatMessage.session_id == ChatSession.id).scalar_subquery()
+        stmt = select(ChatSession).where(ChatSession.user_id == user.id)
+        keyword = (q or "").strip()[:100]
+        if keyword:
+            pattern = f"%{keyword}%"
+            message_match = select(ChatMessage.id).where(
+                ChatMessage.session_id == ChatSession.id,
+                ChatMessage.content.ilike(pattern),
+            ).exists()
+            stmt = stmt.where(ChatSession.title.ilike(pattern) | message_match)
         rows = (
             await session.execute(
-                select(ChatSession)
-                .where(ChatSession.user_id == user.id)
-                .order_by(func.coalesce(latest, ChatSession.created_at).desc())
-                .limit(50)
+                stmt.order_by(func.coalesce(latest, ChatSession.created_at).desc(), ChatSession.id)
+                .offset(offset)
+                .limit(limit)
             )
         ).scalars().all()
         return [
@@ -221,6 +248,51 @@ async def list_sessions(
             }
             for s in rows
         ]
+
+
+class SessionUpdateRequest(BaseModel):
+    """会话重命名入参。"""
+
+    title: str = Field(min_length=1, max_length=255)
+
+
+@router.patch("/sessions/{session_id}")
+async def rename_session(
+    session_id: uuid.UUID,
+    body: SessionUpdateRequest,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """重命名自己的会话。"""
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "会话标题不能为空")
+    async with AsyncSessionLocal() as session:
+        chat_session = await session.get(ChatSession, session_id)
+        if chat_session is None or chat_session.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+        chat_session.title = title[:255]
+        await session.commit()
+        return {
+            "id": str(chat_session.id),
+            "title": chat_session.title,
+            "mode": chat_session.mode,
+            "created_at": chat_session.created_at.isoformat(),
+        }
+
+
+@router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_session(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+) -> Response:
+    """删除自己的会话及其消息。"""
+    async with AsyncSessionLocal() as session:
+        chat_session = await session.get(ChatSession, session_id)
+        if chat_session is None or chat_session.user_id != user.id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
+        await session.delete(chat_session)
+        await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/sessions/{session_id}/messages")

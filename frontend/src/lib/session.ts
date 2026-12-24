@@ -36,6 +36,12 @@ export function getCachedUser(): User | null {
   }
 }
 
+/** 更新本地缓存的用户信息（例如修改显示名后即时同步）。 */
+export function saveCachedUser(user: User): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
 /** 写入 token 与用户缓存，并设置登录标记 Cookie。 */
 export function saveSession(token: string, user: User): void {
   if (typeof window === "undefined") return;

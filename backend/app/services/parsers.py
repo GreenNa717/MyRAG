@@ -1,7 +1,7 @@
 """流式文档解析：把 PDF / Word / PPT / 文本按「解析单元」逐个产出。
 
 为什么改成流式：
-  * 用户可能投递几十万页的投标书、财务报告，一次性读入内存会直接 OOM；
+  * 用户可能上传几十万页的投标书、财务报告，一次性读入内存会直接 OOM；
   * 每个单元（一页 / 一张幻灯片 / 一段章节）独立产出，配合页级检查点即可断点续跑；
   * 单页解析失败只影响该页，不会让整份大文档前功尽弃。
 
@@ -42,8 +42,8 @@ SUPPORTED_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"}) | IMAGE_E
 
 # 旧版 Office 二进制格式，python 生态没有可靠纯 Python 解析器
 LEGACY_OFFICE_EXTS: dict[str, str] = {
-    ".doc": "旧版 Word（.doc）无法解析，请另存为 .docx 后重新投递",
-    ".ppt": "旧版 PowerPoint（.ppt）无法解析，请另存为 .pptx 后重新投递",
+    ".doc": "旧版 Word（.doc）无法解析，请另存为 .docx 后重新上传",
+    ".ppt": "旧版 PowerPoint（.ppt）无法解析，请另存为 .pptx 后重新上传",
 }
 
 # 中文常见章节标题：第三章 / 3.2 模型 / 一、背景
