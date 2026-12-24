@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import uuid
 from dataclasses import dataclass, field
 
-from sqlalchemy import Select, case, false, func, literal_column, or_, select
+from sqlalchemy import Select, Text, case, cast, false, func, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.ai_client import ai_client
@@ -229,33 +231,55 @@ async def matching_projects(session: AsyncSession, query: str, filters: SearchFi
 async def keyword_search(
     session: AsyncSession, query: str, filters: SearchFilters, limit: int
 ) -> list[RetrievalHit]:
-    """中文词组走 pg_trgm 支持的 ILIKE，英文标识符再用已有 tsv 索引和位置排序。"""
+    """长词用三元组，中文短词用二元组倒排，英文标识符兼用 tsv。只对命中行计分。"""
     tokens = search_terms(query)
     if not tokens or limit <= 0:
         return []
 
     stmt = _apply_filters(_base_select(), filters)
-    like_terms = [DocumentChunk.content.ilike(f"%{_escape_like(t)}%", escape="\\") for t in tokens]
-    sql_score = sum(case((cond, min(6, len(word))), else_=0) for cond, word in zip(like_terms, tokens))
+    words = terms(query)
+    content = DocumentChunk.content
+    predicates = []
+    weights = []
+    pairs = []
+    for word in tokens:
+        if len(word) == 2 and not word.isascii():
+            pairs.append(word)
+            if word in words:
+                weights.append(case((func.strpos(content, word) > 0, 2), else_=0))
+        elif len(word) >= 3:
+            pattern = f"%{_escape_like(word)}%"
+            cond = content.ilike(pattern, escape="\\") if word.lower() != word.upper() else content.like(pattern)
+            predicates.append(cond)
+            weights.append(case((cond, min(6, len(word))), else_=0))
+
+    def pair_match(values):
+        return func.myrag_zh_pairs(content).bool_op("&&")(cast(values, ARRAY(Text)))
+
+    # 长词拆出的二字片段只用于补漏。把“开发”等高频片段放进首轮 OR 会淹没精确命中。
+    short = [word for word in pairs if word in words]
+    if short:
+        predicates.append(pair_match(short))
+    sql_score = sum(weights)
     # tokens 已限定为字母、数字、下划线与小数。tsquery 只用简单英文词，保留原标识符的精确匹配。
-    latin = [t for t in tokens if t.isascii() and t.isalnum() and not t.isdigit()]
+    latin = [t for t in tokens if t.isascii() and t.isalnum()]
     if latin:
         tsv = literal_column("document_chunks.tsv")
         tsquery = func.to_tsquery("simple", " | ".join(latin))
-        like_terms.append(tsv.bool_op("@@")(tsquery))
+        predicates.append(tsv.bool_op("@@")(tsquery))
         sql_score = sql_score + func.ts_rank_cd(tsv, tsquery)
-    stmt = (
-        stmt.add_columns(sql_score.label("sql_score"))
-        .where(or_(*like_terms))
-        .order_by(sql_score.desc(), DocumentChunk.id)
-        .limit(limit * 8)
-    )
-
-    rows = (await session.execute(stmt)).all()
+    if not predicates:
+        return []
+    ranked = stmt.order_by(sql_score.desc(), DocumentChunk.id).limit(limit * 8)
+    rows = (await session.execute(ranked.where(or_(*predicates)))).all()
+    if not rows and len(pairs) > len(short):
+        pair_score = sum(case((func.strpos(content, t) > 0, 1), else_=0) for t in pairs)
+        rows = (await session.execute(stmt.where(pair_match(pairs)).order_by(
+            pair_score.desc(), DocumentChunk.id,
+        ).limit(limit * 8))).all()
     if not rows:
         return []
 
-    words = terms(query)
     hits: list[RetrievalHit] = []
     for row in rows:
         hit = _row_to_hit(row)
@@ -277,6 +301,9 @@ async def vector_search(
     * 查询向量使用数据库里当前 active 的模型档案，切换期间旧模型继续服务。
     """
     profile = await resolve_active_profile(session)
+    instruction = settings.ai_embed_query_instruction.strip()
+    if instruction and profile.model_key == settings.embedding_model_key:
+        query = f"Instruct: {instruction}\nQuery: {query}"
     try:
         query_vec = (await embed_texts(session, [query], profile=profile))[0]
     except Exception as exc:
@@ -328,6 +355,7 @@ def rrf_fuse(pools: list[list[RetrievalHit]], weights: list[float]) -> list[Retr
 async def hybrid_retrieve(
     session: AsyncSession, query: str, filters: SearchFilters | None = None, *, focus: str | None = None,
     limit: int | None = None, min_score: float | None = None, require_vector: bool = False,
+    metrics: dict[str, int] | None = None,
 ) -> list[RetrievalHit]:
     """完整检索流程，返回已过滤低分噪音、可直接用于拼 Prompt 的命中列表。"""
     filters = filters or SearchFilters()
@@ -335,8 +363,16 @@ async def hybrid_retrieve(
         return []
 
     # 追问时向量使用补全了主题的问题，关键词和精排聚焦本轮新增条件。
-    keyword_hits = await keyword_search(session, focus or query, filters, settings.retrieval_top_k_keyword)
-    vector_hits = await vector_search(session, query, filters, settings.retrieval_top_k_vector)
+    # 每个协程独占一个会话，异常时先取消并收拢另一条查询，再释放连接。
+    async with AsyncSession(bind=session.bind, expire_on_commit=False, autoflush=False) as vector_session:
+        async with asyncio.TaskGroup() as group:
+            keyword_task = group.create_task(keyword_search(
+                session, focus or query, filters, settings.retrieval_top_k_keyword,
+            ))
+            vector_task = group.create_task(vector_search(
+                vector_session, query, filters, settings.retrieval_top_k_vector,
+            ))
+        keyword_hits, vector_hits = keyword_task.result(), vector_task.result()
     if require_vector and not vector_hits:
         raise RuntimeError("查询向量没有返回候选，无法验证向量通道")
 
@@ -346,10 +382,14 @@ async def hybrid_retrieve(
     )
     # 取融合后的前若干条进入重排，控制耗时
     candidates = fused[: settings.retrieval_top_k_vector + settings.retrieval_top_k_keyword]
+    if metrics is not None:
+        metrics.update(keyword=len(keyword_hits), vector=len(vector_hits), fused=len(candidates))
     if not candidates:
         return []
 
     rerank_scores = await ai_client.rerank(focus or query, [c.content for c in candidates])
+    if metrics is not None:
+        metrics["reranked"] = len(rerank_scores)
     # 缺分数时不得把原始向量相似度当成精排分数使用。
     for i, hit in enumerate(candidates):
         score = rerank_scores[i] if i < len(rerank_scores) else 0.0

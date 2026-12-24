@@ -51,7 +51,6 @@ async def _run(*, once: bool, max_jobs: int) -> None:
     # 与 API 启动时一致：确保数据源落地与临时目录存在
     settings.upload_root_path.mkdir(parents=True, exist_ok=True)
     settings.temp_root_path.mkdir(parents=True, exist_ok=True)
-    settings.nas_root_path.mkdir(parents=True, exist_ok=True)
 
     # 同步环境变量中的向量模型档案（幂等；与 API 同时启动时由唯一索引兜底）
     try:

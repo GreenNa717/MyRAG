@@ -4,9 +4,8 @@
 --
 -- 设计要点：
 --   1. 一份库同时承担 业务元数据 + 全文/模糊检索 + 向量检索（pgvector 可选）。
---   2. embedding 列故意用 real[] 而非 vector(1024)：本机未装 pgvector 时也能建库，
---      装好 pgvector 后执行 db/migrations/001_vector_upgrade.sql 原地升级，无需重建。
---   3. 中文检索走 pg_trgm 三元组相似度，不依赖 zhparser；拉丁标识符同时走 tsvector。
+--   2. chunk_embeddings 标记模型及维度，pgvector 可用时按维度创建独立物理表并回填历史数组。
+--   3. 中文长词走 pg_trgm，二字词走重叠词组 GIN 索引，拉丁标识符同时走 tsvector。
 --   4. 全库无物理删除：删除一律置 is_deleted，保护 NAS 原始资料可追溯。
 -- =============================================================================
 
@@ -186,7 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_reviews_status ON review_tasks(status, created_at
 -- -----------------------------------------------------------------------------
 -- 7. 分块与向量表（检索核心表）
 --    tsv 生成列负责拉丁标识符与英文词，content 的 trgm 索引负责中文子串。
---    embedding 为 real[]，装了 pgvector 后可原地升级为 vector(1024) + HNSW。
+--    embedding 是旧版兼容字段，当前物理向量由 VectorStore 按模型和维度维护。
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS document_chunks (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -212,6 +211,13 @@ CREATE TABLE IF NOT EXISTS document_chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_tsv        ON document_chunks USING gin (tsv);
 CREATE INDEX IF NOT EXISTS idx_chunks_content_trgm ON document_chunks USING gin (content gin_trgm_ops);
+CREATE OR REPLACE FUNCTION myrag_zh_pairs(body text) RETURNS text[]
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT COALESCE(array_agg(DISTINCT substr(run[1], i, 2)), ARRAY[]::text[])
+    FROM regexp_matches(body COLLATE "C", '[㐀-鿿]{2,}', 'g') AS run
+    CROSS JOIN LATERAL generate_series(1, char_length(run[1]) - 1) AS i
+$$;
+CREATE INDEX IF NOT EXISTS idx_chunks_zh_pairs ON document_chunks USING gin (myrag_zh_pairs(content));
 CREATE INDEX IF NOT EXISTS idx_chunks_filter     ON document_chunks (project_id, doc_type);
 CREATE INDEX IF NOT EXISTS idx_chunks_file       ON document_chunks (file_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_chunks_file_index ON document_chunks (file_id, chunk_index);

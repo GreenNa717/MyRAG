@@ -29,7 +29,7 @@ from app.models.entities import (
 )
 
 from app.services.file_versions import latest_version, source_scope
-from app.services.permissions import allowed_source_ids
+from app.services.permissions import allowed_source_ids, project_scope
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -41,16 +41,17 @@ async def summary(
 ) -> dict:
     """一次性返回仪表盘需要的全部聚合值。"""
     # 1) 资产总览
-    project_total = (await session.execute(select(func.count(Project.id)))).scalar_one()
+    allowed = await allowed_source_ids(session, user)
     project_by_status = dict(
         (
             await session.execute(
-                select(Project.status, func.count(Project.id)).group_by(Project.status)
+                select(Project.status, func.count(Project.id)).where(project_scope(user, allowed)).group_by(Project.status)
             )
         ).all()
     )
     # 只有审核后归入项目的文件属于档案，待审、退回、未勾选的文件不占索引队列。
-    scope = source_scope(await allowed_source_ids(session, user))
+    project_total = sum(project_by_status.values())
+    scope = source_scope(allowed)
     archived_files = (FileAsset.project_id.is_not(None), latest_version(), scope)
     file_total, storage_bytes = (await session.execute(
         select(func.count(FileAsset.id), func.sum(FileAsset.file_size)).where(*archived_files)

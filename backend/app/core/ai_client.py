@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import random
 import re
 import threading
 import time
@@ -52,6 +53,34 @@ def _retry_delay(attempt: int) -> float:
 
 class AIError(RuntimeError):
     """AI 调用失败。message 面向日志与运维，不直接暴露密钥。"""
+
+
+class BillingUnavailable(AIError):
+    """服务商因欠费暂停调用，反复消费整个队列无法解决。"""
+
+
+def _error_code(exc: urllib.error.HTTPError) -> str:
+    """只记录分类码，不把供应商可能回显的请求内容持久化。"""
+    try:
+        data = json.loads(exc.read(8192))
+        code = data.get("code") or (data.get("error") or {}).get("code")
+        if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", code):
+            return code
+    except (ValueError, AttributeError, OSError):
+        pass
+    return "unknown"
+
+
+def _ordered_results(items: list, count: int, *, require_index: bool = True) -> list[dict]:
+    """模型可按分数或任意顺序返回。缺项、重号或越界都不能关联到其它原文。"""
+    if not isinstance(items, list) or len(items) != count or not all(isinstance(i, dict) for i in items):
+        raise AIError(f"模型返回数量不匹配或格式无效，期望 {count} 项")
+    if not require_index and all('index' not in item for item in items):
+        return items
+    indices = [item.get("index") for item in items]
+    if any(type(i) is not int for i in indices) or set(indices) != set(range(count)):
+        raise AIError("模型返回的 index 缺失、重复或越界")
+    return sorted(items, key=lambda item: item["index"])
 
 
 class AIClient(Protocol):
@@ -217,11 +246,14 @@ class OpenAICompatibleClient:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     return json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="ignore")[:500]
-                last_error = AIError(f"{self.provider_name} HTTP {exc.code}: {detail}")
-                if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= max_retries:
+                code = _error_code(exc)
+                if code == "Arrearage" or exc.code == 402:
+                    raise BillingUnavailable(f"{self.provider_name} HTTP {exc.code} ({code})") from exc
+                last_error = AIError(f"{self.provider_name} HTTP {exc.code} ({code})")
+                capacity = exc.code == 400 and code in {"ServiceUnavailable", "Throttling"}
+                if (exc.code not in _RETRYABLE_HTTP_CODES and not capacity) or attempt >= max_retries:
                     raise last_error from exc
-                delay = _retry_delay(attempt)
+                delay = _retry_delay(attempt) * random.uniform(0.85, 1.15)
                 # 服务端给了 Retry-After 时优先尊重，但不低于本次退避时长
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if retry_after and str(retry_after).isdigit():
@@ -258,25 +290,17 @@ class OpenAICompatibleClient:
         raise last_error or AIError(f"{self.provider_name} 请求失败")
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        payload = {"model": self.model, "input": list(texts)}
-        data = await asyncio.to_thread(self._post_json, "embeddings", payload)
-        items = data.get("data") or []
-        if not items:
-            raise AIError(f"{self.provider_name} embedding 返回为空")
-        # 按 index 排序，保证与输入顺序一致
-        items = sorted(items, key=lambda item: item.get("index", 0))
-        vectors = [list(map(float, item.get("embedding") or [])) for item in items]
-        if len(vectors) != len(texts):
-            raise AIError(
-                f"{self.provider_name} embedding 返回数量不匹配：期望 {len(texts)}，实际 {len(vectors)}"
-            )
-        for vector in vectors:
-            if len(vector) != self.dim:
-                raise AIError(
-                    f"{self.provider_name} embedding 维度不匹配：配置 {self.dim}，实际 {len(vector)}"
-                )
+        vectors = []
+        size = settings.ai_embed_batch
+        for start in range(0, len(texts), size):
+            batch = list(texts[start:start + size])
+            payload = {"model": self.model, "input": batch}
+            data = await asyncio.to_thread(self._post_json, "embeddings", payload)
+            for item in _ordered_results(data.get("data"), len(batch), require_index=False):
+                vector = list(map(float, item.get("embedding") or []))
+                if len(vector) != self.dim or not all(map(math.isfinite, vector)) or not any(vector):
+                    raise AIError(f"{self.provider_name} embedding 维度错误、非有限或全零，期望 {self.dim} 维")
+                vectors.append(vector)
         return vectors
 
     async def chat(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
@@ -289,6 +313,9 @@ class OpenAICompatibleClient:
             "max_tokens": self.max_tokens,
         }
         url = self._url("chat/completions")
+        if settings.ai_chat_reasoning_effort and self.base_url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}:
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = settings.ai_chat_reasoning_effort
         queue: asyncio.Queue[Any] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
@@ -309,8 +336,7 @@ class OpenAICompatibleClient:
                         response = urllib.request.urlopen(request, timeout=self.timeout)
                         break
                     except urllib.error.HTTPError as exc:
-                        detail = exc.read().decode("utf-8", errors="ignore")[:500]
-                        error = AIError(f"{self.provider_name} HTTP {exc.code}: {detail}")
+                        error = AIError(f"{self.provider_name} HTTP {exc.code} ({_error_code(exc)})")
                         if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= max_retries:
                             raise error from exc
                         delay = _retry_delay(attempt)
@@ -372,27 +398,32 @@ class OpenAICompatibleClient:
             yield item
 
     async def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
-        """调用 /rerank；服务不支持时退回轻量词面打分。"""
+        """兼容协议与百炼原生协议共享响应校验，是否降级统一由 AIService 决定。"""
         if not documents:
             return []
         if not self.model:
-            return await asyncio.to_thread(_lexical_rerank, query, documents)
-        payload = {"model": self.model, "query": query, "documents": list(documents)}
-        try:
+            raise AIError("未配置重排模型")
+        if self.provider_name == "dashscope":
+            payload = {
+                "model": self.model,
+                "input": {"query": query, "documents": list(documents)},
+                "parameters": {"return_documents": False, "top_n": len(documents)},
+            }
+            data = await asyncio.to_thread(self._post_json, "services/rerank/text-rerank/text-rerank", payload)
+            results = (data.get("output") or {}).get("results")
+        else:
+            payload = {"model": self.model, "query": query, "documents": list(documents)}
             data = await asyncio.to_thread(self._post_json, "rerank", payload)
-            results = data.get("results") or data.get("data") or []
-            if not results:
-                return await asyncio.to_thread(_lexical_rerank, query, documents)
-            scores = [0.0] * len(documents)
-            for item in results:
-                index = int(item.get("index", 0))
-                if 0 <= index < len(scores):
-                    scores[index] = float(
-                        item.get("relevance_score", item.get("score", 0.0))
-                    )
-            return scores
-        except AIError:
-            return await asyncio.to_thread(_lexical_rerank, query, documents)
+            results = data.get("results") or data.get("data")
+        scores = []
+        for item in _ordered_results(results, len(documents)):
+            score = item.get("relevance_score", item.get("score"))
+            if type(score) not in (int, float) or not math.isfinite(score):
+                raise AIError("重排分数缺失或无效")
+            if self.provider_name == "dashscope" and not 0 <= score <= 1:
+                raise AIError("百炼重排分数超出范围")
+            scores.append(float(score))
+        return scores
 
     async def ocr(self, path: str) -> str:
         return ""
@@ -500,7 +531,7 @@ def _build_client(
     name = (provider or "mock").strip()
     if name == "mock":
         return MockAIClient(dim=dim)
-    if name in {"openai-compatible", "openai", "ollama"}:
+    if name in {"openai-compatible", "openai", "ollama"} or (name == "dashscope" and purpose == "rerank"):
         if not base_url and name == "ollama":
             base_url = "http://127.0.0.1:11434/v1"
         if not base_url:
@@ -517,7 +548,7 @@ def _build_client(
             provider_name=name,
         )
     raise RuntimeError(
-        f"未注册的 AI 供应商：{name}（{purpose}）。当前可用：mock / openai-compatible / ollama"
+        f"未注册的 AI 供应商：{name}（{purpose}）。当前可用：mock / openai-compatible / ollama / dashscope（重排）"
     )
 
 
@@ -570,6 +601,7 @@ PROVIDERS: dict[str, object] = {
     "openai-compatible": OpenAICompatibleClient,
     "openai": OpenAICompatibleClient,
     "ollama": OllamaClient,
+    "dashscope": OpenAICompatibleClient,
 }
 
 

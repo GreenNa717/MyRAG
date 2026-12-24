@@ -28,6 +28,7 @@ from app.services.classify import (
     detect_language,
     fix_zip_name,
     is_ignored_dir,
+    knowledge_candidate,
     should_skip_file,
 )
 
@@ -241,7 +242,7 @@ def _walk_files(directory: Path):
             yield Path(folder) / name
 
 
-def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list[ScanIssue]]:
+def scan_directory(root: Path, group_dir: Path, *, knowledge_only: bool = False) -> tuple[list[ScannedFile], list[ScanIssue]]:
     """扫描 group_dir 并返回候选文件列表与问题清单。
 
     root 只用于计算相对路径，group_dir 必须位于 root 之下。
@@ -262,6 +263,8 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
             continue
 
         ext = path.suffix.lower()
+        if knowledge_only and not knowledge_candidate(rel, stat.st_size):
+            continue
 
         # 压缩包先展开，不走普通文件分支
         if ext == ".zip":
@@ -282,7 +285,14 @@ def scan_directory(root: Path, group_dir: Path) -> tuple[list[ScannedFile], list
             issues.append(ScanIssue(rel, f"读取失败：{exc}"))
             continue
 
+        if knowledge_only and ext not in {".pdf", ".docx", ".pptx"}:
+            if b"\x00" in head or b"PRIVATE KEY-----" in head or (not head.strip() and len(head) == stat.st_size):
+                continue
+            if ext in {".css", ".js", ".json", ".xml"} and stat.st_size > 16384 and stat.st_size // max(lines, 1) > 1024:
+                continue
         preview, metrics = preview_of(head, ext, stat.st_size, lines)
+        if knowledge_only:
+            metrics["redact_knowledge"] = True
         files.append(
             ScannedFile(
                 relative_path=rel,

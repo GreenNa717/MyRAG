@@ -53,6 +53,16 @@ export default function ChatPage() {
   // 数据源过滤：只检索某个数据源下的资料，空串表示全部可见数据源
   const [sources, setSources] = useState<DataSource[]>([]);
   const [sourceFilter, setSourceFilter] = useState("");
+  // 从本次可见来源读取管理员配置的提问，避免把私有项目名写进浏览器静态资源。
+  const exampleGroups = sources
+    .filter((source) => source.enabled && (!sourceFilter || source.id === sourceFilter))
+    .map((source) => source.config.example_questions)
+    .filter(Array.isArray)
+    .map((items) => items.filter((item): item is string => typeof item === "string" && !!item.trim()));
+  const examples = Array.from(new Set([0, 1, 2, 3].flatMap((index) =>
+    exampleGroups.flatMap((items) => items[index] ? [items[index]] : []),
+  ))).slice(0, 4);
+  const questions = examples.length || sourceFilter ? examples : EXAMPLES;
 
   useEffect(() => {
     listSources()
@@ -306,13 +316,12 @@ export default function ChatPage() {
                   问点什么？
                 </h2>
                 <p className="mx-auto mt-3 max-w-[440px] text-[13px] leading-relaxed text-ink2">
-                  代码、报告、赛题都已切片入库。每个结论都会标出原文位置，
-                  找不到时我会直接说找不到。
+                  搜索已入库的代码、报告和赛题。点击回答中的引用编号，可以核对原文和出处。
                 </p>
               </div>
 
-              <div className="mx-auto mt-9 grid w-full max-w-[700px] grid-cols-1 gap-3 sm:grid-cols-2">
-                {EXAMPLES.map((example) => (
+              {questions.length > 0 && <div className="mx-auto mt-9 grid w-full max-w-[700px] grid-cols-1 gap-3 sm:grid-cols-2">
+                {questions.map((example) => (
                   <button
                     key={example}
                     type="button"
@@ -322,10 +331,10 @@ export default function ChatPage() {
                     {example}
                   </button>
                 ))}
-              </div>
+              </div>}
 
               <p className={cn("mt-8 text-center text-[11.5px] text-ink3")}>
-                可以接着问“它的耗时呢？”，也可以指定上一轮的引用编号继续问。
+                可以接着问“引用 [1] 的原文是什么？”，也可以切换上方的数据源缩小范围。
               </p>
             </div>
           ) : (

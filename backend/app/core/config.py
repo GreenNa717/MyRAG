@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -63,6 +64,8 @@ class Settings(BaseSettings):
     scan_hash_chunk_bytes: int = 1024 * 1024
     # 源码文件走语法树解析的最大体积，超过则退化为按行切分
     parse_max_code_bytes: int = 50 * 1024 * 1024
+    # 仅用于实际为旧版二进制 Word 的文件。留空时不启动 Java。
+    tika_jar: str = ""
 
     # ---------- 模型 ----------
     # 旧的统一开关，作为三套配置的默认回退值
@@ -78,6 +81,7 @@ class Settings(BaseSettings):
     ai_chat_temperature: float = 0.2
     ai_chat_max_tokens: int = 2048
     ai_chat_timeout: int = 120
+    ai_chat_reasoning_effort: Literal["", "high", "max"] = ""
 
     # 真实模型 HTTP 调用的重试策略：只对 429/5xx 与网络错误生效，指数退避
     ai_max_retries: int = 3
@@ -90,8 +94,9 @@ class Settings(BaseSettings):
     ai_embed_api_key: str = ""
     ai_embed_model: str = ""
     ai_embed_dim: int = 1024
-    ai_embed_batch: int = 32
+    ai_embed_batch: PositiveInt = 10
     ai_embed_timeout: int = 120
+    ai_embed_query_instruction: str = ""
 
     # 重排模型（rerank），不配置时使用轻量词面打分
     ai_rerank_provider: str = ""
@@ -106,8 +111,7 @@ class Settings(BaseSettings):
     vector_table_prefix: str = "chunk_vectors"
     vector_hnsw_m: int = 16
     vector_hnsw_ef_construction: int = 64
-    # 无 pgvector 时应用层计算的候选上限，避免大库把内存吃满
-    vector_fallback_candidate_limit: int = 5000
+    vector_fallback_candidate_limit: PositiveInt = 512  # 流式扫描每批行数，不限制总召回范围
 
     # ---------- 索引与后台任务 ----------
     index_worker_enabled: bool = True
@@ -119,6 +123,8 @@ class Settings(BaseSettings):
     index_page_batch: int = 16
     # 单次送入向量模型的文本条数
     index_embed_batch: int = 32
+    index_coalesce_ms: int = 0
+    index_billing_retry_seconds: PositiveInt = 600
     # 单次抢占最多处理的解析单元数：处理完主动让出队列并保留游标，
     # 避免几十万页的大文档长期霸占 worker、饿死其他文件；0 表示不限制
     index_units_per_claim: int = 200
@@ -132,6 +138,8 @@ class Settings(BaseSettings):
     ocr_enabled: bool = False
     # OCR 由外部 Tesseract 命令提供，语言包可按部署环境调整
     ocr_command: str = "tesseract"
+    ocr_data_path: str = ""
+    ocr_psm: int = 6
     ocr_languages: str = "chi_sim+eng"
     ocr_dpi: PositiveInt = 220
     ocr_timeout: PositiveInt = 120

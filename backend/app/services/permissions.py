@@ -12,10 +12,24 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities import DataSource, DataSourceAcl, User
+from app.models.entities import DataSource, DataSourceAcl, FileAsset, Project, ProjectMember, User
+from app.services.file_versions import source_scope
+
+
+def project_scope(user: User, allowed: list[str] | None):
+    """不可读来源的项目不展示名称和摘要。保留成员管理自己项目和访问空项目的能力。"""
+    if allowed is None:
+        return true()
+    files = select(FileAsset.id).where(
+        FileAsset.project_id == Project.id, FileAsset.is_deleted.is_(False), FileAsset.index_status != "SKIPPED",
+    ).correlate(Project)
+    member = select(ProjectMember.user_id).where(
+        ProjectMember.project_id == Project.id, ProjectMember.user_id == user.id,
+    ).correlate(Project).exists()
+    return or_(Project.owner_id == user.id, member, ~files.exists(), files.where(source_scope(allowed)).exists())
 
 
 async def allowed_source_ids(session: AsyncSession, user: User | None) -> list[str] | None:

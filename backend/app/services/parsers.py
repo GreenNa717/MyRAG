@@ -18,11 +18,15 @@ from __future__ import annotations
 import codecs
 import io
 import math
+import posixpath
 import re
+import subprocess
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -130,9 +134,14 @@ def _iter_pdf_fitz(fitz: Any, source: Any, start_index: int, max_units: int) -> 
                             pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale),
                                                      colorspace=fitz.csGRAY, alpha=False)
                             try:
-                                ocr_text = ocr_image(pixmap.tobytes("png"))
+                                # 只跳过整页纯白的扫描图。低对比度文字和全黑坏页仍需尝试识别。
+                                blank = pixmap.is_unicolor and pixmap.samples_mv[0] == 255
+                                ocr_text = "" if blank else ocr_image(pixmap.tobytes("png"))
                             finally:
                                 del pixmap
+                            if blank:
+                                yield DocumentUnit(index=page_no, page_no=page_no, status="EMPTY")
+                                continue
                             if ocr_text:
                                 yield DocumentUnit(
                                     index=page_no,
@@ -285,6 +294,101 @@ def _docx_table_text(element: ET.Element) -> str:
     return "\n".join(rows)
 
 
+def _embedded_images(zf: zipfile.ZipFile, part: str, refs: list[str]) -> Iterator[str]:
+    """只读当前 XML 引用的包内图片，排除外链、缩略图和未引用的旧素材。"""
+    folder, filename = posixpath.split(part)
+    rels = f"{folder}/_rels/{filename}.rels"
+    if not refs or rels not in zf.namelist():
+        return
+    images = {}
+    for rel in ET.fromstring(zf.read(rels)):
+        if rel.get("TargetMode") == "External" or not rel.get("Type", "").endswith("/image"):
+            continue
+        target = posixpath.normpath(posixpath.join(folder, rel.get("Target", ""))).lstrip("/")
+        if target.startswith(folder.split("/")[0] + "/media/") and target in zf.NameToInfo:
+            images[rel.get("Id")] = target
+    for ref in dict.fromkeys(refs):
+        if ref in images:
+            yield images[ref]
+
+
+def _ocr_embedded(zf: zipfile.ZipFile, images: list[str], unit: DocumentUnit) -> DocumentUnit:
+    from PIL import Image
+
+    if not images:
+        unit.status = "EMPTY"
+        return unit
+    unit.status = "OCR_NEEDED"
+    if not settings.ocr_enabled:
+        unit.error = "OCR 未启用"
+        return unit
+    parts = []
+    for name in images:
+        try:
+            if zf.getinfo(name).file_size > settings.ocr_max_pixels * 4:
+                raise OCRUnavailable("图片超过 OCR 大小限制")
+            with zf.open(name) as stream, Image.open(stream) as image:
+                text = _recognize_image(image)
+                if not text and image.format == "GIF" and image.is_animated:
+                    # GIF 跳帧仍需解码中间差分帧。限制累计解码量，只对中间和末尾各追加一次 OCR。
+                    last = min(image.n_frames - 1, 240, 512_000_000 // (image.width * image.height))
+                    for frame in sorted({last // 2, last} - {0}):
+                        image.seek(frame)
+                        if text := _recognize_image(image):
+                            break
+                if text:
+                    parts.append(text)
+        except (EOFError, OSError, ValueError, OCRUnavailable, Image.DecompressionBombError) as exc:
+            unit.error = f"嵌图 OCR 失败：{exc}"[:300]
+    if parts:
+        unit.text, unit.status, unit.ocr_used = "\n".join(parts), "OK", True
+    elif not unit.error:
+        unit.error = "嵌图 OCR 未提取到文字"
+    return unit
+
+
+def _image_ref(element: ET.Element) -> str:
+    if _local_name(element.tag) not in {"blip", "imagedata"}:
+        return ""
+    return next((v for k, v in element.attrib.items() if _local_name(k) in {"embed", "id"}), "")
+
+
+def _iter_binary_word(source: Any, start: int, limit: int, cursor: dict | None) -> Iterator[DocumentUnit]:
+    """少数历史文件以 .docx 命名，实际是 OLE 二进制 Word。只通过标准输入交给本地 Tika。"""
+    cap = 32 * 1024 * 1024
+    with (Path(source).open("rb") if _is_path(source) else _as_source(source)) as stream:
+        if stream.read(8) != bytes.fromhex("D0CF11E0A1B11AE1"):
+            raise DocumentParseError("Word 文件格式无效，请检查原件")
+        stream.seek(0)
+        raw = stream.read(cap + 1)
+    if len(raw) > cap:
+        raise DocumentParseError("旧版 Word 超过 32 MiB，请另存为 DOCX")
+    if "EncryptedPackage".encode("utf-16-le") in raw:
+        raise DocumentParseError("Word 文档已加密，无法提取文字")
+    if "WordDocument".encode("utf-16-le") not in raw:
+        raise DocumentParseError("该复合文档缺少 Word 正文流")
+    if not settings.tika_jar:
+        raise DocumentParseError("检测到旧版 Word，请配置 TIKA_JAR 或另存为 DOCX")
+    with tempfile.TemporaryFile() as output:
+        try:
+            subprocess.run(
+                ["java", "-Xmx384m", "-Djava.awt.headless=true", "-jar", settings.tika_jar,
+                 "-t", "--encoding=UTF-8", "-"],
+                input=raw, stdout=output, stderr=subprocess.DEVNULL, timeout=90, check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DocumentParseError("旧版 Word 解析失败，请检查 Java、TIKA_JAR 和文档格式") from exc
+        if output.tell() > cap:
+            raise DocumentParseError("旧版 Word 提取结果过长，请拆分后再导入")
+        output.seek(0)
+        plain = output.read()
+    for unit in _iter_text(plain, start, limit, cursor):
+        unit.line_start = unit.line_end = None
+        unit.chunk_level = "section"
+        unit.text_cursor = {**(unit.text_cursor or {}), "engine": "tika-word"}
+        yield unit
+
+
 def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterator[DocumentUnit]:
     """流式解析 DOCX：按章节与长度产出单元。"""
     file_obj = _as_source(source)
@@ -295,6 +399,7 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
             raise DocumentParseError("DOCX 文件结构损坏：缺少 word/document.xml") from exc
 
         stack: list[ET.Element] = []
+        refs: list[str] = []
         table_depth = 0
         buffer: list[str] = []
         buffer_size = 0
@@ -329,6 +434,8 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
                 tag = _local_name(element.tag)
                 if event == "start":
                     stack.append(element)
+                    if not line_counter and (ref := _image_ref(element)):
+                        refs.append(ref)
                     if tag == "tbl":
                         table_depth += 1
                     continue
@@ -392,6 +499,12 @@ def _iter_docx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
         final = flush(line_counter)
         if final and final.index >= start_index:
             yield final
+        if not line_counter:
+            for index, name in enumerate(_embedded_images(zf, "word/document.xml", refs), 1):
+                if max_units and index > max_units:
+                    break
+                if index >= start_index:
+                    yield _ocr_embedded(zf, [name], DocumentUnit(index=index, section=f"嵌图 {index}", chunk_level="section"))
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +544,8 @@ def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
         for page_no in range(start_index, total + 1):
             name = slide_names[page_no - 1]
             try:
-                text, title = _pptx_slide_text(zf.read(name))
+                xml = zf.read(name)
+                text, title = _pptx_slide_text(xml)
                 # 演讲者备注经常写着思路与数据来源，对检索很有价值
                 notes_name = f"ppt/notesSlides/notesSlide{_slide_sort_key(name)}.xml"
                 if notes_name in names:
@@ -447,12 +561,9 @@ def _iter_pptx(source: Any, start_index: int = 1, max_units: int = 0) -> Iterato
                         chunk_level="slide",
                     )
                 else:
-                    yield DocumentUnit(
-                        index=page_no,
-                        page_no=page_no,
-                        status="EMPTY",
-                        chunk_level="slide",
-                    )
+                    refs = [ref for node in ET.fromstring(xml).iter() if (ref := _image_ref(node))]
+                    images = list(_embedded_images(zf, name, refs))
+                    yield _ocr_embedded(zf, images, DocumentUnit(index=page_no, page_no=page_no, chunk_level="slide"))
             except Exception as exc:
                 yield DocumentUnit(
                     index=page_no,
@@ -668,6 +779,34 @@ def _iter_code(source: Any, language: str | None, start_index: int = 1, max_unit
         )
 
 
+class _HtmlBody(HTMLParser):
+    """从离线网页提取可见段落、代码示例和表格行，绝不请求外部资源。"""
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "template", "noscript", "svg", "head"}:
+            self.hidden += 1
+        elif not self.hidden and tag in {"br", "p", "div", "li", "tr", "pre", "section", "h1", "h2", "h3", "h4"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "template", "noscript", "svg", "head"}:
+            self.hidden = max(0, self.hidden - 1)
+        elif not self.hidden:
+            if tag in {"td", "th"}:
+                self.parts.append("\t")
+            elif tag in {"p", "li", "div", "tr", "pre", "h1", "h2", "h3", "h4"}:
+                self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
 def iter_units(
     file_name: str,
     source: Any,
@@ -684,9 +823,34 @@ def iter_units(
     文本流有检查点时直接 seek，无检查点则兼容旧任务顺序跳过）。
     """
     ext = Path(file_name).suffix.lower()
+    if ext == ".doc" and settings.tika_jar:
+        yield from _iter_binary_word(source, start_index, max_units, text_cursor)
+        return
     legacy_tip = LEGACY_OFFICE_EXTS.get(ext)
     if legacy_tip:
         raise DocumentParseError(legacy_tip)
+
+    if ext in {".html", ".htm"} and doc_type == "code":
+        yield from _iter_text(source, start_index, max_units, text_cursor)
+        return
+    if ext in {".html", ".htm"}:
+        html = _HtmlBody()
+        with _open_text_stream(source) as stream:
+            while data := stream.read(65536):
+                html.feed(data)
+        html.close()
+        plain = "\n".join(line.strip() for line in "".join(html.parts).splitlines() if line.strip())
+        if not plain:
+            # 工程入口常只有挂载点和脚本。仅作为本地源码读取，不执行脚本或访问外链。
+            for unit in _iter_text(source, start_index, max_units, text_cursor):
+                unit.chunk_level = "html_source"
+                yield unit
+            return
+        for unit in _iter_text(plain.encode(), start_index, max_units, text_cursor):
+            # 清洗后的纯文本行数不等于 HTML 源码行号。
+            unit.line_start = unit.line_end = None
+            yield unit
+        return
 
     if doc_type == "code" or ext in {".py", ".c", ".h", ".cpp", ".cc", ".hpp", ".java",
                                       ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs",
@@ -698,7 +862,10 @@ def iter_units(
         yield from _iter_pdf(source, start_index, max_units)
         return
     if ext == ".docx":
-        yield from _iter_docx(source, start_index, max_units)
+        try:
+            yield from _iter_docx(source, start_index, max_units)
+        except zipfile.BadZipFile:
+            yield from _iter_binary_word(source, start_index, max_units, text_cursor)
         return
     if ext == ".pptx":
         yield from _iter_pptx(source, start_index, max_units)

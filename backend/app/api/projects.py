@@ -18,7 +18,7 @@ from app.models.entities import FileAsset, IndexJob, Project, ProjectMember, Use
 from app.services.file_links import related_files
 from app.services.file_versions import latest_version, source_scope, version_group
 from app.services.ingest import enqueue_project_ingest
-from app.services.permissions import allowed_source_ids
+from app.services.permissions import allowed_source_ids, project_scope
 from app.services.project_evidence import comparable_project
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -84,6 +84,8 @@ async def list_projects(
     allowed = await allowed_source_ids(session, user)
     if comparable:
         stmt = stmt.where(comparable_project(allowed))
+    else:
+        stmt = stmt.where(project_scope(user, allowed))
     if year is not None:
         stmt = stmt.where(Project.year == year)
     if track:
@@ -119,11 +121,11 @@ async def get_project(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     """项目详情：卡片信息 + 文件清单 + 索引状态分布。"""
-    project = await session.get(Project, project_id)
+    allowed = await allowed_source_ids(session, user)
+    project = await session.scalar(select(Project).where(Project.id == project_id, project_scope(user, allowed)))
     if project is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
 
-    allowed = await allowed_source_ids(session, user)
     # 最新批准版与当前可检索版可能不同。只取清单需要的版本，避免重复统计历史文件。
     scope = (FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False),
              FileAsset.index_status != "SKIPPED", source_scope(allowed))

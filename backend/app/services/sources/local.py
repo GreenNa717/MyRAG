@@ -56,6 +56,13 @@ class LocalAdapter:
         def _list() -> list[SourceGroup]:
             if not self.root.exists():
                 return []
+            if "include_groups" in self.config:
+                allowed = self.config["include_groups"]
+                if not isinstance(allowed, list) or not all(isinstance(name, str) for name in allowed):
+                    raise SourceError("include_groups 必须为顶层目录名称列表")
+                dirs = {p.name for p in list_scan_groups(self.root)}
+                return [SourceGroup(key=name, name=name, locator={"group": name})
+                        for name in dict.fromkeys(allowed) if name in dirs]
             strategy = str(self.config.get("group_strategy") or "top_dir")
             if strategy == "single":
                 return [SourceGroup(key="", name=self.root.name or "全部资料", locator={"group": ""})]
@@ -77,7 +84,7 @@ class LocalAdapter:
             group_dir = self.root if not group.key else safe_join(self.root, group.key)
             if not group_dir.exists():
                 raise SourceError(f"分组目录不存在：{group_dir}")
-            return scan_directory(self.root, group_dir)
+            return scan_directory(self.root, group_dir, knowledge_only=self.config.get("knowledge_only") is True)
 
         return await asyncio.to_thread(_scan)
 

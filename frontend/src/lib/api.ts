@@ -153,6 +153,15 @@ interface ChatDone {
   session_id: string;
   latency_ms: number;
   rewritten_query?: string;
+  /** 指定历史引用时跳过召回和重排，只返回前置处理耗时。 */
+  retrieval?: {
+    keyword?: number;
+    vector?: number;
+    fused?: number;
+    reranked?: number;
+    elapsed_ms: number;
+  };
+  usage?: { prompt_tokens: number; completion_tokens: number };
 }
 
 /** citations 是累计快照，同一条回答可能随新结论更新多次。 */

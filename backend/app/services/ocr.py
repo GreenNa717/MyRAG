@@ -8,6 +8,8 @@ OCR 不是 Python 进程内的硬依赖。服务通过 stdin/stdout 调用 Tesse
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import subprocess
 
@@ -35,17 +37,19 @@ def ocr_image(image: bytes) -> str:
                 command,
                 "stdin",
                 "stdout",
+                *(["--tessdata-dir", settings.ocr_data_path] if settings.ocr_data_path else []),
                 "-l",
                 settings.ocr_languages,
                 "--dpi",
                 str(settings.ocr_dpi),
                 "--psm",
-                "6",
+                str(settings.ocr_psm),
             ],
             input=image,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=max(1, settings.ocr_timeout),
+            env={**os.environ, "OMP_THREAD_LIMIT": os.environ.get("OMP_THREAD_LIMIT", "1")},
             check=False,
         )
     except FileNotFoundError as exc:
@@ -65,4 +69,6 @@ def ocr_image(image: bytes) -> str:
     if result.returncode != 0:
         raise OCRUnavailable(f"OCR 引擎返回错误：{detail[:240] or result.returncode}")
 
-    return result.stdout.decode("utf-8", errors="replace").strip()
+    text = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").strip()
+    text = re.sub(r"[ \t]{3,}", " ", text)
+    return re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", text)

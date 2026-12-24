@@ -68,6 +68,16 @@ LANG_BY_EXT: dict[str, str] = {
     ".mjs": "javascript",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".kt": "kotlin",
+    ".vue": "vue",
+    ".wxml": "xml",
+    ".wxss": "css",
+    ".wxs": "javascript",
+    ".xml": "xml",
+    ".json": "json",
+    ".css": "css",
+    ".scss": "scss",
+    ".gradle": "groovy",
     ".go": "go",
     ".rs": "rust",
     ".cs": "csharp",
@@ -80,12 +90,47 @@ LANG_BY_EXT: dict[str, str] = {
 
 # 文档类型判定表
 CODE_EXTS = set(LANG_BY_EXT)
-REPORT_EXTS = frozenset({".pdf", ".doc", ".docx", ".md", ".markdown", ".tex", ".txt", ".rtf"})
+REPORT_EXTS = frozenset({".pdf", ".doc", ".docx", ".md", ".markdown", ".tex", ".txt", ".rtf", ".html", ".htm"})
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"})
 PPT_EXTS = frozenset({".ppt", ".pptx", ".key"})
 
 # 文件名或路径里出现这些词，判为赛题/规则类文档
 RULE_HINT_RE = re.compile(r"规则|赛题|题目|评分|说明|rule|problem|statement|spec", re.IGNORECASE)
+
+# 挂载目录可选的教学资料筛选。普通本地来源和网页投递沿用各自的扫描规则。
+_DOCUMENTS = {".pdf", ".docx", ".pptx", ".md", ".markdown", ".tex", ".txt", ".html", ".htm"}
+_EXCLUDED_PATH = re.compile(
+    r"报名|考评|签到|通讯录|身份证|花名册|个人信息|成绩表|名单|账号密码|帐号密码|密钥|"
+    r"(?:^|/)(?:debug|release|generated|vendor|unpackage|\.gradle|\.mvn|\.history|static/libs?)/|"
+    r"(?:^|/)(?:package-lock|project\.private\.config|google-services|output-metadata|appsettings[^/]*)\.json$|"
+    r"(?:^|/)(?:credentials?|secrets?|passwords?|keystore|local\.properties|~\$)[^/]*$|"
+    r"\.min\.(?:js|css)$|(?:^|/)R\.java$|(?:^|/)BuildConfig\.java$|(?<!\d)1[3-9]\d{9}(?!\d)", re.I,
+)
+
+
+def knowledge_candidate(relative: str, size: int) -> bool:
+    """仅收录可提取正文的文档和工程源文件，排除数据库转储和打包产物。"""
+    ext = Path(relative).suffix.lower()
+    if not size or _EXCLUDED_PATH.search(relative):
+        return False
+    if ext in {".pdf", ".docx", ".pptx"}:
+        return True
+    if ext in _DOCUMENTS:
+        return size <= 8 * 1024 * 1024
+    return ext in CODE_EXTS and ext != ".sql" and size <= 512 * 1024
+
+
+_PRIVATE_VALUE = re.compile(
+    r"(?<!\d)(?:1[3-9]\d{9}|\d{17}[\dX])(?!\d)|[\w.+-]{1,64}@[a-z0-9.-]{1,255}\.[a-z]{2,}|"
+    r"\b(?:sk-|AKIA|LTAI|eyJ)[a-z0-9_.-]{16,}|\bBearer\s+[\w.+/=-]{12,}|"
+    r"(?:password|passwd|api[_-]?key|access[_-]?key|secret|token|密码|口令)[\"']?[ \t]*[:=：][ \t]*"
+    r"(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s,;<>]+)|data:[\w.+/-]+;base64,[a-z0-9+/=]+", re.I,
+)
+
+
+def redact_knowledge(text: str) -> str:
+    """先遮蔽常见个人标识和配置值，保留换行以便按原文行号核对。"""
+    return _PRIVATE_VALUE.sub("[已遮蔽]", text)
 
 
 def is_ignored_dir(name: str) -> bool:

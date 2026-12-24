@@ -6,24 +6,23 @@
     换 embedding 模型时只需重新嵌入，不用重切文本；
   * 装好 pgvector 后自动建表、建 HNSW 索引，检索下推到数据库；
   * 没有 pgvector 的环境（例如本机开发库）自动退回应用层余弦计算，
-    功能可用但会提示规模上限。
+    分批遍历所有授权向量，内存只保留当前批和 Top-K。
 """
 
 from __future__ import annotations
 
 import logging
-import math
 import re
 from typing import Any
 
 import numpy as np
-from sqlalchemy import Float, text
-from sqlalchemy.dialects.postgresql import ARRAY, insert as pg_insert
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.db import engine
-from app.models.entities import ChunkEmbedding, DocumentChunk, FileAsset, Project
+from app.models.entities import ChunkEmbedding
 
 logger = logging.getLogger("myrag.vector")
 
@@ -42,7 +41,6 @@ class VectorStore:
     def __init__(self, backend: str | None = None) -> None:
         self.backend = (backend or settings.vector_backend or "pg").strip().lower()
         self._mode: str | None = None
-        self._table: str | None = None
         # 维度 -> 向量表名：不同维度的模型各自使用独立表，切换模型时互不干扰
         self._tables: dict[int, str] = {}
         self._prefix = (
@@ -87,9 +85,10 @@ class VectorStore:
         table = f"{self._prefix}_{dim}"
         if self._tables.get(dim) == table:
             return mode
-        self._table = table
         try:
             async with engine.begin() as conn:
+                await conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                                   {"key": f"myrag.vector.{table}"})
                 await conn.execute(
                     text(
                         f"""
@@ -102,6 +101,14 @@ class VectorStore:
                         """
                     )
                 )
+                # 从数组模式首次切换时保留原数组，按模型和维度补齐物理向量。
+                await conn.execute(text(f"""
+                    INSERT INTO {table} (chunk_id, model, embedding)
+                    SELECT e.chunk_id, e.model, e.embedding::vector
+                    FROM chunk_embeddings e
+                    WHERE e.dim = :dim AND e.embedding IS NOT NULL
+                    ON CONFLICT (chunk_id, model) DO NOTHING
+                """), {"dim": dim})
                 await conn.execute(
                     text(
                         f"CREATE INDEX IF NOT EXISTS idx_{table}_hnsw "
@@ -111,9 +118,7 @@ class VectorStore:
                     )
                 )
         except Exception as exc:
-            logger.warning("创建 pgvector 表/索引失败，降级为应用层回退：%s", exc)
-            self._mode = "fallback"
-            return self._mode
+            raise RuntimeError(f"无法初始化 {table}，请检查扩展、维度和写入权限") from exc
         self._tables[dim] = table
         return mode
 
@@ -163,22 +168,14 @@ class VectorStore:
         # 2) pgvector 模式：向量写入该维度的动态表
         if mode == "pgvector":
             table = self._tables.get(dim) or f"{self._prefix}_{dim}"
-            for item in items:
-                await session.execute(
-                    text(
-                        f"""
-                        INSERT INTO {table} (chunk_id, model, embedding)
-                        VALUES (:chunk_id, :model, CAST(:vec AS vector))
-                        ON CONFLICT (chunk_id, model)
-                        DO UPDATE SET embedding = EXCLUDED.embedding
-                        """
-                    ),
-                    {
-                        "chunk_id": item["chunk_id"],
-                        "model": model,
-                        "vec": _vector_literal(item["vector"]),
-                    },
-                )
+            await session.execute(
+                text(f"""
+                    INSERT INTO {table} (chunk_id, model, embedding)
+                    VALUES (:chunk_id, :model, CAST(:vec AS real[])::vector)
+                    ON CONFLICT (chunk_id, model) DO UPDATE SET embedding = EXCLUDED.embedding
+                """),
+                [{"chunk_id": item["chunk_id"], "model": model, "vec": item["vector"]} for item in items],
+            )
 
     # ------------------------------------------------------------------
     # 检索
@@ -193,6 +190,7 @@ class VectorStore:
         """
         conditions: list[str] = [
             "f.is_deleted = FALSE",
+            "f.project_id = c.project_id",
             "f.index_status = 'READY'",
             # 与 file_versions.latest_version(ready=True) 保持一致，先排除历史版再取 Top-K。
             "NOT EXISTS (SELECT 1 FROM files n WHERE NOT n.is_deleted AND n.index_status = 'READY' "
@@ -206,7 +204,7 @@ class VectorStore:
             params["year"] = int(year)
         project_ids = getattr(filters, "project_ids", None) or []
         if project_ids:
-            conditions.append("p.id::text = ANY(:project_ids)")
+            conditions.append("c.project_id = ANY(CAST(:project_ids AS uuid[]))")
             params["project_ids"] = [str(x) for x in project_ids]
         doc_types = getattr(filters, "doc_types", None) or []
         if doc_types:
@@ -217,7 +215,7 @@ class VectorStore:
             if not source_ids:
                 conditions.append("FALSE")
             else:
-                scope = "f.source_id::text = ANY(:source_ids)"
+                scope = "f.source_id = ANY(CAST(:source_ids AS uuid[]))"
                 if getattr(filters, "include_unassigned", True):
                     scope = f"({scope} OR f.source_id IS NULL)"
                 conditions.append(scope)
@@ -235,6 +233,8 @@ class VectorStore:
         dim: int | None = None,
     ) -> list[tuple[str, float]]:
         """向量检索，返回 [(chunk_id, score)]，按相似度降序。"""
+        if limit <= 0:
+            return []
         model = model or settings.embedding_model_key
         dim = int(dim or settings.ai_embed_dim)
         mode = await self.ensure(session, dim)
@@ -256,11 +256,15 @@ class VectorStore:
                 ORDER BY v.embedding <=> CAST(:q AS vector)
                 LIMIT :limit
             """
+            await session.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
             rows = (await session.execute(text(sql), params)).all()
+            if len(rows) < limit:
+                # 极窄 ACL/项目范围可能在 HNSW 扫描预算耗尽前凑不满 K，按过滤后的精确距离补查。
+                exact = sql.replace("ORDER BY v.embedding <=> CAST(:q AS vector)", "ORDER BY score DESC, c.id")
+                rows = (await session.execute(text(exact), params)).all()
             return [(str(row.chunk_id), float(row.score)) for row in rows]
 
-        # 回退模式：取候选后在应用层计算余弦相似度
-        params["candidate_limit"] = int(settings.vector_fallback_candidate_limit)
+        batch = min(settings.vector_fallback_candidate_limit, 1024)
         sql = f"""
             SELECT c.id AS chunk_id, e.embedding AS embedding
             FROM chunk_embeddings e
@@ -269,27 +273,21 @@ class VectorStore:
             JOIN projects p ON p.id = c.project_id
             WHERE e.model = :model AND e.dim = :dim AND e.embedding IS NOT NULL
               AND {where_sql}
-            LIMIT :candidate_limit
         """
-        rows = (await session.execute(text(sql), params)).all()
-        if not rows:
-            return []
+        rows = await session.stream(text(sql).execution_options(yield_per=batch), params)
         q = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q)) or 1.0
         scored: list[tuple[str, float]] = []
-        for row in rows:
-            vec = row.embedding or []
-            if not vec:
-                continue
-            arr = np.asarray(vec, dtype=np.float32)
-            if arr.shape[0] != q.shape[0]:
-                continue
-            denom = (float(np.linalg.norm(arr)) or 1.0) * q_norm
-            sim = float(np.dot(arr, q) / denom)
-            if sim > 0:
-                scored.append((str(row.chunk_id), sim))
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[:limit]
+        async for part in rows.partitions(batch):
+            valid = [row for row in part if len(row.embedding) == dim]
+            if valid:
+                matrix = np.asarray([r.embedding for r in valid], dtype=np.float32)
+                norms = np.linalg.norm(matrix, axis=1) * q_norm
+                sims = np.einsum("ij,j->i", matrix, q) / np.where(norms > 0, norms, 1)
+                scored.extend((str(r.chunk_id), float(sim)) for r, sim in zip(valid, sims) if sim > 0)
+                scored.sort(key=lambda item: (-item[1], item[0]))
+                del scored[limit:]
+        return scored
 
     # ------------------------------------------------------------------
     # 状态与重嵌入

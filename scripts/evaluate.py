@@ -276,6 +276,14 @@ async def check_planning(session, reader, source_id) -> None:
     source.visibility = "restricted"
     await session.commit()
     assert not await projects.list_projects(**options)
+    visible = await projects.list_projects(**{**options, "comparable": False})
+    assert not set(ids).intersection(p["id"] for p in visible)
+    try:
+        await projects.get_project(uuid.UUID(ids[0]), reader, session)
+    except HTTPException as exc:
+        assert exc.status_code == 404
+    else:
+        raise AssertionError("受限项目仍能打开详情")
     hidden = await strategy.create_plan(strategy.StrategyRequest(problem_text=problem), reader, session)
     assert not hidden["similar_projects"] and not hidden["citations"]
     try:

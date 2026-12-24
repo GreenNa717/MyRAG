@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 
 from app.core.ai_client import ai_client
 from app.core.lexical import coverage, match_word, normalize, terms
+from app.services.classify import redact_knowledge
 from app.services.chat_context import Question
 from app.services.retrieval import RetrievalHit
 
@@ -33,7 +34,12 @@ _DIRECTIONS = (
     re.compile(r"增[加长]|升[高至到]|提升|提高|上升|增长|变大"),
     re.compile(r"减[少小]|降[低至到]|下降|缩短|变小"),
 )
-_DETAIL = re.compile(r"多少|几(?:个|次|张|秒|倍)|多久|多长时间|阈值|耗时|分辨率|数量|准确率|召回率")
+_DETAIL = re.compile(r"多少|几(?:个|次|张|秒|倍|名)|多久|多长时间|阈值|耗时|分辨率|数量|准确率|召回率")
+_RANGE = re.compile(r"\d+(?:\.\d+)?\s*(?:[-~–—至到]|\.\.)\s*\d+")
+_SUITE = re.compile(r"第[一二三四五六七八九十\d]+套")
+_API_FIELDS = {"接口路径": "path", "请求方式": "method", "请求方法": "method"}
+_SOFT_BREAK = re.compile(r"(?<=[\u3400-\u9fff，、（“])\s*\n\s*(?=[\u3400-\u9fff，。、“”])")
+_EXTENSION = re.compile(r"\.[a-z][a-z0-9]{0,9}(?![a-z0-9])")
 _RATE = re.compile(r"(?:召回|准确|精确|命中|正确|误检|漏检|识别|成功|失败|覆盖)率")
 _GENERIC = {"方案", "算法", "模型", "方法", "技术", "实现", "函数", "代码", "源码", "报告", "文档", "策略"}
 
@@ -79,19 +85,64 @@ def _previous_topic(question: Question) -> str:
     return ""
 
 
+def _display_excerpt(excerpt: str) -> str:
+    """只在发送给模型和比对回答时合并版式换行，角标和原文预览保留原始字符串。"""
+    return re.sub(r"[ \t]*\r?\n[ \t]*", "", excerpt)
+
+
 def _passages(hit: RetrievalHit) -> list[str]:
     """按原文行和句号划分候选摘录。标题可以提示主题，但标题本身不作为答案。"""
     result = []
-    for line in hit.body.splitlines():
+    lines = hit.body.splitlines(keepends=True)
+    if hit.file_name.lower().endswith(".pptx"):
+        # 同一段落的括号内缩写常被拆成单独的行。只合并完整的括号结构，保留原始换行。
+        joined: list[str] = []
+        for line in lines:
+            if (len(joined) >= 2 and joined[-2].rstrip().endswith(("（", "("))
+                    and re.fullmatch(r"[a-zA-Z][\w .+-]{0,48}", joined[-1].strip())
+                    and line.lstrip().startswith(("）", ")"))):
+                joined[-2:] = [joined[-2] + joined[-1] + line]
+            else:
+                joined.append(line)
+        lines = joined
+    if hit.file_name.lower().endswith(".pdf"):
+        # 根据段落宽度识别折行。保留原有空格与换行，短标题、表格单元格、下一条编号独立。
+        merged: list[str] = []
+        previous = ""
+        for line in lines:
+            if len(previous.strip()) >= 15 and _SOFT_BREAK.search(previous.rstrip("\r\n")[-2:] + "\n" + line[:3]) and not re.match(r"\s*[一二三四五六七八九十]+、", line):
+                merged[-1] += line
+            else:
+                merged.append(line)
+            previous = line
+        lines = merged
+    for line in lines:
         line = line.strip()
         if not line or (hit.doc_type != "code" and _HEADING.match(line)):
             continue
         if hit.doc_type == "code":
             line = line.strip('"').strip()
         else:
-            line = re.sub(r"^(?:[-*]|\d+\.)\s+", "", line)
+            line = re.sub(r"^(?:[-*]\s+|\d+\.(?!\d)\s*)", "", line)
         result.extend(s.strip().rstrip("，,") for s in re.split(r"(?<=[。！？；])", line) if len(s.strip()) >= 4)
     return result
+
+
+def _api_value(hit: RetrievalHit, words: tuple[str, ...], field: str) -> str:
+    """同一分块可能包括多个接口。只在所问接口的基本信息中取字段。"""
+    lines = hit.body.splitlines()
+    for index, line in enumerate(lines):
+        if not re.match(rf"^\s*{field}\s*:\s*\S+", normalize(line)):
+            continue
+        heading = ""
+        for previous in reversed(lines[max(0, index - 5):index]):
+            value = normalize(previous).strip()
+            if value and value != "基本信息" and not re.match(r"^(?:path|method)\s*:", value):
+                heading = value
+                break
+        if words and all(match_word(word, heading) >= 0.8 for word in words):
+            return line.strip()
+    return ""
 
 
 def _pinned_excerpt(question: Question, hit: RetrievalHit) -> str:
@@ -151,6 +202,16 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
     words = terms(question.focus)
     if not words:
         return []
+    suite = _SUITE.search(question.query)
+    if suite:
+        words = tuple(w for w in words if w not in {suite[0], "赛题", "样题"})
+        if not words:
+            return []
+    is_range = len(words) > 1 and words[-1] == "范围"
+    wants_filename = re.search(r"文件(?:名|叫什么)", question.query)
+    wants_people = "几名" in question.query
+    if is_range:
+        words = words[:-1]
     specific = tuple(word for word in words if word not in _GENERIC)
     detail = words[-1]
     needs_value = _DETAIL.search(question.query) and "复杂度" not in question.focus
@@ -158,6 +219,16 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
     topic = _previous_topic(question)
     by_chunk: dict[str, Evidence] = {}
     for hit in (section for candidate in hits for section in _sections(candidate)):
+        if suite and suite[0] not in hit.file_name and suite[0] not in (hit.section_path or ""):
+            continue
+        if detail in _API_FIELDS:
+            subject = words[:-1]
+            if not subject and question.history and question.history[-1].sources[0].file_id == hit.file_id:
+                subject = tuple(w for w in terms(question.history[-1].question) if w not in _API_FIELDS)
+            value = _api_value(hit, subject, _API_FIELDS[detail])
+            if value:
+                by_chunk[hit.chunk_id] = Evidence(hit, value, hit.score)
+            continue
         body = normalize(hit.body)
         if topic and topic not in body and topic not in normalize(hit.section_path or ""):
             continue
@@ -173,7 +244,13 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
             continue
         best, best_score = "", 0.0
         for passage in _passages(hit):
-            normalized = normalize(passage)
+            normalized = normalize(_display_excerpt(passage))
+            if is_range and (not _RANGE.search(normalized) or match_word(detail, normalized) < 1):
+                continue
+            if wants_people and not re.search(r"\d+\s*(?:名|人|位)", normalized):
+                continue
+            if wants_filename and "文件夹" in normalized and not _EXTENSION.search(normalized):
+                continue
             if "复杂度" in question.focus and not _matches_complexity(question.query, normalized):
                 continue
             if needs_value and not _NUMBER.search(normalized):
@@ -183,6 +260,14 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
             if needs_value and detail not in _GENERIC and match_word(detail, normalized) < 1 and detail[-2:] not in normalized:
                 continue
             score = 0.55 * match_word(detail, normalized) + 0.45 * coverage(words, passage)
+            if hit.doc_type == "code" and detail.isascii() and re.search(
+                rf"(?:^|\s){re.escape(detail)}\s*\([^)]*\)\s*(?::|\{{|=>)", normalized,
+            ):
+                score = 1.6
+            if detail in {"新建", "创建"} and detail in normalized and "项目" in normalized:
+                score += 0.35
+            if wants_filename and _EXTENSION.search(normalized):
+                score += 0.4
             if hit.doc_type == "code" and detail == "返回" and re.match(r"return\b", passage):
                 score = 1.1
             # “总体方案”等标题下的正文通常直接以“采用…”开头，不会重复标题用词。
@@ -200,7 +285,11 @@ def select_evidence(question: Question, hits: list[RetrievalHit]) -> list[Eviden
                 by_chunk[hit.chunk_id] = item
     results = sorted(by_chunk.values(), key=lambda item: (item.relevance, item.hit.doc_type != "code"), reverse=True)
     # 剔除仅部分重合的弱候选，避免本来已找到准确原句还并列展示无关段落。
-    return [item for item in results if item.relevance >= results[0].relevance * 0.8]
+    unique: dict[tuple[str, str], Evidence] = {}
+    for item in results:
+        if item.relevance >= results[0].relevance * 0.8:
+            unique.setdefault((item.hit.project_id, _display_excerpt(item.excerpt)), item)
+    return list(unique.values())
 
 
 def build_messages(question: Question, evidence: list[Evidence]) -> list[dict[str, str]]:
@@ -210,8 +299,8 @@ def build_messages(question: Question, evidence: list[Evidence]) -> list[dict[st
         messages.append({"role": "assistant", "content": turn.answer})
     payload = {
         "问题": question.query, "检索问题": question.rewritten,
-        "资料": [{"编号": i, "项目": item.hit.project_name, "文件": item.hit.relative_path,
-                "章节": item.hit.section_path, "正文": item.hit.body, "摘录": item.excerpt}
+        "资料": [{"编号": i, "项目": redact_knowledge(item.hit.project_name), "文件": redact_knowledge(item.hit.relative_path),
+                "章节": item.hit.section_path, "正文": item.hit.body, "摘录": _display_excerpt(item.excerpt)}
                for i, item in enumerate(evidence, 1)],
     }
     messages.append({"role": "user", "content": json.dumps(payload, ensure_ascii=False)})
@@ -240,7 +329,7 @@ def _single_value_supported(sentence: str, words: tuple[str, ...], value: str, e
 def _supported(claim: str, item: Evidence) -> bool:
     """保守校验当前证据中的数值和关键词，不能用其他候选里的数字补证。"""
     sentence = normalize(claim).strip(" 。;!")
-    excerpt = normalize(item.excerpt)
+    excerpt = normalize(_display_excerpt(item.excerpt))
     if not sentence:
         return False
     if item.hit.doc_type == "code" and claim.strip().strip("`*").strip() == item.excerpt.strip():

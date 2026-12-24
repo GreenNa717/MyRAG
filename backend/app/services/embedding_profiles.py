@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -164,18 +165,59 @@ def _client_for_profile(profile: EmbeddingProfile):
     )
 
 
+_pending_batches: dict[tuple, list[tuple[list[str], asyncio.Future]]] = {}
+
+
+async def _batch_index_texts(profile: EmbeddingProfile, texts: list[str]) -> list[list[float]]:
+    """合并同一事件循环、档案和连接下的小文件尾批。查询向量不参与等待。"""
+    loop = asyncio.get_running_loop()
+    key = (loop, profile.id, profile.model_key, profile.base_url, profile.updated_at)
+    batch = _pending_batches.get(key)
+    if batch is None or sum(len(part) for part, _ in batch) + len(texts) > settings.ai_embed_batch:
+        batch = []
+        _pending_batches[key] = batch
+        client = _client_for_profile(profile)
+
+        async def send() -> None:
+            if _pending_batches.get(key) is batch:
+                _pending_batches.pop(key)
+            try:
+                merged = [t for part, _ in batch for t in part]
+                vectors = await client.embed(merged)
+                if len(vectors) != len(merged):
+                    raise RuntimeError("合并向量批次返回数量不匹配")
+                start = 0
+                for part, future in batch:
+                    if not future.done():
+                        future.set_result(vectors[start:start + len(part)])
+                    start += len(part)
+            except Exception as exc:
+                for _, future in batch:
+                    if not future.done():
+                        future.set_exception(exc)
+
+        loop.call_later(settings.index_coalesce_ms / 1000, lambda: loop.create_task(send()))
+    future = loop.create_future()
+    batch.append((texts, future))
+    return await future
+
+
 async def embed_texts(
     session: AsyncSession,
     texts: list[str],
     *,
     profile: EmbeddingProfile | None = None,
+    indexing: bool = False,
 ) -> list[list[float]]:
     """仅接收档案指定模型的完整结果。一个错误向量即令整批回滚。"""
     if not texts:
         return []
     if profile is None:
         profile = await resolve_active_profile(session)
-    vectors = await _client_for_profile(profile).embed(texts)
+    if indexing and settings.index_coalesce_ms > 0 and profile.provider != "mock" and len(texts) < settings.ai_embed_batch:
+        vectors = await _batch_index_texts(profile, texts)
+    else:
+        vectors = await _client_for_profile(profile).embed(texts)
     if len(vectors) != len(texts):
         raise RuntimeError(f"向量模型 {profile.model_key} 返回数量不匹配")
     for vector in vectors:

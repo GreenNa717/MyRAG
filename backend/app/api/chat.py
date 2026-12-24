@@ -96,13 +96,16 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
 
                 # 3) 仅在确认存在正文依据后调用对话模型。生成时释放数据库连接。
                 evidence = []
+                retrieval = {}
                 if (question.focus or question.previous_excerpt) and not question.clarification:
                     if question.pinned:
                         hits = [question.pinned]
                     else:
-                        hits = await hybrid_retrieve(session, question.rewritten, question.filters, focus=question.focus)
+                        hits = await hybrid_retrieve(session, question.rewritten, question.filters,
+                                                     focus=question.focus, metrics=retrieval)
                     evidence = select_evidence(question, hits)
                     await session.commit()
+                retrieval["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 citations: list[dict] = []
                 messages: list[dict[str, str]] = []
                 first_token_ms: int | None = None
@@ -150,6 +153,7 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                         "session_id": str(chat_session.id),
                         "latency_ms": latency_ms,
                         "rewritten_query": question.rewritten,
+                        "retrieval": retrieval,
                         "usage": {
                             "prompt_tokens": message.prompt_tokens,
                             "completion_tokens": message.completion_tokens,

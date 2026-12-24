@@ -56,6 +56,68 @@ def check_streams(root: Path) -> None:
     units = list(iter_units('doc.docx', office))
     assert '\n'.join(u.text for u in units).splitlines()[1:] == [f'记录 {n}' for n in range(2000)]
     assert '备注3' in next(iter_units('doc.pptx', office, start_index=2)).text
+    html = b'<head><title>skip</title></head><p>Title</p><script>hidden()</script><div>Path: /news</div>'
+    page = next(iter_units('api.html', html))
+    assert page.text == 'Title\nPath: /news' and page.line_start is None
+    source = b'<div id="app"></div>\n<script src="app.js"></script>'
+    page = next(iter_units('index.html', source))
+    assert page.text == source.decode() and page.line_start == 1 and page.chunk_level == 'html_source'
+    from PIL import Image
+    from app.core.config import settings
+    from app.services.parsers import DocumentParseError
+    legacy = bytes.fromhex('D0CF11E0A1B11AE1') + 'WordDocument'.encode('utf-16-le')
+
+    def extract(cmd, **options):
+        assert cmd[-1] == '-' and options['input'] == legacy
+        options['stdout'].write(('一、培养目标\n段落一\n二、学制\n段落二').encode())
+
+    with patch.object(settings, 'tika_jar', 'fixture.jar'), patch('subprocess.run', side_effect=extract) as java:
+        first, last = iter_units('legacy.docx', legacy)
+        assert first.line_start is None and last.text_cursor['engine'] == 'tika-word'
+        assert next(iter_units('old.doc', legacy, start_index=2, text_cursor=first.text_cursor)) == last
+        for data in (b'bad', legacy + 'EncryptedPackage'.encode('utf-16-le')):
+            try:
+                list(iter_units('invalid.docx', data))
+            except DocumentParseError:
+                continue
+            raise AssertionError('无效或加密文件未被拒绝')
+        assert java.call_count == 2
+    image = io.BytesIO()
+    Image.new('RGB', (300, 100), 'white').save(image, format='PNG')
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w') as z:
+        for part, target in [('word/document.xml', 'media/a.png'), ('ppt/slides/slide1.xml', '../media/a.png')]:
+            folder, name = part.rsplit('/', 1)
+            z.writestr(part, '<body><blip embed="r1"/><blip embed="r2"/></body>')
+            z.writestr(f'{folder}/_rels/{name}.rels', f'<Relationships><Rel Id="r1" Type="a/image" Target="{target}"/>'
+                       f'<Rel Id="r2" Type="a/image" TargetMode="External" Target="{target}"/></Relationships>')
+            z.writestr(part.split('/')[0] + '/media/a.png', image.getvalue())
+    with patch.object(settings, 'ocr_enabled', True), patch('app.services.parsers.ocr_image', return_value='课件原文') as ocr:
+        for name in ('image.docx', 'image.pptx'):
+            unit, = iter_units(name, archive)
+            assert unit.ocr_used and unit.text == '课件原文'
+        assert ocr.call_count == 2
+    gif = io.BytesIO()
+    frames = [Image.new('L', (40, 20), shade) for shade in (255, 210, 150, 80, 0)]
+    frames[0].save(gif, 'GIF', save_all=True, append_images=frames[1:])
+    slides = io.BytesIO()
+    with zipfile.ZipFile(slides, 'w') as z:
+        z.writestr('ppt/slides/slide1.xml', '<body><blip embed="img"/></body>')
+        z.writestr('ppt/slides/_rels/slide1.xml.rels',
+                   '<Relationships><Rel Id="img" Type="a/image" Target="../media/a.gif"/></Relationships>')
+        z.writestr('ppt/media/a.gif', gif.getvalue())
+    for target, expected in [(0, [0]), (2, [0, 2]), (4, [0, 2, 4]), (None, [0, 2, 4])]:
+        visited = []
+
+        def recognize(frame):
+            visited.append(frame.tell())
+            return '画面文字' if frame.tell() == target else ''
+
+        with patch.object(settings, 'ocr_enabled', True), patch('app.services.parsers._recognize_image', recognize):
+            unit, = iter_units('animation.pptx', slides)
+            assert visited == expected and unit.ocr_used == (target is not None)
+            assert unit.status == ('OK' if target is not None else 'OCR_NEEDED')
+    print('通过：离线网页正文、工程模板源码和仅含嵌图的 Word、PPT 识别')
     print('通过：双编码、CRLF、长行、DOCX 两千行表格和 PPTX 备注')
 
 
@@ -139,7 +201,7 @@ async def check_versions(session, root, reader, admin, source_id):
     assert len(chain) == 2 and chain[0]['parent_file_id'] == upload['approved_file_ids'][0]
     assert chain[0]['file_name'] == name and chain[0]['uploader'] == 'Reader'
     links = (await files.list_file_links(uuid.UUID(third), reader, session))['links']
-    assert any(l['id'] == str(code_id) and l['symbol'] == 'calibrate_score' for l in links), links
+    assert any(link['id'] == str(code_id) and link['symbol'] == 'calibrate_score' for link in links), links
     web = await session.get(DataSource, (await session.get(FileAsset, code_id)).source_id)
     web.visibility = 'restricted'
     await session.commit()
@@ -161,7 +223,7 @@ async def check_versions(session, root, reader, admin, source_id):
 
 
 def mixed_pdf(font: str | None) -> bytes:
-    """生成一页原生文字、一页扫描件和一页空白，普通离线回归允许模拟识别文字。"""
+    """原生文字、扫描文字、无内容页和纯白扫描图。"""
     import pymupdf
     from PIL import Image, ImageDraw, ImageFont
 
@@ -180,6 +242,10 @@ def mixed_pdf(font: str | None) -> bytes:
         page = doc.new_page(width=540, height=150)
         page.insert_image(page.rect, stream=buf.getvalue())
         doc.new_page()
+        white = io.BytesIO()
+        Image.new('L', (100, 100), 255).save(white, 'PNG')
+        page = doc.new_page(width=100, height=100)
+        page.insert_image(page.rect, stream=white.getvalue())
         return doc.tobytes()
 
 
@@ -207,7 +273,7 @@ async def check_ocr(session, reader, admin):
     file = await session.get(FileAsset, fid)
     pages = select(DocumentPage.status).where(DocumentPage.file_id == fid).order_by(DocumentPage.unit_no)
     chunks = select(DocumentChunk.id).where(DocumentChunk.file_id == fid).order_by(DocumentChunk.chunk_index)
-    assert (await session.scalars(pages)).all() == ['OK', 'OCR_NEEDED', 'EMPTY']
+    assert (await session.scalars(pages)).all() == ['OK', 'OCR_NEEDED', 'EMPTY', 'OCR_NEEDED']
     original = (await session.scalars(chunks)).one()
     settings.ocr_enabled = True
     for fail in (True, False):
@@ -226,8 +292,10 @@ async def check_ocr(session, reader, admin):
         assert ids[0] == original and len(ids) == 2 - int(fail)
         if fail:
             assert '超时' in file.error_msg
+            assert (await session.scalars(pages)).all() == ['OK', 'OCR_NEEDED', 'EMPTY', 'EMPTY']
+            assert not file.content_metrics['ocr_success_units']
     assert file.content_metrics['ocr_success_units'] == 1 and 'tesseract' in file.parse_engine
-    assert (await session.scalars(pages)).all() == ['OK', 'OK', 'EMPTY']
+    assert (await session.scalars(pages)).all() == ['OK', 'OK', 'EMPTY', 'EMPTY']
     _, answer, refs = await ask(reader, '平均耗时是多少？', project_ids=[pid])
     assert '128' in answer and refs[0]['page_num'] == 2 and refs[0]['chunk_id'] == str(ids[1]), (answer, refs)
     print('通过：混合 PDF 跨轮转补页、超时保留旧引用、问答引用第 2 页', '真实 Tesseract' if font else '模拟 OCR', answer)

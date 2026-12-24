@@ -15,6 +15,7 @@ import hashlib
 import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -23,8 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_client import BillingUnavailable
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.entities import (
@@ -37,7 +40,7 @@ from app.models.entities import (
     IndexJob,
     Project,
 )
-from app.services.classify import IMAGE_EXTS
+from app.services.classify import IMAGE_EXTS, redact_knowledge
 from app.services.file_links import REPORT_TYPES, refresh_project_links
 from app.services.file_versions import latest_version
 from app.services.embedding_profiles import (
@@ -67,6 +70,7 @@ CHUNK_OVERLAP = 60
 
 # 工作进程标识，写入 index_jobs.worker_id，便于排查任务被谁抢走
 _WORKER_ID = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+_billing_paused_until = 0.0
 
 
 @dataclass(slots=True)
@@ -86,6 +90,15 @@ class ChunkDraft:
 # ---------------------------------------------------------------------------
 # 任务入队
 # ---------------------------------------------------------------------------
+
+async def enqueue_approved(session: AsyncSession, files: list[FileAsset]) -> None:
+    """审核锁内批量入队，已有活动任务由数据库的部分唯一索引保护。"""
+    for start in range(0, len(files), 1000):
+        rows = [{"file_id": f.id, "project_id": f.project_id, "kind": "ingest",
+                 "status": "pending", "max_attempts": settings.index_job_max_attempts}
+                for f in files[start:start + 1000]]
+        await session.execute(pg_insert(IndexJob).values(rows).on_conflict_do_nothing())
+
 
 async def enqueue_ingest(session: AsyncSession, file: FileAsset) -> IndexJob:
     """为一个文件创建入库任务；已有待处理/运行中任务时直接返回它。"""
@@ -158,7 +171,7 @@ def _sha256_text(text_value: str) -> str:
 
 def _split_unit_drafts(unit: DocumentUnit) -> Iterator[ChunkDraft]:
     """逐块交给向量批次，避免大页所有草稿和向量同时驻留内存。"""
-    if unit.chunk_level == "function":
+    if unit.chunk_level == "function" and len(unit.text) <= 3000:
         yield ChunkDraft(text=unit.text, symbol=unit.section, start_line=unit.line_start,
                          end_line=unit.line_end, page_start=unit.page_no, page_end=unit.page_no,
                          section_path=unit.section, chunk_level="function")
@@ -316,7 +329,7 @@ async def _flush_chunks(
     if not pending:
         return next_chunk_index
     payloads = [item[1] for item in pending]
-    vectors = await embed_texts(session, payloads, profile=profile)
+    vectors = await embed_texts(session, payloads, profile=profile, indexing=True)
 
     chunks: list[DocumentChunk] = []
     for offset, (draft, payload, content_hash) in enumerate(pending):
@@ -385,8 +398,17 @@ async def _checkpoint(
 
 async def _append_unit(session, file, project, profile, pending, next_index, unit) -> int:
     """批次上限按分块而非整页计算，单个超长页面也不能突破模型请求上限。"""
+    unit.text = unit.text.replace("\x00", "")
+    if unit.section:
+        unit.section = unit.section.replace("\x00", "")[:255]
+    redact = (file.content_metrics or {}).get("redact_knowledge")
+    if redact:
+        unit.text = redact_knowledge(unit.text)
+        if unit.section:
+            unit.section = redact_knowledge(unit.section)
     for draft in _split_unit_drafts(unit):
-        payload = f"{_build_header(project, file, draft)}\n{draft.text}"
+        header = _build_header(project, file, draft)
+        payload = f"{redact_knowledge(header) if redact else header}\n{draft.text}"
         pending.append((draft, payload, _sha256_text(payload)))
         if len(pending) >= max(1, settings.index_embed_batch):
             next_index = await _flush_chunks(session, file, project, pending, next_index, profile)
@@ -399,7 +421,17 @@ async def _refresh_links(session: AsyncSession, file: FileAsset) -> None:
     if file.doc_type not in (*REPORT_TYPES, "code"):
         return
     try:
-        await refresh_project_links(session, file.project_id, file)
+        if (file.content_metrics or {}).get("redact_knowledge"):
+            # 大批导入期间每完成一个文件都遍历全项目，会反复读取同一批报告。
+            busy = await session.scalar(select(IndexJob.id).where(
+                IndexJob.project_id == file.project_id, IndexJob.kind == "ingest",
+                IndexJob.status.in_(("pending", "running")),
+            ).limit(1))
+            if busy:
+                return
+            await refresh_project_links(session, file.project_id)
+        else:
+            await refresh_project_links(session, file.project_id, file)
         await session.commit()
     except Exception:
         await session.rollback()
@@ -431,7 +463,13 @@ async def _retry_ocr(session, job, file, project, profile) -> None:
             finally:
                 iterator.close()
             cursor["last_page"] = page.unit_no
-            if not unit or unit.index != page.unit_no or not unit.text.strip():
+            if unit and unit.index == page.unit_no and unit.status == "EMPTY":
+                # 补页时核实为纯白的扫描页保留原页码，不计入 OCR 文字，也不生成分块。
+                page.status, page.error_msg = "EMPTY", None
+                page.char_count, page.content_hash = 0, None
+                file.ocr_needed = max(0, file.ocr_needed - 1)
+                continue
+            if not unit or unit.index != page.unit_no or unit.status != "OK" or not unit.text.strip():
                 page.error_msg = (unit.error if unit else None) or "OCR 未提取到文字"
                 cursor["error"] = page.error_msg
                 continue
@@ -597,6 +635,9 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
                     break
 
                 last_unit_index = unit.index
+                if unit.chunk_level == "html_source":
+                    file.doc_type, file.language = "code", "html"
+                    unit.chunk_level = "section"
                 text_cursor = unit.text_cursor
                 if unit.page_no:
                     physical_pages = unit.page_no
@@ -675,7 +716,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         file.pages_done = last_unit_index
         file.chunks_count = next_chunk_index
         file.ocr_needed = ocr_units
-        file.parse_engine = _engine_name(file)
+        file.parse_engine = (text_cursor or {}).get("engine") or _engine_name(file)
         file.content_metrics = {
             **(file.content_metrics or {}),
             **({"pages": physical_pages} if physical_pages else {}),
@@ -747,6 +788,8 @@ def _engine_name(file: FileAsset) -> str:
         return "docx-stream"
     if ext == ".pptx":
         return "pptx-stream"
+    if ext in {".html", ".htm"}:
+        return "html-source" if file.doc_type == "code" else "html-text"
     if file.doc_type == "code":
         return "tree-sitter"
     return "text-stream"
@@ -807,7 +850,7 @@ async def _run_embed_job(session: AsyncSession, job: IndexJob) -> None:
         if not chunks:
             break
         vectors = await embed_texts(
-            session, [chunk.content for chunk in chunks], profile=profile
+            session, [chunk.content for chunk in chunks], profile=profile, indexing=True
         )
         await vector_store.upsert(
             session,
@@ -878,8 +921,10 @@ async def _fail_job(session: AsyncSession, job: IndexJob, error: str, *, retry: 
     await session.commit()
 
 
-async def claim_job(session: AsyncSession) -> uuid.UUID | None:
+async def claim_job(session: AsyncSession, *, job_id: uuid.UUID | None = None) -> uuid.UUID | None:
     """抢占一个待处理任务；同时回收心跳超时的僵尸任务。"""
+    if time.monotonic() < _billing_paused_until:
+        return None
     # 心跳超时阈值放宽到 4 个心跳周期且不少于 120 秒，避免长批次向量化时被误判为僵尸任务
     cutoff = datetime.now(UTC) - timedelta(
         seconds=max(settings.index_heartbeat_seconds * 4, 120)
@@ -898,8 +943,9 @@ async def claim_job(session: AsyncSession) -> uuid.UUID | None:
                     error = NULL
                 WHERE id = (
                     SELECT id FROM index_jobs
-                    WHERE status = 'pending'
-                       OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < :cutoff))
+                    WHERE (CAST(:job_id AS uuid) IS NULL OR id = :job_id)
+                      AND (status = 'pending'
+                       OR (status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at < :cutoff)))
                     -- 按 updated_at 轮转：刚让出的任务排到队尾，保证多文件公平推进
                     ORDER BY COALESCE(updated_at, created_at) ASC, created_at ASC
                     FOR UPDATE SKIP LOCKED
@@ -908,7 +954,7 @@ async def claim_job(session: AsyncSession) -> uuid.UUID | None:
                 RETURNING id
                 """
             ),
-            {"worker": _WORKER_ID, "cutoff": cutoff},
+            {"worker": _WORKER_ID, "cutoff": cutoff, "job_id": job_id},
         )
     ).first()
     await session.commit()
@@ -935,6 +981,7 @@ async def _heartbeat(job_id: uuid.UUID) -> None:
 
 async def run_job(job_id: uuid.UUID) -> None:
     """执行单个任务并处理异常与重试。"""
+    global _billing_paused_until
     async with AsyncSessionLocal() as session:
         # 确保数据库里已有生效模型档案（全新库/迁移后首次运行会在此初始化）
         try:
@@ -950,6 +997,15 @@ async def run_job(job_id: uuid.UUID) -> None:
                 await _run_embed_job(session, job)
             else:
                 await _run_ingest_job(session, job)
+        except BillingUnavailable as exc:
+            # 同进程所有消费协程共享冷却期。保留已提交的游标，欠费不耗尽文件重试次数。
+            _billing_paused_until = time.monotonic() + settings.index_billing_retry_seconds
+            logger.warning("模型服务欠费，暂停索引 %s 秒", settings.index_billing_retry_seconds)
+            await session.rollback()
+            job = await session.get(IndexJob, job_id, with_for_update=True)
+            if job and job.worker_id == _WORKER_ID and job.status == "running":
+                job.attempts = max(0, job.attempts - 1)
+                await _fail_job(session, job, f"索引暂停：{exc}", retry=True)
         except DocumentParseError as exc:
             # 解析错误属于确定性失败，不重试；先回滚当前事务再落失败状态
             await session.rollback()

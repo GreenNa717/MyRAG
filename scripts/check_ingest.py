@@ -45,13 +45,16 @@ def run(suite: Callable[[Path, int], Awaitable[None]] | None = None, *, live_mod
             PGCLIENTENCODING="UTF8", VECTOR_BACKEND="fallback", AI_RERANK_PROVIDER="mock",
             INDEX_WORKER_ENABLED="false", INDEX_PAGE_BATCH="1", INDEX_JOB_MAX_ATTEMPTS="2",
             INDEX_UNITS_PER_CLAIM="1", INDEX_MAX_UNITS_PER_FILE="0", UPLOAD_CHUNK_SIZE="8",
+            INDEX_COALESCE_MS="0", OCR_ENABLED="false", TIKA_JAR="", AI_RERANK_MODEL="", INDEX_EMBED_BATCH="32",
         )
         # 日常回归始终离线。只有评测脚本的显式 --live 才读取对话和向量模型配置。
         if live_models:
             os.environ['AI_FALLBACK_TO_MOCK'] = 'false'
         else:
             os.environ.update(AI_PROVIDER="mock", AI_EMBED_PROVIDER="mock", AI_EMBED_MODEL="fixture",
-                              AI_EMBED_DIM="64", AI_CHAT_PROVIDER="mock", AI_FALLBACK_TO_MOCK="true")
+                              AI_EMBED_DIM="64", AI_CHAT_PROVIDER="mock", AI_CHAT_MODEL="", AI_FALLBACK_TO_MOCK="true",
+                              AI_EMBED_QUERY_INSTRUCTION="", AI_CHAT_REASONING_EFFORT="", AI_MAX_RETRIES="1",
+                              AI_EMBED_BATCH="10", AI_EMBED_API_KEY="", AI_CHAT_API_KEY="", AI_RERANK_API_KEY="")
         pg("initdb", "-D", db, "-U", "fixture", "--locale=C", "-E", "UTF8", "--no-sync")
         pg("pg_ctl", "-D", db, "-o", f"-p {port} -h 127.0.0.1 -F", "-w", "-l", root / "db.log", "start")
         try:
@@ -76,6 +79,7 @@ async def checks(root: Path, port: int) -> None:
     assert engine.url.port == port and settings.nas_root_path == root / "data"
     assert settings.upload_root_path.parent == settings.temp_root_path.parent == root
     try:
+        await check_model_clients()
         async with AsyncSessionLocal() as session:
             user = User(username="fixture", display_name="Fixture", role="admin", status="active", password_hash="disabled")
             session.add(user)
@@ -98,6 +102,14 @@ async def checks(root: Path, port: int) -> None:
             report = base / "report.md"
             report.write_text("# One\nmarkeralpha\n# Two\nold body\n", encoding="utf-8")
             await approve((await scan())[0])
+            from app.core.ai_client import BillingUnavailable
+            with patch.object(ingest, "_billing_paused_until", 0), patch.object(
+                ingest, "embed_texts", side_effect=BillingUnavailable("Arrearage"),
+            ):
+                assert await ingest.process_pending_jobs(5) == 1
+                assert await scalar("SELECT attempts FROM index_jobs WHERE status='pending'") == 0
+                assert await scalar("SELECT count(*) FROM document_chunks") == 0
+            print("通过：模型欠费暂停领取、保留重试额度且不提交半批向量")
             await ingest.process_pending_jobs(1)
             assert await scalar("SELECT count(*) FROM document_chunks") == 1
             checkpoint = await scalar("SELECT progress FROM index_jobs WHERE status='pending'")
@@ -285,6 +297,62 @@ async def check_uploads(session, user) -> None:
     assert result["review_id"] == repeat["review_id"] and not directory.exists()
     assert next((settings.upload_root_path / str(uid)).iterdir()).read_bytes() == data
     print("通过：分片越界、长度、缺片、摘要、重传、合并结果和重复完成")
+
+
+async def check_model_clients() -> None:
+    import urllib.error
+    from unittest.mock import AsyncMock
+    from app.core.ai_client import AIError, BillingUnavailable, OpenAICompatibleClient
+    from app.services import embedding_profiles as models
+    from app.models.entities import EmbeddingProfile
+
+    client = OpenAICompatibleClient(base_url="http://127.0.0.1:1", model="test", dim=2)
+
+    def response(path, payload):
+        assert path == "embeddings" and len(payload["input"]) <= 10
+        return {"data": [{"index": i, "embedding": [1, int(t)]} for i, t in enumerate(payload["input"])][::-1]}
+
+    with patch.object(client, "_post_json", side_effect=response) as post:
+        assert await client.embed([str(i) for i in range(22)]) == [[1, i] for i in range(22)]
+        assert post.call_count == 3
+    for vector in ([0, 0], [1], [1, float('nan')]):
+        with patch.object(client, "_post_json", return_value={"data": [{"index": 0, "embedding": vector}]}):
+            try:
+                await client.embed(["a"])
+            except AIError:
+                continue
+            raise AssertionError("无效向量未拦截")
+    client.provider_name = "dashscope"
+    results = [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.2}]
+    with patch.object(client, "_post_json", return_value={"output": {"results": results}}) as post:
+        assert await client.rerank("q", ["a", "b"]) == [0.2, 0.9]
+        path, payload = post.call_args.args
+        assert path == "services/rerank/text-rerank/text-rerank" and payload["parameters"]["top_n"] == 2
+        assert payload["input"] == {"query": "q", "documents": ["a", "b"]}
+        results[0]["index"] = 0
+        try:
+            await client.rerank("q", ["a", "b"])
+        except AIError:
+            pass
+        else:
+            raise AssertionError("重排重复编号未被拦截")
+    errors = [urllib.error.HTTPError("", 400, "", {}, io.BytesIO(data)) for data in (
+        b'{"error":{"code":"ServiceUnavailable"}}', b'{"code":"Arrearage"}',
+    )]
+    with patch("urllib.request.urlopen", side_effect=errors) as post, patch("app.core.ai_client.time.sleep"):
+        try:
+            await client.embed(["a"])
+        except BillingUnavailable:
+            assert post.call_count == 2
+        else:
+            raise AssertionError("欠费应向任务队列传递")
+    fake = AsyncMock()
+    fake.embed.side_effect = lambda items: [[int(x)] for x in items]
+    profiles = [EmbeddingProfile(id=uuid.uuid4(), model_key=k, base_url="local") for k in ("a", "b")]
+    with patch.object(models, "_client_for_profile", return_value=fake):
+        values = await asyncio.gather(*(models._batch_index_texts(profiles[i % 2], [str(i)]) for i in range(6)))
+        assert values == [[[i]] for i in range(6)] and fake.embed.await_count == 2
+    print("通过：向量分批、响应乱序、非法向量、百炼原生精排、容量重试和跨档案合批隔离")
 
 
 async def check_heartbeat(session, user) -> None:

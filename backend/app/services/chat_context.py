@@ -31,7 +31,7 @@ _REF_NUMBER = re.compile(r"(?<![a-zA-Z0-9_)])\[(\d{1,4})\]")
 _POSITION = re.compile(r"前者|后者")
 _SHORT_DETAIL = re.compile(
     r"^(?:那|还有)?(?:平均|单次|实际|运行|时间|空间)?"
-    r"(?:耗时|复杂度|阈值|分辨率|准确率|召回率|速度|性能|原理|缺点|优点|实现方式|训练数据)"
+    r"(?:耗时|复杂度|阈值|分辨率|准确率|召回率|速度|性能|原理|缺点|优点|实现方式|训练数据|竞赛满分|满分|请求方式|请求方法)"
 )
 
 
@@ -106,16 +106,21 @@ def _focus(text: str) -> str:
     """抽出本轮要核实的细节，避免上一轮的高分项目名掩盖新问题。"""
     text = _POSITION.sub(" ", _REF_NUMBER.sub(" ", text))
     text = re.sub(r"(?:该|这个|那个|上述|这段|那段|这份)(?:项目|算法|模型|函数|方案|代码|报告|文件)", " ", text)
-    text = re.sub(r"(?:请问|请|那么|再问一下|还有|具体|详细|关于|介绍一下|帮我总结一下|解释一下|引用)", " ", text)
+    text = re.sub(r"(?:请问|请(?!求)|那么|再问一下|还有|具体|详细|关于|介绍一下|帮我总结一下|解释一下|引用)", " ", text)
     text = re.sub(r"^那", "", text)
     text = re.sub(r"(?:技术报告|源码|代码|报告|文档|方案)(?:中|里)的?", " ", text)
     text = re.sub(r"(?:时间|算法)?复杂度", " 复杂度", text)
     text = re.sub(r"(?<=率)(?:提高|提升|上升|增加|降低|下降)", " ", text)
     text = re.sub(r"(?:终止|停止)搜索", "终止", text)
+    text = re.sub(r"(?:需要|应该|应当|必须)(?=创建|新建|提交|打开)", " ", text)
+    text = re.sub(r"(?:项目)?文件(?:名(?:称)?|叫什么)", " 文件 ", text)
+    text = re.sub(r"(第[一二三四五六七八九十\d]+套)", r" \1 ", text)
+    text = re.sub(r"(?:由)?几名", " ", text)
+    text = re.sub(r"(?<=选手)组成", " ", text)
     text = re.sub(r"(?:单张图?片?|图片单张)(?:推理)?(?:需要|花费)?(?=多少毫秒)", "单张 ", text)
     text = re.sub(r"(?:需要|分别|大约|大概)?(?:是多少|有多少|为多少|要多久|多久|多长时间|有几个|有多大)(?:张图片|张图)?", " ", text)
     text = re.sub(r"是?(?:怎么|如何)(?:做|实现|处理|计算|解决|避免|进行)?", " ", text)
-    text = re.sub(r"(?<=[\u3400-\u9fff]{2})(?:方法|方式|(?<!参)数量|策略)(?=[\s是？?呢]|$)", " ", text)
+    text = re.sub(r"(?<=[\u3400-\u9fff]{2})(?<!请求)(?:方法|方式|(?<!参)数量|策略)(?=[\s是？?呢]|$)", " ", text)
     text = re.sub(r"(?:是|有|在|为)$", "", text.strip(" ？?。！!呢吗"))
     text = re.sub(r"(?:训练集|训练数据)(?:大小|图片)", "训练数据", text)
     text = text.replace("返回值", "返回")
@@ -183,6 +188,12 @@ async def prepare_question(
     # 上轮同时谈及多个项目时，指定角标足以定位原句，无须把混合回答再次放进提示词。
     history = history[start:] if all(hit.project_id in project_ids for hit in last.sources) else []
     subject = refs[0].symbol_name or refs[0].section_path or refs[0].file_name
+    # 同页有多个接口时，仅重排“请求方式”容易选到隔壁接口，保留上次查询中的接口名。
+    fields = {"请求方式", "请求方法", "接口路径"}
+    if focus in fields:
+        previous = _focus(normalize(last.question)).split()
+        if previous and previous[-1] in fields:
+            focus = " ".join([*previous[:-1], focus])
     code_reference = refs[0].doc_type == "code" and re.search(r"函数|这段代码|上述代码|返回值", text)
     pinned = refs[0] if selected or code_reference or expand else None
     previous_excerpt = ""

@@ -45,7 +45,8 @@ async def _bootstrap() -> None:
     """启动引导：确保本地目录存在、内置数据源存在，并在库中无用户时创建首个管理员。"""
     settings.upload_root_path.mkdir(parents=True, exist_ok=True)
     settings.temp_root_path.mkdir(parents=True, exist_ok=True)
-    settings.nas_root_path.mkdir(parents=True, exist_ok=True)
+    if not settings.nas_root_path.is_dir():
+        logger.warning("默认 NAS 路径不可用，请检查只读挂载")
 
     async with AsyncSessionLocal() as session:
         await ensure_builtin_sources(session)
@@ -61,11 +62,7 @@ async def _bootstrap() -> None:
             )
             session.add(admin)
             await session.commit()
-            logger.info(
-                "已创建初始管理员：%s / %s（请登录后尽快修改密码）",
-                settings.bootstrap_admin_username,
-                settings.bootstrap_admin_password,
-            )
+            logger.info("已创建初始管理员，请登录后尽快修改密码")
 
         # 同步环境变量里的向量模型配置：首次创建档案；换模型时自动后台补齐并平滑切换
         try:

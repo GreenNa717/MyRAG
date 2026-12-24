@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import require_admin
 from app.core.db import get_session
 from app.models.entities import FileAsset, Project, ProjectMember, ReviewTask, UploadBatch, User
-from app.services.ingest import enqueue_ingest
+from app.services.ingest import enqueue_approved
 from app.services.file_versions import assign_versions
 from app.services.review import existing_files, lock_source_inventory, summarize_suggestion
 
@@ -242,8 +242,7 @@ async def approve_review(
     # 4) 入队索引任务：由后台 worker 逐页流式处理，接口立即返回
     # 先 flush，让上面设置的 project_id / index_status 对后续查询可见
     await session.flush()
-    for f in approved:
-        await enqueue_ingest(session, f)
+    await enqueue_approved(session, approved)
     await session.commit()
 
     return {

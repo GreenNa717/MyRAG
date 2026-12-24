@@ -16,10 +16,10 @@ def normalize(text: str) -> str:
 _QUESTION = re.compile(
     r"请问|请帮我|帮我|能否|可以|告诉我|解释一下|介绍一下|总结一下|具体说说|一下|"
     r"上述|上面|刚才|之前|这个|那个|这些|那些|其中|它们|它|该项目|这个项目|项目|"
-    r"怎么样|是什么|是多少|为什么|怎么|如何|什么|哪些|哪种|多少|几个|几次|哪里|哪个|"
+    r"怎么样|是什么|是多少|为什么|怎么|如何|叫什么|什么|哪些|哪种|多少|几个|几次|哪里|哪个|"
     r"有没有|是否|有何|用了|使用了|采用了|用的|分别|到底|是谁|的|呢|吗|了|以及|和|与"
 )
-_TERM = re.compile(r"[a-z_][a-z0-9_]*|\d+(?:\.\d+)?|[\u3400-\u9fff]+")
+_TERM = re.compile(r"模块[a-z](?![a-z])|[a-z_][a-z0-9_]*|\d+(?:\.\d+)?|[\u3400-\u9fff]+")
 _IGNORED = frozenset({
     "请给出", "请说明", "详细", "具体", "相关", "里面", "进行", "使用", "采用", "the", "of",
     "is", "how", "what", "does", "and", "有用",
@@ -29,6 +29,7 @@ _ALIASES = {
     word: group for group in (
         ("最短路径", "最短路"), ("训练数据", "训练集", "训练样本"), ("毫秒", "ms"),
         ("耗时", "运行时间", "执行时间", "运行耗时", "用时"), ("阈值", "门限"),
+        ("接口路径", "path"), ("请求方式", "请求方法", "method"),
     ) for word in group
 }
 
@@ -36,7 +37,8 @@ _ALIASES = {
 def terms(text: str, limit: int = 32) -> tuple[str, ...]:
     """有序去重。全角数字与字母按半角匹配，函数名中的下划线保留。"""
     result: dict[str, None] = {}
-    for match in _TERM.finditer(_QUESTION.sub(" ", normalize(text))):
+    query = re.sub(r"模块\s*([a-z])(?![a-z])", r" 模块\1 ", normalize(text))
+    for match in _TERM.finditer(_QUESTION.sub(" ", query)):
         word = match.group()
         if len(word) < 2 or word in _IGNORED or not word.strip("_"):
             continue
@@ -61,7 +63,7 @@ def search_terms(query: str, limit: int = 20) -> list[str]:
                 result[synonym] = None
     for size in (3, 2):
         for word in words:
-            if not word.isascii() and len(word) > size:
+            if not word.isascii() and word.lower() == word.upper() and len(word) > size:
                 for fragment in _windows(word, size):
                     if len(result) >= limit:
                         return list(result)
@@ -76,6 +78,8 @@ def _identifier(word: str) -> re.Pattern[str]:
 
 
 def match_word(word: str, normalized_text: str) -> float:
+    if re.fullmatch(r"模块[a-z]", word):
+        return float(re.search(r"模块\s*" + word[-1] + r"(?![a-z])", normalized_text) is not None)
     if word in ("ms", "毫秒"):
         # 英文单位常紧跟数值（18ms），也要排除 items 等单词结尾的 ms。
         return float("毫秒" in normalized_text or re.search(r"(?<![a-z_])ms(?![a-z0-9_])", normalized_text) is not None)
