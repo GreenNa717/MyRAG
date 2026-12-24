@@ -3,41 +3,51 @@
 /**
  * 网页投递弹窗。
  *
- * 队员把文件（可含 zip）拖进来，附一句大白话说明即可提交；
- * 提交后不会直接进档案馆，而是生成一条待审建议单，由管理员在审核台确认。
- * 组件只负责「选文件 → 上传 → 给出结果」，不关心后端如何生成建议单。
+ * 文档、报告、源码与资料压缩包拖进来即可提交：
+ *   * 默认直通入库：自动去重、归入或创建集合并入队索引；
+ *   * 数据源开启人工审核时则生成待审建议单，由管理员在入库审核台确认；
+ *   * 可选择「新建集合」或「加入已有集合」，也支持由后端按建议自动命名。
+ * 组件只负责「选文件 → 选归属 → 上传 → 给出结果」。
  */
 
 import { useCallback, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/feedback";
-import { Field, Textarea } from "@/components/ui/form";
+import { Field, Input, Select, Textarea } from "@/components/ui/form";
 import { IconClose, IconUpload } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/modal";
-import { uploadFileChunked, uploadFiles, type UploadResult } from "@/lib/api";
+import { uploadFileChunked, uploadFiles, type UploadResult, type UploadTarget } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import type { ProjectCard } from "@/lib/types";
 
 /** 超过该体积的单文件走分片上传，避免大文档一次性占用浏览器与服务端内存。 */
 const CHUNKED_THRESHOLD = 16 * 1024 * 1024;
 
 export function UploadModal({
   open,
+  projects = [],
   onClose,
   onUploaded,
 }: {
   open: boolean;
+  /** 可追加的已有集合（来自知识库列表，已归档集合不可追加） */
+  projects?: ProjectCard[];
   onClose: () => void;
-  /** 上传成功后的回调，父页面据此刷新审核队列等数据。 */
+  /** 上传成功后的回调，父页面据此刷新集合列表等数据。 */
   onUploaded?: (result: UploadResult) => void;
 }) {
   const [files, setFiles] = useState<File[]>([]);
   const [note, setNote] = useState("");
+  const [newName, setNewName] = useState("");
+  const [targetMode, setTargetMode] = useState<"new" | "existing">("new");
+  const [existingId, setExistingId] = useState("");
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<UploadResult | null>(null);
   const [progress, setProgress] = useState<{ uploaded: number; total: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const selectableProjects = projects.filter((project) => project.status !== "archived");
 
   /** 文件名与体积无法判断内容相同。保留所有选择，服务端在审核时按内容判重。 */
   const addFiles = useCallback((picked: FileList | null) => {
@@ -61,6 +71,9 @@ export function UploadModal({
     if (uploading) return;
     setFiles([]);
     setNote("");
+    setNewName("");
+    setExistingId("");
+    setTargetMode("new");
     setError(null);
     setResult(null);
     setProgress(null);
@@ -73,6 +86,16 @@ export function UploadModal({
       setError("先选至少一个文件");
       return;
     }
+    if (targetMode === "existing" && !existingId) {
+      setError("请选择一个要加入的已有集合，或改为新建集合");
+      return;
+    }
+    const target: UploadTarget =
+      targetMode === "existing" && existingId
+        ? { project_id: existingId }
+        : newName.trim()
+          ? { project_name: newName.trim() }
+          : {};
     setUploading(true);
     setError(null);
     setProgress(null);
@@ -80,10 +103,13 @@ export function UploadModal({
       // 单个大文件走分片上传；多文件或小文件仍走一次 multipart 提交
       const uploaded =
         files.length === 1 && files[0].size > CHUNKED_THRESHOLD
-          ? await uploadFileChunked(files[0], note.trim(), (done, total) =>
-              setProgress({ uploaded: done, total }),
+          ? await uploadFileChunked(
+              files[0],
+              note.trim(),
+              (done, total) => setProgress({ uploaded: done, total }),
+              target,
             )
-          : await uploadFiles(files, note.trim());
+          : await uploadFiles(files, note.trim(), target);
       setResult(uploaded);
       setFiles([]);
       setNote("");
@@ -103,8 +129,8 @@ export function UploadModal({
       open={open}
       onClose={handleClose}
       title="投递资料"
-      kicker="UPLOAD · 待审核箱"
-      description="代码、报告、赛题原件都可以扔进来，多个文件或 zip 一起传。"
+      kicker="UPLOAD · 资料投递"
+      description="文档、报告、源码与资料压缩包都可以上传，多个文件或 zip 一起传；默认自动去重并直通入库。"
       width="md"
       footer={
         <>
@@ -175,15 +201,79 @@ export function UploadModal({
           </div>
         ) : null}
 
+        {/* 归属集合：新建（自动/指定名称）或加入已有集合 */}
+        <div className="flex flex-col gap-3 rounded-[12px] border border-line bg-surface2/40 p-4">
+          <div className="flex items-center justify-between gap-3">
+            <span className="label-mono">归属集合</span>
+            <div
+              className="flex items-center rounded-[10px] border border-line bg-surface p-0.5"
+              role="group"
+              aria-label="归属方式"
+            >
+              {([
+                { value: "new", label: "新建集合" },
+                { value: "existing", label: "加入已有集合" },
+              ] as const).map((item) => {
+                const active = targetMode === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    aria-pressed={active}
+                    disabled={uploading}
+                    onClick={() => setTargetMode(item.value)}
+                    className={
+                      active
+                        ? "rounded-[8px] bg-ink px-2.5 py-1.5 text-[12px] text-bg"
+                        : "rounded-[8px] px-2.5 py-1.5 text-[12px] text-ink2 transition-colors duration-150 hover:text-ink"
+                    }
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {targetMode === "new" ? (
+            <Field
+              label="集合名称（选填）"
+              hint="留空则按资料内容自动命名；填写后优先复用同名可写集合，否则新建该名称的集合。"
+            >
+              <Input
+                value={newName}
+                onChange={(event) => setNewName(event.target.value)}
+                placeholder="例：产品需求文档、论文资料、项目复盘"
+                disabled={uploading}
+                maxLength={255}
+              />
+            </Field>
+          ) : (
+            <Field label="已有集合" hint="已归档集合不可追加文件；直通模式下将校验集合可见性与成员写权限。">
+              <Select
+                value={existingId}
+                onChange={(event) => setExistingId(event.target.value)}
+                disabled={uploading}
+              >
+                <option value="">请选择集合</option>
+                {selectableProjects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+        </div>
+
         <Field
           label="附言（选填）"
-          hint="用大白话说清这是哪个比赛、哪一届、哪一版，AI 判断归属会更准。"
+          hint="用一两句话说明文档主题、版本或来源，便于后续检索与审核判断。"
         >
           <Textarea
             rows={3}
             value={note}
             onChange={(event) => setNote(event.target.value)}
-            placeholder="例：2024 省赛 A 题，小王改完的终版代码和报告"
+            placeholder="例：2025 年产品需求文档终版，包含接口说明与验收标准"
             disabled={uploading}
           />
         </Field>
@@ -211,8 +301,9 @@ export function UploadModal({
 
         {result ? (
           <Alert tone="ok">
-            已收到 {result.file_count} 个文件，审核单已生成。
-            {result.message}；管理员批准后才会进入档案馆并可被问答检索。
+            已收到 {result.file_count} 个文件。{result.auto_approved
+              ? `${result.message || "已自动入库"}；已入队索引，稍候即可被问答检索。`
+              : `${result.message || "审核单已生成"}；管理员批准后进入知识库并可被问答检索。`}
           </Alert>
         ) : null}
       </div>

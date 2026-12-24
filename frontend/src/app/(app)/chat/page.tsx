@@ -20,16 +20,23 @@ import { EmptyState } from "@/components/ui/card";
 import { Alert, Spinner } from "@/components/ui/feedback";
 import { Select, Textarea } from "@/components/ui/form";
 import { IconHistory, IconPlus, IconSend, IconStop } from "@/components/ui/icons";
-import { listChatMessages, listSources, streamChat } from "@/lib/api";
+import { fetchSystemStatus, listChatMessages, listSources, streamChat } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import type { AnswerMode } from "@/lib/api";
 import type { ChatMessage, ChatSessionSummary, Citation, DataSource } from "@/lib/types";
 
 /** 空状态展示的示例问题，点一下即可填入输入框。 */
 const EXAMPLES: string[] = [
-  "2024 省赛 B 题的图像识别方案用了哪些算法？",
+  "图像识别方案用了哪些算法？",
   "智慧调度平台单次取最小值的复杂度是多少？",
   "build_path 在目标不可达时返回什么？",
   "小目标召回率提升了多少个百分点？",
+];
+
+/** 问答风格选项：默认归纳引用，可切换为严格逐字。 */
+const ANSWER_MODES: Array<{ value: AnswerMode; label: string; title: string }> = [
+  { value: "grounded", label: "归纳引用", title: "基于召回资料做总结、归纳与对比，每条结论附引用角标" },
+  { value: "strict_quote", label: "严格逐字", title: "只允许逐字摘录原文，禁止改写与归纳" },
 ];
 
 /** 生成消息 id；优先用浏览器原生 UUID，老环境退回时间戳。 */
@@ -53,6 +60,8 @@ export default function ChatPage() {
   // 数据源过滤：只检索某个数据源下的资料，空串表示全部可见数据源
   const [sources, setSources] = useState<DataSource[]>([]);
   const [sourceFilter, setSourceFilter] = useState("");
+  // 问答风格：默认归纳引用（grounded），可按次切换严格逐字（strict_quote）
+  const [answerMode, setAnswerMode] = useState<AnswerMode>("grounded");
   // 从本次可见来源读取管理员配置的提问，避免把私有项目名写进浏览器静态资源。
   const exampleGroups = sources
     .filter((source) => source.enabled && (!sourceFilter || source.id === sourceFilter))
@@ -68,6 +77,13 @@ export default function ChatPage() {
     listSources()
       .then(setSources)
       .catch(() => setSources([]));
+    // 尊重后端全局默认问答风格（默认 grounded），旧版后端缺省时保持 grounded
+    fetchSystemStatus()
+      .then((status) => {
+        const preferred = status.ingest?.default_answer_mode;
+        if (preferred === "grounded" || preferred === "strict_quote") setAnswerMode(preferred);
+      })
+      .catch(() => undefined);
   }, []);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -130,6 +146,7 @@ export default function ChatPage() {
         citations: [],
         pending: true,
         status: "正在检索资料…",
+        answer_mode: answerMode,
       };
 
       setMessages((prev) => [...prev, userMessage, assistantMessage]);
@@ -146,6 +163,7 @@ export default function ChatPage() {
             session_id: sessionId,
             mode: "qa",
             filters: sourceFilter ? { source_ids: [sourceFilter] } : undefined,
+            answer_mode: answerMode,
           },
           {
             onSession: (sid) => {
@@ -163,6 +181,7 @@ export default function ChatPage() {
                 pending: false,
                 status: undefined,
                 latency_ms: payload.latency_ms,
+                answer_mode: payload.answer_mode ?? answerMode,
                 followUp: Boolean(payload.rewritten_query && payload.rewritten_query !== query),
               }),
             onError: (message) =>
@@ -199,7 +218,7 @@ export default function ChatPage() {
         }
       }
     },
-    [appendDelta, historyLoading, patchMessage, sessionId, sourceFilter, streaming],
+    [answerMode, appendDelta, historyLoading, patchMessage, sessionId, sourceFilter, streaming],
   );
 
   /** 点击示例问题：填入输入框并聚焦，不直接发送。 */
@@ -238,6 +257,7 @@ export default function ChatPage() {
           role: item.role,
           content: item.content,
           citations: item.citations ?? [],
+          answer_mode: item.answer_mode ?? undefined,
           followUp: Boolean(item.rewritten_query && item.rewritten_query !== stored[index - 1]?.content),
         })),
       );
@@ -273,11 +293,37 @@ export default function ChatPage() {
       <header className="shrink-0 border-b border-line bg-bg/80 backdrop-blur">
         <div className="mx-auto flex w-full max-w-[860px] flex-wrap items-center justify-between gap-3 px-5 py-3">
           <div className="min-w-0">
-            <h1 className="font-serif text-[17px] font-semibold text-ink">问资料</h1>
-            <div className="label-mono mt-0.5">RAG · 只依据档案馆资料作答</div>
+            <h1 className="font-serif text-[17px] font-semibold text-ink">问知识库</h1>
+            <div className="label-mono mt-0.5">RAG · 只依据知识库资料作答</div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* 问答风格切换：默认归纳引用，可切严格逐字 */}
+            <div
+              className="flex items-center rounded-[10px] border border-line bg-surface p-0.5"
+              role="group"
+              aria-label="问答风格"
+            >
+              {ANSWER_MODES.map((item) => {
+                const active = answerMode === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    title={item.title}
+                    aria-pressed={active}
+                    disabled={streaming || historyLoading}
+                    onClick={() => setAnswerMode(item.value)}
+                    className={cn(
+                      "rounded-[8px] px-2.5 py-1.5 text-[12px] transition-colors duration-150 disabled:cursor-not-allowed",
+                      active ? "bg-ink text-bg" : "text-ink2 hover:text-ink",
+                    )}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
             <div className="w-[150px]">
               <Select
                 value={sourceFilter}
@@ -311,12 +357,12 @@ export default function ChatPage() {
           {empty ? (
             <div className="pt-8">
               <div className="text-center">
-                <div className="label-mono">ASK THE ARCHIVE</div>
+                <div className="label-mono">ASK THE KNOWLEDGE BASE</div>
                 <h2 className="mt-3 font-serif text-[30px] font-semibold leading-tight text-ink">
-                  问点什么？
+                  想了解什么？
                 </h2>
                 <p className="mx-auto mt-3 max-w-[440px] text-[13px] leading-relaxed text-ink2">
-                  搜索已入库的代码、报告和赛题。点击回答中的引用编号，可以核对原文和出处。
+                  检索已入库的文档、报告与源码。点击回答中的引用编号，可以核对原文和出处。
                 </p>
               </div>
 
@@ -334,7 +380,7 @@ export default function ChatPage() {
               </div>}
 
               <p className={cn("mt-8 text-center text-[11.5px] text-ink3")}>
-                可以接着问“引用 [1] 的原文是什么？”，也可以切换上方的数据源缩小范围。
+                可以接着问“引用 [1] 的原文是什么？”，也可以在上方切换数据源与问答风格。
               </p>
             </div>
           ) : (
@@ -365,7 +411,7 @@ export default function ChatPage() {
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="问代码、问报告、问赛题…（Enter 发送，Shift+Enter 换行）"
+                placeholder="问文档、问报告、问源码…（Enter 发送，Shift+Enter 换行）"
                 className="max-h-[160px] min-h-[40px] resize-none border-0 bg-transparent px-3 py-2 text-[13.5px] focus:border-0"
                 disabled={streaming || historyLoading}
                 maxLength={2000}

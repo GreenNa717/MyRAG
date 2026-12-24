@@ -245,6 +245,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     latency_ms        INT,
     prompt_tokens     INT,
     completion_tokens INT,
+    answer_mode       VARCHAR(24),                         -- 该条回复的问答模式：grounded / strict_quote
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, created_at);
@@ -265,6 +266,7 @@ CREATE TABLE IF NOT EXISTS data_sources (
     enabled         BOOLEAN      NOT NULL DEFAULT TRUE,
     builtin         BOOLEAN      NOT NULL DEFAULT FALSE,
     group_strategy  VARCHAR(24)  NOT NULL DEFAULT 'top_dir',
+    require_review  BOOLEAN      DEFAULT NULL,             -- 入库审核策略覆写：NULL 继承全局，TRUE 人工审核，FALSE 直通
     status          VARCHAR(16)  NOT NULL DEFAULT 'ready',
     last_scan_at    TIMESTAMPTZ,
     last_error      TEXT,

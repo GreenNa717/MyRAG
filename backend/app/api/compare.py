@@ -1,4 +1,4 @@
-"""对比 2 到 3 个可见项目，技术维度引用当前检索版本，档案统计按逻辑文件计数。"""
+"""对比分析：并排核对 2 到 3 个可见集合的方案、实现、实验与风险差异。"""
 
 from __future__ import annotations
 
@@ -18,25 +18,25 @@ from app.services.permissions import allowed_source_ids
 from app.services.project_evidence import citation, comparable_project, project_samples
 
 router = APIRouter(prefix="/api/compare", tags=["compare"])
-DOC_TYPES = {"code": "源码", "report": "报告", "rule": "说明与赛题", "ppt": "演示", "other": "其他"}
-TECH_ROWS = {"method": "技术方案", "implementation": "源码实现", "result": "效果记录", "risk": "局限与风险"}
+DOC_TYPES = {"code": "源码", "report": "文档/报告", "rule": "规范与说明", "ppt": "演示", "other": "其他"}
+TECH_ROWS = {"method": "方案与思路", "implementation": "实现细节", "result": "实验与结果", "risk": "局限与风险"}
 
 
 def _parse_ids(raw: str) -> list[uuid.UUID]:
-    """去重后保留勾选顺序，避免重复列或查询额外项目。"""
+    """去重后保留勾选顺序，避免重复列或查询额外集合。"""
     try:
         ids = list(dict.fromkeys(uuid.UUID(s.strip()) for s in raw.split(",") if s.strip()))
     except ValueError as exc:
-        raise HTTPException(400, "项目 id 格式不正确") from exc
+        raise HTTPException(400, "集合 id 格式不正确") from exc
     if not 2 <= len(ids) <= 3:
-        raise HTTPException(400, "请选择 2 到 3 个不同项目")
+        raise HTTPException(400, "请选择 2 到 3 个不同集合")
     return ids
 
 
 async def _collect_projects(
     session: AsyncSession, selected: list[Project], allowed: list[str] | None
 ) -> list[dict]:
-    """批量聚合文件、主要语言和代表文件路径，查询次数不随项目或类型数增加。"""
+    """批量聚合文件、主要语言和代表文件路径，查询次数不随集合或类型数增加。"""
     ids = [p.id for p in selected]
     pid = FileAsset.project_id
     scope = (pid.in_(ids), latest_version(), source_scope(allowed))
@@ -120,9 +120,9 @@ def _build_rows(projects: list[dict], samples: dict) -> list[dict]:
             options = samples[project["id"]][key]
             sources.append(citation(*options[0], index) if options else None)
         add(key, label, [item["snippet"] if item else None for item in sources], sources)
-    for key, label in (("year", "年份"), ("competition", "赛事"), ("track", "赛道")):
+    for key, label in (("year", "年份"), ("competition", "分类"), ("track", "专题")):
         add(key, label, [str(p[key]) if p[key] else None for p in projects])
-    add("status", "归档状态", ["已归档" if p["status"] == "archived" else "整理中" for p in projects])
+    add("status", "状态", ["已归档" if p["status"] == "archived" else "整理中" for p in projects])
     add("tags", "技术标签", [" / ".join(p["tags"]) for p in projects])
     add("languages", "主要语言", [" / ".join(p["languages"]) for p in projects])
     add(
@@ -136,7 +136,7 @@ def _build_rows(projects: list[dict], samples: dict) -> list[dict]:
     add("files", "文件总数", [f"{p['file_total']} 份" for p in projects])
     add("chunks", "检索分块", [f"{p['chunk_total']} 块" for p in projects])
     add("key_files", "代表文件", ["\n".join(p["key_files"]) for p in projects])
-    add("summary", "项目摘要", [p["summary"] for p in projects])
+    add("summary", "集合摘要", [p["summary"] for p in projects])
     return rows
 
 
@@ -167,7 +167,7 @@ def _build_differences(projects: list[dict], rows: list[dict]) -> list[str]:
 
 @router.get("")
 async def compare_projects(
-    project_ids: str = Query(description="逗号分隔的 2 到 3 个项目 id", max_length=256),
+    project_ids: str = Query(description="逗号分隔的 2 到 3 个集合 id", max_length=256),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
@@ -177,7 +177,7 @@ async def compare_projects(
     rows = await session.scalars(select(Project).where(Project.id.in_(ids), comparable_project(allowed)))
     by_id = {p.id: p for p in rows}
     if len(by_id) != len(ids):
-        raise HTTPException(404, "部分项目不存在或当前没有可见资料，请刷新列表")
+        raise HTTPException(404, "部分集合不存在或当前没有可见资料，请刷新列表")
     projects = await _collect_projects(session, [by_id[i] for i in ids], allowed)
     samples = await project_samples(session, [p["id"] for p in projects], allowed)
     table = _build_rows(projects, samples)

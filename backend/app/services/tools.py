@@ -35,7 +35,7 @@ class ToolSpec:
 
 
 async def _tool_search_chunks(session: AsyncSession, user: User, args: dict[str, Any]) -> dict[str, Any]:
-    """按自然语言检索资料片段。"""
+    """按自然语言检索知识库资料片段。"""
     query = str(args.get("query") or "").strip()
     if not query:
         raise ValueError("query 不能为空")
@@ -85,7 +85,7 @@ async def _tool_get_chunk(session: AsyncSession, user: User, args: dict[str, Any
 
 
 async def _tool_list_projects(session: AsyncSession, user: User, args: dict[str, Any]) -> dict[str, Any]:
-    """列出项目卡片。"""
+    """列出知识集合。"""
     limit = min(int(args.get("limit") or 20), 100)
     rows = (
         await session.execute(
@@ -110,7 +110,7 @@ async def _tool_list_projects(session: AsyncSession, user: User, args: dict[str,
 
 
 async def _tool_reindex_project(session: AsyncSession, user: User, args: dict[str, Any]) -> dict[str, Any]:
-    """把项目的未就绪/失败文件重新排队索引。"""
+    """把集合的未就绪/失败文件重新排队索引。"""
     project_id = str(args.get("project_id") or "")
     try:
         pid = uuid.UUID(project_id)
@@ -118,9 +118,9 @@ async def _tool_reindex_project(session: AsyncSession, user: User, args: dict[st
         raise ValueError("project_id 格式不正确") from exc
     project = await session.get(Project, pid)
     if project is None:
-        raise ValueError("项目不存在")
+        raise ValueError("集合不存在")
     if project.status == "archived":
-        raise ValueError("项目已归档，不能重跑索引")
+        raise ValueError("集合已归档，不能重跑索引")
     # 延迟导入，避免 worker 模块与工具层循环依赖
     from app.services.ingest import enqueue_project_ingest
 
@@ -130,7 +130,7 @@ async def _tool_reindex_project(session: AsyncSession, user: User, args: dict[st
 TOOLS: dict[str, ToolSpec] = {
     "search_chunks": ToolSpec(
         name="search_chunks",
-        description="按自然语言检索档案馆资料，返回带引用角标的片段",
+        description="按自然语言检索知识库资料，返回带引用角标的片段",
         admin_only=False,
         handler=_tool_search_chunks,
     ),
@@ -142,13 +142,13 @@ TOOLS: dict[str, ToolSpec] = {
     ),
     "list_projects": ToolSpec(
         name="list_projects",
-        description="列出档案馆中的项目卡片",
+        description="列出知识库中的知识集合",
         admin_only=False,
         handler=_tool_list_projects,
     ),
     "reindex_project": ToolSpec(
         name="reindex_project",
-        description="重新排队索引某个项目的未就绪/失败文件",
+        description="重新排队索引某个集合的未就绪/失败文件",
         admin_only=True,
         handler=_tool_reindex_project,
     ),

@@ -1,7 +1,7 @@
 """数据源管理：本地目录 / 网页投递 / S3 / 外部数据库的统一入口。
 
-NAS 只是本地目录数据源的一种挂载方式，不再作为特殊路径硬编码。
-管理员可增删改数据源、测试连通性、触发扫描；扫描结果仍走「批次 + 审核单」。
+本地目录、对象存储与外部数据库统一登记；管理员可增删改数据源、测试连通性、触发扫描。
+每个数据源可单独设置入库审核策略（继承全局 / 直通入库 / 人工审核后入库）。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
+from app.core.config import settings
 from app.core.db import get_session
 from app.core.secrets import encrypt_config, mask_config
 from app.models.entities import (
@@ -29,6 +30,7 @@ from app.services.permissions import (
     can_manage_source,
     can_scan_source,
 )
+from app.services.review import should_require_review
 from app.services.scan_queue import (
     enqueue_scan_job,
     execute_scan,
@@ -55,6 +57,8 @@ class SourceCreate(BaseModel):
     visibility: str = Field(default="public", pattern="^(public|restricted)$")
     group_strategy: str = Field(default="top_dir", pattern="^(top_dir|single)$")
     enabled: bool = True
+    # 入库审核策略：null 继承全局默认，true 人工审核后入库，false 直通入库
+    require_review: bool | None = None
 
 
 class SourceUpdate(BaseModel):
@@ -65,6 +69,7 @@ class SourceUpdate(BaseModel):
     visibility: str | None = Field(default=None, pattern="^(public|restricted)$")
     group_strategy: str | None = Field(default=None, pattern="^(top_dir|single)$")
     enabled: bool | None = None
+    require_review: bool | None = None
 
 
 class AclItem(BaseModel):
@@ -90,6 +95,9 @@ def source_public(source: DataSource) -> dict:
         "enabled": source.enabled,
         "builtin": source.builtin,
         "group_strategy": source.group_strategy,
+        "require_review": source.require_review,
+        "require_review_effective": should_require_review(source),
+        "global_require_review": bool(settings.ingest_require_review),
         "status": source.status,
         "last_scan_at": source.last_scan_at.isoformat() if source.last_scan_at else None,
         "last_error": source.last_error,
@@ -147,6 +155,7 @@ async def create_source(
         enabled=body.enabled,
         builtin=False,
         group_strategy=body.group_strategy,
+        require_review=body.require_review,
         status="ready",
         created_by=user.id,
     )
@@ -178,6 +187,9 @@ async def update_source(
         source.group_strategy = body.group_strategy
     if body.enabled is not None:
         source.enabled = body.enabled
+    # 显式传 null 表示恢复「继承全局默认」，因此按字段是否出现判断而不是非空判断
+    if "require_review" in body.model_fields_set:
+        source.require_review = body.require_review
     if body.config is not None:
         merged = dict(source.config or {})
         for key, value in body.config.items():

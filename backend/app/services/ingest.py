@@ -527,7 +527,7 @@ async def _run_ingest_job(session: AsyncSession, job: IndexJob) -> None:
         return
     project = await session.get(Project, file.project_id or job.project_id)
     if project is None:
-        raise RuntimeError("文件所属项目不存在")
+        raise RuntimeError("文件所属集合不存在")
 
     cursor = dict(job.cursor or {})
     if cursor.get("ocr_only"):

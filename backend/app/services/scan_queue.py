@@ -3,7 +3,9 @@
 为什么后台化：
   * 大目录（几十万文件）全量哈希与解压可能耗时很久，同步扫描会占住 HTTP 连接甚至超时；
   * 扫描任务落库后，刷新页面或重启进程都能看到进度并继续；
-  * 同一数据源同时只允许一个活跃任务，重复点击扫描复用现有任务，不会重复生成待审批次。
+  * 同一数据源同时只允许一个活跃任务，重复点击扫描复用现有任务，不会重复生成待审批次；
+  * 默认直通入库：扫描出的新文件自动去重、归入/创建集合并入队索引；
+    数据源开启人工审核（require_review=True）时则只生成待审建议单。
 
 幂等与续跑：
   * 每扫完一个分组就提交一次数据库事务并写 progress；
@@ -34,7 +36,14 @@ from app.models.entities import (
     ScanJob,
     UploadBatch,
 )
-from app.services.review import build_suggestion, existing_files, lock_source_inventory
+from app.services.review import (
+    approve_review_core,
+    build_suggestion,
+    existing_files,
+    find_group_project,
+    lock_source_inventory,
+    should_require_review,
+)
 from app.services.sources.base import SourceError
 from app.services.sources.registry import (
     get_adapter,
@@ -162,6 +171,8 @@ async def execute_scan(
             suggestion = await build_suggestion(
                 session, source_id=source.id, scan_group=origin, files=files, issues=issues
             )
+            need_review = should_require_review(source)
+            suggestion["auto_approved"] = not need_review
             review = ReviewTask(
                 batch_id=batch.id,
                 submitted_by=user_id,
@@ -170,14 +181,43 @@ async def execute_scan(
             )
             session.add(review)
             batch.status = "pending"
-            created.append(
-                {
-                    "batch_id": str(batch.id),
-                    "origin_path": origin,
-                    "file_count": len(files),
-                    "issue_count": len(issues),
-                }
-            )
+            await session.flush()
+
+            if need_review:
+                created.append(
+                    {
+                        "batch_id": str(batch.id),
+                        "review_id": str(review.id),
+                        "origin_path": origin,
+                        "file_count": len(files),
+                        "issue_count": len(issues),
+                        "project_id": None,
+                        "project_name": None,
+                        "auto_approved": False,
+                    }
+                )
+            else:
+                # 同一数据源同一分组重复扫描时，优先复用之前创建的未归档集合
+                existing_project = await find_group_project(session, source.id, origin)
+                result = await approve_review_core(
+                    session,
+                    review.id,
+                    actor_id=user_id,
+                    project_id=existing_project.id if existing_project is not None else None,
+                    auto=True,
+                )
+                created.append(
+                    {
+                        "batch_id": str(batch.id),
+                        "review_id": str(review.id),
+                        "origin_path": origin,
+                        "file_count": len(files),
+                        "issue_count": len(issues),
+                        "project_id": result["project_id"],
+                        "project_name": result["project_name"],
+                        "auto_approved": True,
+                    }
+                )
 
         if on_progress is None:
             # 同步扫描同样逐组提交，不能在下一组读取网络文件时一直占着登记锁。
@@ -198,10 +238,20 @@ async def execute_scan(
     source.last_error = None
     source.updated_at = datetime.now(UTC)
     await session.commit()
+    auto_count = sum(1 for item in created if item.get("auto_approved"))
+    pending_count = len(created) - auto_count
+    if auto_count and pending_count:
+        message = f"自动入库 {auto_count} 个批次，生成 {pending_count} 条待审核单"
+    elif auto_count:
+        message = f"自动入库 {auto_count} 个批次并已入队索引"
+    elif pending_count:
+        message = f"生成 {pending_count} 条待审核单"
+    else:
+        message = "没有新增待审批次"
     return {
         "created": created,
         "skipped_unchanged": unchanged,
-        "message": f"生成 {len(created)} 条待审批次" if created else "没有新增待审批次",
+        "message": message,
     }
 
 

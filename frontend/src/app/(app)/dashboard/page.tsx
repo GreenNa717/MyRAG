@@ -4,7 +4,7 @@
  * 仪表盘。
  *
  * 四块内容全部来自 /api/dashboard/summary：
- *   01 资产总览、02 待审队列、03 索引健康、04 检索质量。
+ *   01 资产总览、02 入库审核队列、03 索引健康、04 检索质量。
  * 页面只做展示与刷新，不在前端做二次统计。
  */
 
@@ -137,8 +137,8 @@ export default function DashboardPage() {
     <div className="page-wrap pb-16">
       <PageHeader
         kicker="DASHBOARD · 实时聚合"
-        title="档案馆现状"
-        description="资产、待审、索引与问答质量，四个角度看清这座档案室的运转情况。"
+        title="知识库总览"
+        description="资产、入库审核、索引与问答质量，四个角度看清知识库的运转情况。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -146,7 +146,7 @@ export default function DashboardPage() {
               刷新
             </Button>
             <Button size="sm" onClick={() => router.push("/chat")}>
-              去问资料
+              去提问
             </Button>
           </>
         }
@@ -171,7 +171,7 @@ export default function DashboardPage() {
             <Card className="p-6">
               <CardTitle label="01 · ASSETS" title="资产总览" align="center" />
               <div className="mt-6 grid grid-cols-2 gap-y-6">
-                <Metric label="项目卡片" value={String(data.assets.projects)} unit="个" />
+                <Metric label="知识集合" value={String(data.assets.projects)} unit="个" />
                 <Metric label="文件资产" value={String(data.assets.files)} unit="份" />
                 <Metric label="检索分块" value={String(data.assets.chunks)} unit="块" />
                 <Metric label="占用空间" value={formatBytes(data.assets.storage_bytes)} />
@@ -193,7 +193,7 @@ export default function DashboardPage() {
                 <span className="label-mono">条待审建议单</span>
                 <p className="mt-2 max-w-[300px] text-[12.5px] leading-relaxed text-ink2">
                   {data.review.pending === 0
-                    ? "队列已清空，NAS 与网页投递的批次都已处理。"
+                    ? "队列已清空，数据源与网页投递的批次都已处理。"
                     : data.review.oldest_waiting_hours !== null
                       ? `最久的一条已等待 ${data.review.oldest_waiting_hours} 小时，建议尽快处理。`
                       : "有新批次等待确认入库。"}
@@ -202,7 +202,7 @@ export default function DashboardPage() {
               <div className="mt-7 flex justify-center">
                 {user.role === "admin" ? (
                   <Button variant="outline" size="sm" onClick={() => router.push("/review")}>
-                    去审核台
+                    去入库审核
                   </Button>
                 ) : (
                   <span className="label-mono">审核由管理员处理</span>

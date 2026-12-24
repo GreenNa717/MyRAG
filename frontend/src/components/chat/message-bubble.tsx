@@ -57,7 +57,12 @@ export function MessageBubble({
   return (
     <article className={cn("flex flex-col gap-2", isUser ? "items-end" : "items-start")}>
       <div className="label-mono max-w-full truncate">
-        {isUser ? "YOU · 提问" : "析源 · 回答"}
+        {isUser ? "YOU · 提问" : "MyRAG · 回答"}
+        {!isUser && message.answer_mode ? (
+          <span className="ml-2 text-ink3">
+            {message.answer_mode === "strict_quote" ? "严格逐字" : "归纳引用"}
+          </span>
+        ) : null}
         {message.followUp && message.citations.length > 0 ? (
           <span className="ml-3 text-ink2">接续提问 · {message.citations[0].project}</span>
         ) : null}

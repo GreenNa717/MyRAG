@@ -4,7 +4,9 @@
   * 网页拖拽/选择上传（本模块）：支持大文件流式落盘与分片断点上传；
   * 数据源扫描（见 api/sources.py）：本地目录 / S3 / 外部数据库。
 
-两条入口都会落到同一套「批次 + 文件 + 建议单」结构，保证审核台只有一种交互。
+两条入口都会落到同一套「批次 + 文件 + 建议单」结构：
+默认直通入库（自动去重、归入/创建集合并入队索引），
+数据源开启人工审核时则生成待审建议单，由管理员在入库审核台确认。
 """
 
 from __future__ import annotations
@@ -39,7 +41,13 @@ from app.services.permissions import allowed_source_ids, source_visible
 from app.services.retrieval import SEARCHABLE_PROJECT_STATUS
 from app.services.file_links import related_files
 from app.services.file_versions import upload_path, version_group
-from app.services.review import build_suggestion
+from app.services.review import (
+    ReviewError,
+    approve_review_core,
+    build_suggestion,
+    resolve_upload_target,
+    should_require_review,
+)
 from app.services.scanner import ScanIssue, scan_directory
 from app.services.sources.registry import get_upload_source
 
@@ -54,6 +62,8 @@ class UploadInitRequest(BaseModel):
     file_name: str = Field(min_length=1, max_length=255)
     file_size: int = Field(gt=0)
     note: str = Field(default="", max_length=1000)
+    project_id: str | None = Field(default=None, description="可选：加入已有集合的 id")
+    project_name: str = Field(default="", max_length=255, description="可选：新建或复用的集合名称")
 
 
 class UploadCompleteRequest(BaseModel):
@@ -88,14 +98,38 @@ def _copy_limited(src, dst_path: Path, max_bytes: int) -> int:
     return written
 
 
+async def _resolve_target_or_error(
+    session: AsyncSession,
+    user: User,
+    project_id: str | None,
+    project_name: str,
+) -> Project | None:
+    """解析网页上传的目标集合，把业务错误转换为 HTTP 异常。"""
+    parsed: uuid.UUID | None = None
+    if project_id:
+        try:
+            parsed = uuid.UUID(str(project_id))
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "集合 id 格式不正确") from exc
+    try:
+        return await resolve_upload_target(
+            session, user, project_id=parsed, project_name=project_name
+        )
+    except ReviewError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+
+
 async def _create_batch_from_dir(
     session: AsyncSession,
     user: User,
     note: str,
     batch: UploadBatch,
     batch_dir: Path,
+    *,
+    target_project: Project | None = None,
+    project_name: str = "",
 ) -> dict:
-    """扫描投递目录并生成文件记录、审核建议单。"""
+    """扫描投递目录并生成文件记录、入库建议单；默认自动批准直通入库。"""
     files, issues = await asyncio.to_thread(
         scan_directory, settings.upload_root_path, batch_dir
     )
@@ -136,10 +170,23 @@ async def _create_batch_from_dir(
         )
 
     batch.file_count = len(files)
-    scan_group = note.strip() or files[0].file_name
+    # 集合归属优先级：已选目标集合 > 用户指定集合名 > 附言 > 首个文件名
+    explicit_name = project_name.strip()
+    scan_group = (
+        target_project.name if target_project is not None
+        else (explicit_name or note.strip() or files[0].file_name)
+    )
     suggestion = await build_suggestion(
         session, source_id=source.id, scan_group=scan_group, files=files, issues=issues
     )
+    if explicit_name and target_project is None:
+        proposal = dict(suggestion.get("project_proposal") or {})
+        proposal["name"] = explicit_name
+        suggestion["project_proposal"] = proposal
+    if target_project is not None:
+        suggestion["target_project_id"] = str(target_project.id)
+    require_review = should_require_review(source)
+    suggestion["auto_approved"] = not require_review
     review = ReviewTask(
         batch_id=batch.id,
         submitted_by=user.id,
@@ -150,29 +197,70 @@ async def _create_batch_from_dir(
     session.add(review)
     batch.status = "pending"
     batch.updated_at = datetime.now(UTC)
-    await session.commit()
-    return {
-        "batch_id": str(batch.id),
-        "review_id": str(review.id),
-        "file_count": len(files),
-        "message": "已生成审核建议单，等待管理员确认",
-    }
+    await session.flush()
+
+    if require_review:
+        await session.commit()
+        return {
+            "batch_id": str(batch.id),
+            "review_id": str(review.id),
+            "file_count": len(files),
+            "project_id": None,
+            "auto_approved": False,
+            "message": "已提交审核，管理员确认后入队索引",
+        }
+
+    try:
+        result = await approve_review_core(
+            session,
+            review.id,
+            actor_id=user.id,
+            project_id=target_project.id if target_project is not None else None,
+            auto=True,
+        )
+    except ReviewError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+    if result["approved_count"] > 0:
+        message = (
+            f"已入队索引：{result['approved_count']} 个文件"
+            f"加入「{result['project_name'] or scan_group}」"
+        )
+    elif result["duplicate_count"] > 0:
+        message = "文件内容已在知识库中，已自动去重跳过"
+    else:
+        message = "没有可入库的文件"
+    result.update(
+        {
+            "batch_id": str(batch.id),
+            "review_id": str(review.id),
+            "file_count": len(files),
+            "message": message,
+        }
+    )
+    return result
 
 
 @router.post("/files/upload", status_code=status.HTTP_201_CREATED)
 async def upload_files(
     files: list[UploadFile] = File(..., description="待投递文件，支持多个，可含 zip"),
-    note: str = Form(default="", description="队员的大白话说明"),
+    note: str = Form(default="", description="可选：附言说明"),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    project_id: str | None = Form(default=None, description="可选：加入已有集合的 id"),
+    project_name: str = Form(default="", description="可选：新建或复用的集合名称"),
 ) -> dict:
-    """网页投递：流式保存文件 → 生成批次 → 产出建议单。
+    """网页投递：流式保存文件 → 生成批次 → 直通入库或生成审核单。
 
     文件保存到 upload_root（长期保留），绝不会写回任何数据源。
     """
     if not files:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "没有收到文件")
 
+    # 单测/脚本直接调用时未传的可选 Form 参数会保持默认描述对象，这里统一归一化
+    note = note if isinstance(note, str) else ""
+    project_id = project_id if isinstance(project_id, str) else None
+    project_name = project_name if isinstance(project_name, str) else ""
+    target_project = await _resolve_target_or_error(session, user, project_id, project_name)
     source = await get_upload_source(session)
     batch = UploadBatch(
         submitted_by=user.id,
@@ -206,7 +294,15 @@ async def upload_files(
         await session.commit()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "上传的文件都是空的")
 
-    return await _create_batch_from_dir(session, user, note, batch, batch_dir)
+    return await _create_batch_from_dir(
+        session,
+        user,
+        note,
+        batch,
+        batch_dir,
+        target_project=target_project,
+        project_name=project_name,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +365,7 @@ def _merge_parts(session_dir: Path, meta: dict, body: UploadCompleteRequest, tar
 async def init_chunked_upload(
     body: UploadInitRequest,
     user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> dict:
     """初始化分片上传，返回 upload_id 与本次传输固定的分片大小。"""
     if body.file_size > settings.upload_max_bytes:
@@ -276,6 +373,10 @@ async def init_chunked_upload(
             status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             f"文件超过 {settings.upload_max_bytes // (1024 * 1024)}MB 上限",
         )
+    # 提前校验目标集合，避免传完几个 GB 才发现无权写入或已归档
+    target_project = await _resolve_target_or_error(
+        session, user, body.project_id, body.project_name
+    )
     upload_id = uuid.uuid4()
     session_dir = _upload_session_dir(upload_id)
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -284,6 +385,8 @@ async def init_chunked_upload(
         "file_size": body.file_size,
         "chunk_size": settings.upload_chunk_size,
         "note": body.note,
+        "project_id": str(target_project.id) if target_project is not None else "",
+        "project_name": body.project_name.strip(),
         "user_id": str(user.id),
         "created_at": datetime.now(UTC).isoformat(),
     }
@@ -335,18 +438,31 @@ async def complete_chunked_upload(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """合并分片 → 生成批次 → 扫描并生成审核单。"""
+    """合并分片 → 生成批次 → 直通入库或生成审核单。"""
     session_dir = _upload_session_dir(upload_id)
     # 上传 ID 同时作为批次 ID。两个并发完成请求或响应丢失后的重试共享一个结果。
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                           {"key": f"myrag.upload.{upload_id}"})
     existing = await session.get(UploadBatch, upload_id)
     if existing and existing.submitted_by == user.id and existing.source_type == "web_upload":
-        review_id = await session.scalar(select(ReviewTask.id).where(ReviewTask.batch_id == existing.id))
-        if review_id is None:
+        review = await session.scalar(select(ReviewTask).where(ReviewTask.batch_id == existing.id))
+        if review is None:
             raise HTTPException(400, "已处理该投递，没有可入库的文件")
-        return {"batch_id": str(upload_id), "review_id": str(review_id), "file_count": existing.file_count,
-                "message": "该投递已生成审核单"}
+        auto_approved = bool((review.ai_suggestion or {}).get("auto_approved"))
+        if review.status == "approved":
+            ret_message = "该投递已自动入队索引" if auto_approved else "该投递已批准入库"
+        elif review.status == "rejected":
+            ret_message = "该投递已被退回"
+        else:
+            ret_message = "该投递已生成审核单"
+        return {
+            "batch_id": str(upload_id),
+            "review_id": str(review.id),
+            "file_count": existing.file_count,
+            "project_id": str(review.created_project_id) if review.created_project_id else None,
+            "auto_approved": auto_approved,
+            "message": ret_message,
+        }
     meta = _upload_meta(session_dir, user)
     chunk_size = meta["chunk_size"]
     if body.total_chunks != (meta["file_size"] + chunk_size - 1) // chunk_size:
@@ -354,6 +470,10 @@ async def complete_chunked_upload(
     if meta["file_size"] > settings.upload_max_bytes:
         raise HTTPException(413, "合并后的文件超过上限")
 
+    project_name = str(meta.get("project_name") or "")
+    target_project = await _resolve_target_or_error(
+        session, user, str(meta.get("project_id") or "") or None, project_name
+    )
     source = await get_upload_source(session)
     note = str(meta.get("note") or "")
     batch = UploadBatch(
@@ -380,7 +500,15 @@ async def complete_chunked_upload(
     session.add(batch)
     await session.flush()
     try:
-        return await _create_batch_from_dir(session, user, note, batch, batch_dir)
+        return await _create_batch_from_dir(
+            session,
+            user,
+            note,
+            batch,
+            batch_dir,
+            target_project=target_project,
+            project_name=project_name,
+        )
     finally:
         # 已持久化的成功或退回批次无需保留切片，数据库异常时允许重新合并。
         if not session.in_transaction():

@@ -95,13 +95,29 @@ async def checks(root: Path, port: int) -> None:
 
             async def approve(batch: dict) -> dict:
                 rid = await session.scalar(select(ReviewTask.id).where(ReviewTask.batch_id == uuid.UUID(batch["batch_id"])))
+                review = await session.get(ReviewTask, rid)
+                if review is not None and review.status == "approved":
+                    # 默认直通入库：扫描完成时已自动批准并入队，这里直接汇总结果
+                    from sqlalchemy import func
+                    from app.models.entities import FileAsset
+                    count = await session.scalar(select(func.count(FileAsset.id)).where(
+                        FileAsset.batch_id == uuid.UUID(batch["batch_id"]),
+                        FileAsset.index_status != "SKIPPED",
+                    ))
+                    return {
+                        "approved_count": int(count or 0),
+                        "project_id": str(review.created_project_id) if review.created_project_id else None,
+                        "auto_approved": True,
+                    }
                 return await reviews.approve_review(rid, reviews.ApproveRequest(), user, session)
 
             base = root / "data" / "Contest"
             base.mkdir(parents=True)
             report = base / "report.md"
             report.write_text("# One\nmarkeralpha\n# Two\nold body\n", encoding="utf-8")
-            await approve((await scan())[0])
+            first_result = await approve((await scan())[0])
+            # 默认直通入库：扫描后已自动批准并入队，留下已通过的审核记录
+            assert first_result["auto_approved"] is True and first_result["project_id"]
             from app.core.ai_client import BillingUnavailable
             with patch.object(ingest, "_billing_paused_until", 0), patch.object(
                 ingest, "embed_texts", side_effect=BillingUnavailable("Arrearage"),
@@ -122,7 +138,9 @@ async def checks(root: Path, port: int) -> None:
             assert await scalar("SELECT index_status FROM files") == "FAILED"
             assert await scalar("SELECT count(*) FROM document_chunks") == 0
             assert await scalar("SELECT count(*) FROM document_pages") == 0
-            await approve((await scan())[0])
+            second_result = await approve((await scan())[0])
+            # 同一数据源同一分组再次扫出新增版本时，复用既有未归档集合而非新建同名集合
+            assert second_result["auto_approved"] is True and second_result["project_id"] == first_result["project_id"]
             await ingest.process_pending_jobs(5)
             assert await retrieval.keyword_search(session, "markerbravo", filters, 5)
             assert await retrieval.vector_search(session, "markerbravo", filters, 5)
@@ -179,9 +197,13 @@ async def checks(root: Path, port: int) -> None:
             print("通过：重启补齐停滞的模型切换")
 
             assert not await scan()
+            # 切换到「人工审核入库」分支：验证待审核单、退回、并发批准与心跳
+            source.require_review = True
+            await session.commit()
             (base / "delta.txt").write_text("delta only", encoding="utf-8")
             delta = await scan()
             assert len(delta) == delta[0]["file_count"] == 1 and not await scan()
+            assert delta[0]["auto_approved"] is False and delta[0]["project_id"] is None
             rejected_id = await session.scalar(select(ReviewTask.id).where(ReviewTask.status == "pending"))
             await reviews.reject_review(rejected_id, reviews.RejectRequest(), user, session)
             (base / "delta.txt").unlink()
@@ -190,7 +212,8 @@ async def checks(root: Path, port: int) -> None:
                                        "WHERE kind='ingest' AND status='done'"))
             await session.commit()
             stats = await dashboard.summary(user, session)
-            assert stats["index"]["PENDING"] == 0 and stats["assets"]["files"] == 3
+            # 直通入库复用同分组的既有集合，新版 report.md 与 notes.md 构成 2 个有效文件
+            assert stats["index"]["PENDING"] == 0 and stats["assets"]["files"] == 2
             assert stats["indexing"]["indexed_7d"] == 2 and stats["indexing"]["avg_seconds"] == 3
             print("通过：增量扫描、重复扫描、退回不计入队列、真实索引耗时")
 
@@ -294,9 +317,20 @@ async def check_uploads(session, user) -> None:
     assert await session.scalar(text("SELECT count(*) FROM upload_batches WHERE source_type='web_upload'")) == 0
     result = await files.complete_chunked_upload(uid, body, user, session)
     repeat = await files.complete_chunked_upload(uid, body, user, session)
-    assert result["review_id"] == repeat["review_id"] and not directory.exists()
+    assert result["auto_approved"] is True and result["project_id"]
+    assert result["review_id"] == repeat["review_id"] and repeat["auto_approved"] is True and not directory.exists()
     assert next((settings.upload_root_path / str(uid)).iterdir()).read_bytes() == data
-    print("通过：分片越界、长度、缺片、摘要、重传、合并结果和重复完成")
+    # 直通模式下指定 project_id 应直接挂入既有集合，不新建集合
+    from fastapi import UploadFile
+    extra = await files.upload_files(
+        [UploadFile(io.BytesIO(b"# Extra\ncontent\n"), filename="extra.md")],
+        "",
+        user,
+        session,
+        project_id=result["project_id"],
+    )
+    assert extra["auto_approved"] is True and extra["project_id"] == result["project_id"]
+    print("通过：分片越界、长度、缺片、摘要、重传、合并结果和重复完成，直通上传可挂入指定集合")
 
 
 async def check_model_clients() -> None:
@@ -364,7 +398,19 @@ async def check_heartbeat(session, user) -> None:
     from app.services import ingest
 
     rid = await session.scalar(select(ReviewTask.id).where(ReviewTask.status == "pending"))
-    await reviews.approve_review(rid, reviews.ApproveRequest(), user, session)
+    if rid is not None:
+        await reviews.approve_review(rid, reviews.ApproveRequest(), user, session)
+    # 默认直通入库时上传已完成自动批准，索引任务应已在队列中等待领取
+    pending_ids = (await session.scalars(text(
+        "SELECT id FROM index_jobs WHERE kind='ingest' AND status='pending' ORDER BY created_at"
+    ))).all()
+    assert pending_ids
+    if len(pending_ids) > 1:
+        # 只保留一个待领取任务，避免其他待处理任务干扰“并发 worker 不重复领取”的断言
+        await session.execute(text(
+            "UPDATE index_jobs SET status='canceled' WHERE kind='ingest' AND status='pending' AND id <> :keep"
+        ), {"keep": pending_ids[0]})
+        await session.commit()
     entered, resume = asyncio.Event(), asyncio.Event()
     embed = ingest.embed_texts
 

@@ -32,7 +32,7 @@ class Base(DeclarativeBase):
 
 
 class User(Base):
-    """团队成员。毕业离队只改 status，不删行，保证历史文件署名可追溯。"""
+    """知识库成员。停用账号只改 status，不删行，保证历史文件署名可追溯。"""
 
     __tablename__ = "users"
     __table_args__ = (
@@ -51,7 +51,7 @@ class User(Base):
 
 
 class Project(Base):
-    """比赛项目卡片，档案馆的最小展示单元。"""
+    """知识集合，知识库的最小展示单元（沿用既有 projects 表）。"""
 
     __tablename__ = "projects"
 
@@ -72,7 +72,7 @@ class Project(Base):
 
 
 class ProjectMember(Base):
-    """项目参与人。用于「队员只能改自己参与的 draft 项目」这条权限规则。"""
+    """集合参与人。用于「普通成员只能改自己参与的 draft 集合」这条权限规则。"""
 
     __tablename__ = "project_members"
 
@@ -207,7 +207,7 @@ class DocumentChunk(Base):
 
 
 class ChatSession(Base):
-    """对话会话。mode 区分普通问答 / 多项目对比 / 赛题军师。"""
+    """对话会话。mode 区分普通问答 / 多集合对比 / 专题规划（沿用既有枚举值）。"""
 
     __tablename__ = "chat_sessions"
 
@@ -236,11 +236,12 @@ class ChatMessage(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer)
     prompt_tokens: Mapped[int | None] = mapped_column(Integer)
     completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    answer_mode: Mapped[str | None] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class DataSource(Base):
-    """数据源：NAS 只是其中一种，也可以是本地目录、U 盘、S3、外部数据库。"""
+    """数据源：本地目录、网页上传、S3 兼容存储或外部数据库。"""
 
     __tablename__ = "data_sources"
 
@@ -252,6 +253,8 @@ class DataSource(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
     builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
     group_strategy: Mapped[str] = mapped_column(String(24), nullable=False, server_default="top_dir")
+    # 入库审核策略覆写：None 继承全局 INGEST_REQUIRE_REVIEW，True 人工审核，False 直通入库
+    require_review: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ready")
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)

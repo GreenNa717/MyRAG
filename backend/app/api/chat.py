@@ -16,6 +16,7 @@ import json
 import logging
 import time
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
@@ -24,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.entities import ChatMessage, ChatSession, User
 from app.services.chat_answer import NO_EVIDENCE, answer_lines, build_messages, select_evidence
@@ -58,6 +60,8 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
     mode: str = Field(default="qa", pattern="^(qa|compare|strategy)$")
     filters: ChatFilters | None = None
+    # 问答模式：为空时使用全局默认 CHAT_DEFAULT_ANSWER_MODE（默认 grounded）
+    answer_mode: Literal["grounded", "strict_quote"] | None = None
 
     @field_validator("query", mode="before")
     @classmethod
@@ -74,6 +78,8 @@ def _sse(event: str, payload: dict | list[dict]) -> dict:
 async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user)):
     """流式问答。返回 text/event-stream。"""
     user_id = user.id
+    # 本次请求的问答模式：请求显式指定优先，否则取全局默认（默认 grounded 归纳引用）
+    answer_mode = body.answer_mode or settings.chat_default_answer_mode
 
     async def event_generator():
         started = time.perf_counter()
@@ -113,10 +119,10 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
 
                 # 4) 每条结论核对完才发送。累计快照覆盖前一份，确保角标在正文出现前就可点击。
                 if evidence:
-                    yield _sse("status", {"step": "generating", "message": "正在核对回答与原文…"})
-                    messages = build_messages(question, evidence)
+                    yield _sse("status", {"step": "generating", "message": "正在生成并核对回答…"})
+                    messages = build_messages(question, evidence, answer_mode)
                     sent = -1
-                    async for line in answer_lines(messages, evidence, citations):
+                    async for line in answer_lines(messages, evidence, citations, answer_mode):
                         if sent != len(citations):
                             yield _sse("citations", citations)
                             sent = len(citations)
@@ -139,6 +145,7 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                     content=answer,
                     rewritten_query=question.rewritten,
                     citations=citations,
+                    answer_mode=answer_mode,
                     latency_ms=first_token_ms or latency_ms,
                     prompt_tokens=sum(len(m["content"]) for m in messages) // 2,
                     completion_tokens=len(answer) // 2,
@@ -153,6 +160,7 @@ async def chat_stream(body: ChatRequest, user: User = Depends(get_current_user))
                         "session_id": str(chat_session.id),
                         "latency_ms": latency_ms,
                         "rewritten_query": question.rewritten,
+                        "answer_mode": answer_mode,
                         "retrieval": retrieval,
                         "usage": {
                             "prompt_tokens": message.prompt_tokens,
@@ -247,6 +255,7 @@ async def list_messages(
                 "content": "引用资料已更新或当前不可访问，请重新提问。" if hidden else m.content,
                 "citations": [] if hidden else m.citations,
                 "rewritten_query": None if hidden or not refs else m.rewritten_query,
+                "answer_mode": m.answer_mode,
                 "created_at": m.created_at.isoformat(),
             })
         return result

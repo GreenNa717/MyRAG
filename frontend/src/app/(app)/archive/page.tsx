@@ -1,10 +1,10 @@
 "use client";
 
 /**
- * 档案馆列表页。
+ * 知识库集合列表页。
  *
- * 项目卡片由 AI 建项或管理员手工建项产生，全员可浏览。
- * 筛选（关键词 / 年份 / 状态）在前端完成：团队项目量级很小，
+ * 集合卡片由自动入库或管理员手工创建产生，全员可浏览。
+ * 筛选（关键词 / 年份 / 状态）在前端完成：集合量级很小，
  * 一次性拉全量后本地过滤，交互比每次请求更跟手。
  */
 
@@ -42,7 +42,7 @@ export default function ArchivePage() {
     try {
       setProjects(await listProjects({ limit: 500 }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "项目列表读取失败");
+      setError(err instanceof Error ? err.message : "集合列表读取失败");
     } finally {
       setLoading(false);
     }
@@ -86,9 +86,9 @@ export default function ArchivePage() {
   return (
     <div className="page-wrap pb-16">
       <PageHeader
-        kicker="ARCHIVE · 项目卡片"
-        title="档案馆"
-        description="历届比赛的代码、报告与赛题原件都在这里，按年份和赛道快速翻找。"
+        kicker="LIBRARY · 知识集合"
+        title="知识库"
+        description="把文档、报告与源码整理成可检索的集合，按年份、专题和状态快速查找。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -112,7 +112,7 @@ export default function ArchivePage() {
           <Input
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
-            placeholder="搜项目名、赛道、标签…"
+            placeholder="搜集合名、专题、标签…"
             className="pl-9"
           />
         </div>
@@ -133,17 +133,17 @@ export default function ArchivePage() {
       </div>
 
       {error ? <Alert tone="danger" className="mb-4">{error}</Alert> : null}
-      {loading && projects.length === 0 ? <LoadingBlock label="正在翻阅档案" /> : null}
+      {loading && projects.length === 0 ? <LoadingBlock label="正在翻阅知识库" /> : null}
 
       {!loading && projects.length === 0 ? (
         <Card>
           <EmptyState
-            title="档案馆还是空的"
-            description="管理员在审核台批准第一批资料后，项目卡片会出现在这里。"
+            title="知识库还是空的"
+            description="上传资料或扫描数据源后，集合会自动出现在这里；开启人工审核的批次可在入库审核台确认。"
             action={
               <Link href="/review">
                 <Button size="sm" variant="outline">
-                  去审核台
+                  去入库审核
                 </Button>
               </Link>
             }
@@ -154,7 +154,7 @@ export default function ArchivePage() {
       {projects.length > 0 && filtered.length === 0 ? (
         <Card>
           <EmptyState
-            title="没有匹配的项目"
+            title="没有匹配的集合"
             description="换个关键词，或清空筛选条件再看看。"
             action={
               <Button size="sm" variant="outline" onClick={resetFilters}>
@@ -215,11 +215,16 @@ export default function ArchivePage() {
 
       {projects.length > 0 ? (
         <p className="mt-8 text-center font-mono text-[10.5px] text-ink3">
-          共 {filtered.length} / {projects.length} 个项目
+          共 {filtered.length} / {projects.length} 个集合
         </p>
       ) : null}
 
-      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} />
+      <UploadModal
+        open={uploadOpen}
+        projects={projects}
+        onClose={() => setUploadOpen(false)}
+        onUploaded={() => void load()}
+      />
     </div>
   );
 }

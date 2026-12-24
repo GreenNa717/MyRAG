@@ -1,13 +1,14 @@
 "use client";
 
 /**
- * 审核台（仅管理员）。
+ * 入库审核（仅管理员）。
+ *
+ * 默认「直通入库」：上传与扫描完成后自动去重、归入或创建集合并入队索引，
+ * 这里保留已通过的审计记录；仅开启了「人工审核后入库」的数据源需要在此确认。
  *
  * 审核的原子单位是「投放批次」：
  *   左侧选批次 → 右侧看 AI 建议 → 勾选要入库的文件 → 批准或退回。
- *
- * 批准后文件立即归属项目，切分与向量化在后台异步执行；
- * 页面不等待索引完成，回到档案馆详情即可看到进度。
+ * 批准后文件立即归属集合，切分与向量化在后台异步执行。
  */
 
 import Link from "next/link";
@@ -53,7 +54,7 @@ const SOURCE_LABEL: Record<string, string> = {
 /** 左侧列表的筛选状态。 */
 type Tab = "pending" | "approved" | "rejected" | "all";
 
-/** 项目建议的可编辑字段（输入框统一用字符串，提交时再转数字）。 */
+/** 集合建议的可编辑字段（输入框统一用字符串，提交时再转数字）。 */
 interface ProposalDraft {
   name: string;
   competition: string;
@@ -120,7 +121,7 @@ export default function ReviewPage() {
     void loadReviews(tab, true);
   }, [tab, isAdmin, loadReviews]);
 
-  /** 首次进入加载项目列表，供「挂到已有项目」使用。 */
+  /** 首次进入加载集合列表，供「加入已有集合」使用。 */
   useEffect(() => {
     if (!isAdmin) return;
     listProjects({ limit: 200 })
@@ -161,7 +162,7 @@ export default function ReviewPage() {
         });
         setChecked(nextChecked);
 
-        // 用 AI 建议预填项目卡，管理员可随时改
+        // 用 AI 建议预填集合卡，管理员可随时改；上传时指定了目标集合则默认挂入该集合
         const proposal = data.ai_suggestion?.project_proposal;
         setDraft({
           name: proposal?.name ?? "",
@@ -170,8 +171,11 @@ export default function ReviewPage() {
           track: proposal?.track ?? "",
           summary: proposal?.summary ?? "",
         });
-        setTarget("new");
-        setExistingProjectId(data.ai_suggestion?.pairing_suggestions?.[0]?.project_id ?? "");
+        const targetProjectId = data.ai_suggestion?.target_project_id ?? "";
+        setTarget(targetProjectId ? "existing" : "new");
+        setExistingProjectId(
+          targetProjectId || data.ai_suggestion?.pairing_suggestions?.[0]?.project_id || "",
+        );
       })
       .catch((err: unknown) => {
         if (alive) setDetailError(err instanceof Error ? err.message : "审核单详情读取失败");
@@ -203,7 +207,7 @@ export default function ReviewPage() {
   async function handleApprove() {
     if (!detail || !pending || checkedIds.length === 0) return;
     if (target === "existing" && !existingProjectId) {
-      setActionMessage({ tone: "danger", text: "请先选择要挂靠的项目，或切换为「新建项目」。" });
+      setActionMessage({ tone: "danger", text: "请先选择要加入的已有集合，或切换为「新建集合」。" });
       return;
     }
 
@@ -253,7 +257,7 @@ export default function ReviewPage() {
       setDetail({ ...detail, status: "rejected" });
       setRejectOpen(false);
       setRejectReason("");
-      setActionMessage({ tone: "ok", text: "已退回，批次不会进入档案馆。" });
+      setActionMessage({ tone: "ok", text: "已退回，批次不会进入知识库。" });
       void loadReviews(tab, false);
     } catch (err) {
       setActionMessage({ tone: "danger", text: err instanceof Error ? err.message : "退回失败" });
@@ -262,7 +266,7 @@ export default function ReviewPage() {
     }
   }
 
-  /** 扫描数据源：只生成待审批次，不直接入库。 */
+  /** 扫描数据源：直通模式自动入库；开启人工审核的数据源只生成待审批次。 */
   async function handleScan() {
     setScanning(true);
     setScanMessage(null);
@@ -281,14 +285,14 @@ export default function ReviewPage() {
   if (!isAdmin) {
     return (
       <div className="page-wrap pb-16">
-        <PageHeader kicker="REVIEW · 仅管理员" title="审核台" />
+        <PageHeader kicker="REVIEW · 仅管理员" title="入库审核" />
         <Card>
           <EmptyState
-            title="这里是管理员的审核区"
-            description="批次入库需要管理员确认，普通成员可以先去对话页检索已归档资料。"
+            title="这里是管理员的入库审核区"
+            description="开启人工审核后，批次入库需要管理员确认；普通成员可以先去对话页检索已入库资料。"
             action={
               <Link href="/chat">
-                <Button size="sm">去问资料</Button>
+                <Button size="sm">去提问</Button>
               </Link>
             }
           />
@@ -302,9 +306,9 @@ export default function ReviewPage() {
   return (
     <div className="page-wrap pb-16">
       <PageHeader
-        kicker="REVIEW · 批次审核"
-        title="审核台"
-        description="一次数据源扫描或网页投递生成一条建议单。确认文件范围与项目归属后，资料才会进入正式档案馆。"
+        kicker="REVIEW · 入库审核"
+        title="入库审核"
+        description="默认直通入库：上传与扫描完成后自动去重、归入或创建集合并入队索引，这里保留已通过的审计记录。仅开启了「人工审核后入库」的数据源批次需要管理员确认。"
         actions={
           <>
             {sources.length > 0 ? (
@@ -367,7 +371,7 @@ export default function ReviewPage() {
               <p className="px-4 py-12 text-center text-[12.5px] leading-relaxed text-ink3">
                 这个筛选下没有批次。
                 <br />
-                可点右上角「扫描数据源」或让队员在档案馆页投递资料。
+                直通模式下新批次会自动入库；此处仅显示已开启人工审核的数据源批次与历史审批记录。
               </p>
             ) : null}
 
@@ -458,13 +462,13 @@ export default function ReviewPage() {
                     <span className="text-[12.5px] text-ok">
                       {approveResult.project_id
                         ? `已批准 ${approveResult.approved_count} 个文件加入「${approveResult.project_name}」，正在后台索引`
-                        : "所选文件均已入库，无需重复创建项目"}
+                        : "所选文件均已入库，无需重复创建集合"}
                       {approveResult.skipped_count > 0 ? `，跳过 ${approveResult.skipped_count} 个（重复 ${approveResult.duplicate_count} 个）` : ""}
                     </span>
                     {approveResult.project_id ? (
                       <Link href={`/archive/${approveResult.project_id}`}>
                         <Button size="sm" variant="outline">
-                          查看项目
+                          查看集合
                         </Button>
                       </Link>
                     ) : null}
@@ -484,12 +488,12 @@ export default function ReviewPage() {
                     </div>
                     <div>
                       <div className="font-serif text-[18px] text-ink">{suggestion.stats.report_count ?? 0}</div>
-                      <div className="label-mono">报告</div>
+                      <div className="label-mono">文档</div>
                     </div>
                   </div>
                 ) : null}
 
-                {/* 目标项目 */}
+                {/* 目标集合 */}
                 <section className="flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="label-mono">TARGET · 入库目标</span>
@@ -497,27 +501,27 @@ export default function ReviewPage() {
                       value={target}
                       onChange={(value) => setTarget(value)}
                       options={[
-                        { value: "new", label: "新建项目" },
-                        { value: "existing", label: "挂到已有" },
+                        { value: "new", label: "新建集合" },
+                        { value: "existing", label: "加入已有" },
                       ]}
                     />
                   </div>
 
                   {target === "new" ? (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <Field label="项目名称" className="sm:col-span-2">
+                      <Field label="集合名称" className="sm:col-span-2">
                         <Input
                           value={draft.name}
                           onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-                          placeholder="如：2024 省赛 B 题 图像识别"
+                          placeholder="如：产品需求文档 / 论文资料"
                           disabled={!pending}
                         />
                       </Field>
-                      <Field label="赛事">
+                      <Field label="分类">
                         <Input
                           value={draft.competition}
                           onChange={(event) => setDraft({ ...draft, competition: event.target.value })}
-                          placeholder="如：全国大学生电子设计竞赛"
+                          placeholder="如：算法 / 产品 / 市场研究"
                           disabled={!pending}
                         />
                       </Field>
@@ -525,16 +529,16 @@ export default function ReviewPage() {
                         <Input
                           value={draft.year}
                           onChange={(event) => setDraft({ ...draft, year: event.target.value })}
-                          placeholder="如：2024"
+                          placeholder="如：2025"
                           inputMode="numeric"
                           disabled={!pending}
                         />
                       </Field>
-                      <Field label="赛道 / 题号">
+                      <Field label="专题 / 子分类">
                         <Input
                           value={draft.track}
                           onChange={(event) => setDraft({ ...draft, track: event.target.value })}
-                          placeholder="如：B 题"
+                          placeholder="如：图像识别 / 接口设计"
                           disabled={!pending}
                         />
                       </Field>
@@ -543,20 +547,20 @@ export default function ReviewPage() {
                           rows={2}
                           value={draft.summary}
                           onChange={(event) => setDraft({ ...draft, summary: event.target.value })}
-                          placeholder="给未来的队员留一句说明"
+                          placeholder="给未来的成员留一句说明（可选）"
                           disabled={!pending}
                         />
                       </Field>
                     </div>
                   ) : (
                     <div className="flex flex-col gap-2">
-                      <Field label="选择项目">
+                      <Field label="选择集合">
                         <Select
                           value={existingProjectId}
                           onChange={(event) => setExistingProjectId(event.target.value)}
                           disabled={!pending}
                         >
-                          <option value="">选择已有项目</option>
+                          <option value="">选择已有集合</option>
                           {projects.map((project) => (
                             <option key={project.id} value={project.id}>
                               {project.name}
@@ -712,7 +716,7 @@ export default function ReviewPage() {
         onClose={() => setRejectOpen(false)}
         title="退回这条批次？"
         kicker="REJECT"
-        description="文件不会进入档案馆，批次仍保留在审核记录里。"
+        description="文件不会进入知识库，批次仍保留在审核记录里。"
         footer={
           <>
             <Button variant="ghost" onClick={() => setRejectOpen(false)} disabled={submitting}>

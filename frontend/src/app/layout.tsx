@@ -3,8 +3,8 @@ import "./globals.css";
 
 /** 站点级元信息：标题、描述与视口。 */
 export const metadata: Metadata = {
-  title: "析源 · 竞赛资料档案馆",
-  description: "把散落在 NAS 里的代码、报告与赛题收进一座可检索、可溯源的档案馆。",
+  title: "MyRAG · 通用知识库",
+  description: "面向个人、科研与企业的通用 RAG 知识库：多源接入、混合检索、引用溯源。",
 };
 
 export const viewport: Viewport = {

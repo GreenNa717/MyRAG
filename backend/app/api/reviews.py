@@ -1,8 +1,9 @@
-"""审核台：批次建议单列表、批准入库、退回。
+"""入库审核台：批次建议单列表、批准入库、退回。
 
-批准是唯一让文件进入正式档案馆的通道。这里做三件事：
-  1. 依管理员选择决定「新建项目」还是「挂到已有项目」；
-  2. 只把被勾选的文件挂进项目，未勾选的留在批次里不入库；
+默认直通入库时，上传与扫描会在入库链路中自动调用同一套批准逻辑并留下已通过记录；
+数据源开启人工审核后，则在这里由管理员确认：
+  1. 依管理员选择决定「新建集合」还是「挂到已有集合」；
+  2. 只把被勾选的文件挂进集合，未勾选的留在批次里不入库；
   3. 提交后异步触发切分与向量化，接口本身立即返回。
 """
 
@@ -18,10 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
 from app.core.db import get_session
-from app.models.entities import FileAsset, Project, ProjectMember, ReviewTask, UploadBatch, User
-from app.services.ingest import enqueue_approved
-from app.services.file_versions import assign_versions
-from app.services.review import existing_files, lock_source_inventory, summarize_suggestion
+from app.models.entities import FileAsset, ReviewTask, UploadBatch, User
+from app.services.review import (
+    ReviewError,
+    approve_review_core,
+    summarize_suggestion,
+)
 
 router = APIRouter(prefix="/api/reviews", tags=["reviews"])
 
@@ -146,115 +149,19 @@ async def approve_review(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """批准入库。返回新建或复用的项目 id，向量化在后台异步进行。"""
-    review = await _load_review(session, review_id, lock=True)
-    if review.status != "pending":
-        raise HTTPException(status.HTTP_409_CONFLICT, "该审核单已处理")
-
-    batch = await session.get(UploadBatch, review.batch_id)
-    if batch is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "投递批次不存在")
-    await lock_source_inventory(session, batch.source_id)
-    files = (
-        await session.execute(
-            select(FileAsset).where(
-                FileAsset.batch_id == review.batch_id, FileAsset.is_deleted.is_(False)
-            ).order_by(FileAsset.relative_path, FileAsset.id)
+    """批准入库。返回新建或复用的集合 id，向量化在后台异步进行。"""
+    try:
+        return await approve_review_core(
+            session,
+            review_id,
+            actor_id=user.id,
+            file_ids=body.file_ids,
+            project_id=body.project_id,
+            project_override=body.project.model_dump() if body.project is not None else None,
+            auto=False,
         )
-    ).scalars().all()
-    if not files:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "批次内没有可入库的文件")
-
-    # 扫描建议可能已过时。只在管理员勾选的文件中选择代表，同批/跨批都以内容为准。
-    chosen_ids = set(body.file_ids or [])
-    if chosen_ids.difference(f.id for f in files):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "选中的文件不属于该批次")
-    chosen = [f for f in files if not chosen_ids or f.id in chosen_ids]
-    known = await existing_files(session, batch.source_id, {f.sha256_hash for f in chosen})
-    approved: list[FileAsset] = []
-    duplicates = []
-    for f in files:
-        if chosen_ids and f.id not in chosen_ids:
-            f.index_status = "SKIPPED"
-            continue
-        match = known.get(f.sha256_hash)
-        if match is not None:
-            f.index_status = "SKIPPED"
-            f.error_msg = f"内容重复，已保留 {match.relative_path}"[:500]
-            duplicates.append({
-                "relative_path": f.relative_path, "existing_file_id": str(match.id),
-                "existing_file_name": match.file_name,
-                "existing_project_id": str(match.project_id) if match.project_id else None,
-                "reason": "审核时确认内容相同，已跳过",
-            })
-            continue
-        known[f.sha256_hash] = f
-        approved.append(f)
-    review.ai_suggestion = {**(review.ai_suggestion or {}), "duplicates": duplicates}
-
-    # 全部重复时正常办结审核单，保留投递记录，不创建空项目。
-    project = None
-    if approved and body.project_id is not None:
-        project = await session.get(Project, body.project_id, with_for_update=True)
-        if project is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "目标项目不存在")
-        if project.status == "archived":
-            raise HTTPException(status.HTTP_409_CONFLICT, "目标项目已归档，不能再加入文件")
-    elif approved:
-        proposal = (review.ai_suggestion or {}).get("project_proposal") or {}
-        override = body.project or ProjectOverride()
-        project = Project(
-            name=override.name or proposal.get("name") or "未命名项目",
-            competition=override.competition or proposal.get("competition") or None,
-            year=override.year if override.year is not None else proposal.get("year"),
-            track=override.track or proposal.get("track") or None,
-            summary=override.summary or proposal.get("summary") or None,
-            tags=override.tags if override.tags is not None else proposal.get("tags") or [],
-            status="draft",
-            source="ai_generated",
-            owner_id=review.submitted_by,
-        )
-        session.add(project)
-        await session.flush()
-        session.add(
-            ProjectMember(
-                project_id=project.id,
-                user_id=review.submitted_by or user.id,
-                member_role="owner",
-            )
-        )
-
-    if project is not None:
-        await assign_versions(session, project.id, approved)
-        for f in approved:
-            f.index_status = "PENDING"
-            f.error_msg = None
-
-    # 3) 更新审核单与批次状态
-    review.status = "approved"
-    review.approved_file_ids = [f.id for f in approved]
-    review.created_project_id = project.id if project else None
-    review.reviewed_by = user.id
-    review.reviewed_at = datetime.now(UTC)
-    batch.status = "approved"
-    batch.updated_at = datetime.now(UTC)
-
-    # 4) 入队索引任务：由后台 worker 逐页流式处理，接口立即返回
-    # 先 flush，让上面设置的 project_id / index_status 对后续查询可见
-    await session.flush()
-    await enqueue_approved(session, approved)
-    await session.commit()
-
-    return {
-        "project_id": str(project.id) if project else None,
-        "project_name": project.name if project else None,
-        "approved_count": len(approved),
-        "approved_file_ids": [str(f.id) for f in approved],
-        "skipped_count": len(files) - len(approved),
-        "duplicate_count": len(duplicates),
-        "duplicates": duplicates,
-        "queued": len(approved),
-    }
+    except ReviewError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
 
 
 @router.post("/{review_id}/reject")
@@ -264,7 +171,7 @@ async def reject_review(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """退回批次。文件不进入正式档案馆，仍保留在待审表中可后续处理。"""
+    """退回批次。文件不进入知识库，仍保留在待审表中可后续处理。"""
     review = await _load_review(session, review_id, lock=True)
     if review.status != "pending":
         raise HTTPException(status.HTTP_409_CONFLICT, "该审核单已处理")

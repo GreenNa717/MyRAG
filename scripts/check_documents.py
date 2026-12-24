@@ -131,6 +131,12 @@ async def check_versions(session, root, reader, admin, source_id):
     from app.services import ingest, retrieval, scan_queue
 
     source = await session.get(DataSource, source_id)
+    # 本回归验证人工审核台的版本链、上传接入与 OCR 补页，显式切到人工审核入库分支
+    source.require_review = True
+    web_source = await session.scalar(select(DataSource).where(DataSource.kind == 'upload'))
+    if web_source is not None:
+        web_source.require_review = True
+    await session.commit()
     first = await session.scalar(select(FileAsset).where(FileAsset.file_name == '设计说明.md'))
     pid, original = first.project_id, str(first.id)
     path = root / 'data' / first.relative_path

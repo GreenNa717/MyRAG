@@ -1,10 +1,11 @@
-"""审核单生成：把扫描到的候选文件变成「可一键批准的建议单」。
+"""入库建议单与批准入库服务。
 
 职责边界：
-  * 精确去重（sha256 命中库内已有文件）
-  * 相似版本判定（轻量三元：相似度 / 新旧 / 完整度，不做文本 diff）
-  * 项目卡建议（名称、年份、赛道、标签）
-  * 与已有项目的配对建议
+  * 入库建议：精确去重（sha256 命中库内已有文件）、相似版本判定（轻量三元：
+    相似度 / 新旧 / 完整度，不做文本 diff）、集合建议（名称、年份、专题、标签）、
+    与已有集合的配对建议；
+  * 批准入库：人工审核批准与自动直通入库共用的核心事务逻辑，不依赖 FastAPI 依赖注入；
+  * 入库审核策略：should_require_review 统一判断数据源是否需要人工审核。
 
 这里只读不写，产出全部塞进 review_tasks.ai_suggestion 这个 JSONB 字段，
 以后要加新的建议类型，直接往 dict 里加键即可，不用改表结构。
@@ -15,14 +16,27 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import asdict
+from datetime import UTC, datetime
 from difflib import SequenceMatcher
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.lexical import chunk_body
-from app.models.entities import DocumentChunk, FileAsset, Project, UploadBatch
-from app.services.file_versions import latest_version, upload_path
+from app.models.entities import (
+    DataSource,
+    DocumentChunk,
+    FileAsset,
+    Project,
+    ProjectMember,
+    ReviewTask,
+    UploadBatch,
+    User,
+)
+from app.services.file_versions import assign_versions, latest_version, upload_path
+from app.services.ingest import enqueue_approved
+from app.services.permissions import allowed_source_ids, project_scope
 from app.services.scanner import ScannedFile, ScanIssue
 
 # 相似判定的加权系数：文件名、体积、正文词面重合
@@ -35,7 +49,28 @@ SIMILAR_THRESHOLD = 0.62
 COMPARE_LIMIT = 300
 
 _YEAR_RE = re.compile(r"(20\d{2})")
-_TRACK_RE = re.compile(r"([A-H]\s*题)|([一二三四五六七八九十]+\s*赛道)|(本科组|高职组|研究生组)")
+# 通用专题识别：第 X 部分 / 阶段 / 专题 / 篇章，不再绑定特定领域标签
+_TRACK_RE = re.compile(r"第[一二三四五六七八九十\d]+(?:部分|阶段|专题|篇章)")
+
+
+class ReviewError(Exception):
+    """入库/审核流程中的业务错误，携带 HTTP 状态码，由接口层转换为响应。"""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def should_require_review(source: DataSource | None) -> bool:
+    """统一判断某个数据源是否需要人工审核入库。
+
+    数据源级 require_review 为 None 时继承全局 INGEST_REQUIRE_REVIEW；
+    未配置时全局默认 false，即上传与扫描完成后自动直通入库。
+    """
+    if source is not None and source.require_review is not None:
+        return bool(source.require_review)
+    return bool(settings.ingest_require_review)
 
 
 def _token_set(text: str) -> set[str]:
@@ -68,7 +103,7 @@ def _guess_project(scan_group: str, files: list[ScannedFile]) -> dict:
 
     只做保守推断：猜错的部分管理员在审核台直接改，不影响入库安全。
     """
-    name = scan_group.strip() or "未命名项目"
+    name = scan_group.strip() or "未命名集合"
     year_match = _YEAR_RE.search(name)
     track_match = _TRACK_RE.search(name)
 
@@ -77,9 +112,9 @@ def _guess_project(scan_group: str, files: list[ScannedFile]) -> dict:
 
     tags: list[str] = list(languages)
     if "code" in doc_types and "report" in doc_types:
-        tags.append("源码+报告齐全")
+        tags.append("源码+文档齐全")
     if "rule" in doc_types:
-        tags.append("含赛题原件")
+        tags.append("含规范/说明")
 
     return {
         "name": name,
@@ -270,6 +305,246 @@ async def build_suggestion(
             }
             for f in files
         ],
+    }
+
+
+async def _is_project_member(session: AsyncSession, project_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+    """判断用户是否为指定集合的成员。"""
+    member = await session.scalar(
+        select(ProjectMember.user_id).where(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == user_id,
+        )
+    )
+    return member is not None
+
+
+async def validate_target_project(
+    session: AsyncSession, user: User, project_id: uuid.UUID
+) -> Project:
+    """校验网页上传指定的目标集合：可见、可写且未归档锁定。"""
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise ReviewError(404, "目标集合不存在")
+    allowed = await allowed_source_ids(session, user)
+    visible_id = await session.scalar(
+        select(Project.id).where(Project.id == project_id, project_scope(user, allowed))
+    )
+    if visible_id is None:
+        raise ReviewError(403, "无权访问该集合")
+    if project.status == "archived":
+        raise ReviewError(409, "目标集合已归档，不能再加入文件")
+    if user.role != "admin":
+        if project.owner_id != user.id and not await _is_project_member(session, project_id, user.id):
+            raise ReviewError(403, "你不是该集合成员，无法向其中添加文件")
+    return project
+
+
+async def resolve_upload_target(
+    session: AsyncSession,
+    user: User,
+    *,
+    project_id: uuid.UUID | None = None,
+    project_name: str = "",
+) -> Project | None:
+    """解析网页上传的目标集合。
+
+    - 传入 project_id：校验可见性、成员写权限与未归档锁定后直接使用；
+    - 未传 project_id 但给了集合名：已有同名且可写的未归档集合则复用；
+    - 否则返回 None，由入库环节按建议新建集合。
+    """
+    if project_id is not None:
+        return await validate_target_project(session, user, project_id)
+    name = project_name.strip()
+    if not name:
+        return None
+    allowed = await allowed_source_ids(session, user)
+    rows = (
+        await session.execute(
+            select(Project)
+            .where(Project.name == name, Project.status != "archived", project_scope(user, allowed))
+            .order_by(Project.created_at.desc())
+        )
+    ).scalars().all()
+    for project in rows:
+        if (
+            user.role == "admin"
+            or project.owner_id == user.id
+            or await _is_project_member(session, project.id, user.id)
+        ):
+            return project
+    return None
+
+
+async def find_group_project(
+    session: AsyncSession, source_id: uuid.UUID | None, origin_path: str
+) -> Project | None:
+    """查找同一数据源、同一分组上一次入库创建的未归档集合。
+
+    用于数据源重复扫描时复用既有集合，避免同一目录反复生成同名重复集合。
+    """
+    if source_id is None:
+        return None
+    row = (
+        await session.execute(
+            select(Project)
+            .join(ReviewTask, ReviewTask.created_project_id == Project.id)
+            .join(UploadBatch, UploadBatch.id == ReviewTask.batch_id)
+            .where(
+                UploadBatch.source_id == source_id,
+                UploadBatch.origin_path == origin_path,
+                Project.status != "archived",
+            )
+            .order_by(ReviewTask.reviewed_at.desc().nullslast(), Project.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row
+
+
+async def approve_review_core(
+    session: AsyncSession,
+    review_id: uuid.UUID,
+    *,
+    actor_id: uuid.UUID | None = None,
+    file_ids: list[uuid.UUID] | None = None,
+    project_id: uuid.UUID | None = None,
+    project_override: dict | None = None,
+    auto: bool = False,
+) -> dict:
+    """批准单个批次入库（人工审核与自动直通入库共用）。
+
+    核心事务：锁定建议单与原数据源库存 → SHA-256 去重 → 匹配或创建集合与成员
+    → 分配版本 → 更新批次/审核单状态 → 入队索引任务。
+    成功时本函数负责提交事务；业务校验失败抛 ReviewError。
+    """
+    review = await session.get(ReviewTask, review_id, with_for_update=True, populate_existing=True)
+    if review is None:
+        raise ReviewError(404, "审核单不存在")
+    if review.status != "pending":
+        raise ReviewError(409, "该审核单已处理")
+
+    batch = await session.get(UploadBatch, review.batch_id)
+    if batch is None:
+        raise ReviewError(404, "投递批次不存在")
+    await lock_source_inventory(session, batch.source_id)
+    files = (
+        await session.execute(
+            select(FileAsset)
+            .where(FileAsset.batch_id == review.batch_id, FileAsset.is_deleted.is_(False))
+            .order_by(FileAsset.relative_path, FileAsset.id)
+        )
+    ).scalars().all()
+    if not files:
+        raise ReviewError(400, "批次内没有可入库的文件")
+
+    # 扫描建议可能已过时。只在勾选的文件中选择代表，同批/跨批都以内容为准。
+    chosen_ids = set(file_ids or [])
+    if chosen_ids.difference(f.id for f in files):
+        raise ReviewError(400, "选中的文件不属于该批次")
+    chosen = [f for f in files if not chosen_ids or f.id in chosen_ids]
+    known = await existing_files(session, batch.source_id, {f.sha256_hash for f in chosen})
+    approved: list[FileAsset] = []
+    duplicates = []
+    for f in files:
+        if chosen_ids and f.id not in chosen_ids:
+            f.index_status = "SKIPPED"
+            continue
+        match = known.get(f.sha256_hash)
+        if match is not None:
+            f.index_status = "SKIPPED"
+            f.error_msg = f"内容重复，已保留 {match.relative_path}"[:500]
+            duplicates.append({
+                "relative_path": f.relative_path,
+                "existing_file_id": str(match.id),
+                "existing_file_name": match.file_name,
+                "existing_project_id": str(match.project_id) if match.project_id else None,
+                "reason": "入库时确认内容相同，已跳过",
+            })
+            continue
+        known[f.sha256_hash] = f
+        approved.append(f)
+    review.ai_suggestion = {**(review.ai_suggestion or {}), "duplicates": duplicates}
+
+    # 解析目标集合：显式传入优先；否则沿用上传时指定的目标集合；都没有则按建议新建
+    target_id = project_id
+    from_suggestion = False
+    if target_id is None and project_override is None:
+        raw_target = (review.ai_suggestion or {}).get("target_project_id")
+        if raw_target:
+            try:
+                target_id = uuid.UUID(str(raw_target))
+                from_suggestion = True
+            except ValueError:
+                target_id = None
+
+    # 全部重复时正常办结审核单，保留投递记录，不创建空集合。
+    project: Project | None = None
+    if approved and target_id is not None:
+        project = await session.get(Project, target_id, with_for_update=True)
+        if project is None and not from_suggestion:
+            raise ReviewError(404, "目标集合不存在")
+        if project is not None and project.status == "archived":
+            raise ReviewError(409, "目标集合已归档，不能再加入文件")
+        if project is None:
+            target_id = None
+    if approved and project is None:
+        proposal = (review.ai_suggestion or {}).get("project_proposal") or {}
+        override = project_override or {}
+        project = Project(
+            name=override.get("name") or proposal.get("name") or "未命名集合",
+            competition=override.get("competition") or proposal.get("competition") or None,
+            year=override.get("year") if override.get("year") is not None else proposal.get("year"),
+            track=override.get("track") or proposal.get("track") or None,
+            summary=override.get("summary") or proposal.get("summary") or None,
+            tags=override.get("tags") if override.get("tags") is not None else proposal.get("tags") or [],
+            status="draft",
+            source="ai_generated",
+            owner_id=review.submitted_by or actor_id,
+        )
+        session.add(project)
+        await session.flush()
+        member_user_id = review.submitted_by or actor_id
+        if member_user_id is not None:
+            session.add(
+                ProjectMember(
+                    project_id=project.id,
+                    user_id=member_user_id,
+                    member_role="owner",
+                )
+            )
+
+    if project is not None:
+        await assign_versions(session, project.id, approved)
+        for f in approved:
+            f.index_status = "PENDING"
+            f.error_msg = None
+
+    # 更新审核单与批次状态（直通入库同样保留 approved 审计记录）
+    reviewer_id = actor_id or review.submitted_by
+    review.status = "approved"
+    review.approved_file_ids = [f.id for f in approved]
+    review.created_project_id = project.id if project else None
+    review.reviewed_by = reviewer_id
+    review.reviewed_at = datetime.now(UTC)
+    batch.status = "approved"
+    batch.updated_at = datetime.now(UTC)
+
+    # 入队索引任务：先 flush 让 project_id / index_status 对后续查询可见
+    await session.flush()
+    await enqueue_approved(session, approved)
+    await session.commit()
+
+    return {
+        "project_id": str(project.id) if project else None,
+        "project_name": project.name if project else None,
+        "approved_count": len(approved),
+        "approved_file_ids": [str(f.id) for f in approved],
+        "skipped_count": len(files) - len(approved),
+        "duplicate_count": len(duplicates),
+        "duplicates": duplicates,
+        "queued": len(approved),
+        "auto_approved": auto,
     }
 
 

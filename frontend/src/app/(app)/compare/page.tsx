@@ -20,7 +20,7 @@ const PAGE_SIZE = 500;
 
 /** 静态构建时仅把 URL 选项留到客户端读取。 */
 export default function ComparePage() {
-  return <Suspense fallback={<LoadingBlock label="正在加载对比页" />}><CompareWorkspace /></Suspense>;
+  return <Suspense fallback={<LoadingBlock label="正在加载对比分析" />}><CompareWorkspace /></Suspense>;
 }
 
 function CompareWorkspace() {
@@ -40,7 +40,7 @@ function CompareWorkspace() {
     setResult(null);
     setError("");
     try {
-      // 军师可能推荐很早的项目，不能只在最新一页里校验选中项。
+      // 专题规划可能推荐较早的集合，不能只在最新一页里校验选中项。
       const list = new Map<string, ProjectCard>();
       for (let offset = 0; ; offset += PAGE_SIZE) {
         const page = await listProjects({ limit: PAGE_SIZE, offset, comparable: true });
@@ -48,13 +48,13 @@ function CompareWorkspace() {
         const previous = list.size;
         for (const project of page) list.set(project.id, project);
         if (page.length < PAGE_SIZE) break;
-        if (list.size === previous) throw new Error("项目分页未更新，请刷新列表重试。");
+        if (list.size === previous) throw new Error("集合分页未更新，请刷新列表重试。");
       }
       setProjects([...list.values()]);
       const selected = initial.filter((id) => list.has(id));
       setPicked(selected);
       if (selected.length !== initial.length) {
-        setError("部分项目已不在可选列表中，请重新选择。");
+        setError("部分集合已不在可选列表中，请重新选择。");
       } else if (auto && selected.length >= 2) {
         setBusy("compare");
         const data = await compareProjects(selected);
@@ -64,7 +64,7 @@ function CompareWorkspace() {
       if (seq === generation.current) {
         setProjects([]);
         setPicked([]);
-        setError(err instanceof Error ? err.message : "项目读取失败");
+        setError(err instanceof Error ? err.message : "集合读取失败");
       }
     } finally {
       if (seq === generation.current) setBusy(null);
@@ -104,7 +104,7 @@ function CompareWorkspace() {
 
   return (
     <div className="page-wrap pb-16">
-      <PageHeader kicker="COMPARE · 横向对比" title="项目对比" description="按选择顺序并排查看 2 到 3 个项目，点击文件名可核对原文。" />
+      <PageHeader kicker="COMPARE · 对比分析" title="对比分析" description="按选择顺序并排查看 2 到 3 个集合的设计、实现、实验记录与局限风险，点击文件名可核对原文。" />
       {error && <Alert tone="danger" className="mb-4">{error}</Alert>}
       <Card>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -113,7 +113,7 @@ function CompareWorkspace() {
         </div>
         {projects.length > 0 && (
           <>
-            <Input aria-label="筛选项目" placeholder="按项目、年份、赛道或标签筛选" className="mt-3" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <Input aria-label="筛选集合" placeholder="按集合、年份、专题或标签筛选" className="mt-3" value={query} onChange={(e) => setQuery(e.target.value)} />
             <div className="mt-3 grid max-h-[280px] grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
               {matches.map((p) => {
                 const order = picked.indexOf(p.id);
@@ -130,16 +130,16 @@ function CompareWorkspace() {
                 );
               })}
             </div>
-            {!matches.length && <p className="py-4 text-center text-sm text-ink3">没有匹配的项目</p>}
+            {!matches.length && <p className="py-4 text-center text-sm text-ink3">没有匹配的集合</p>}
             <div className="mt-5 flex justify-center gap-2">
               <Button size="sm" variant="outline" disabled={!picked.length || !!busy} onClick={() => { setPicked([]); setResult(null); setError(""); }}>清空选择</Button>
               <Button size="sm" disabled={picked.length < 2 || !!busy} onClick={() => void compare()}><IconCompare size={14} />开始对比</Button>
             </div>
           </>
         )}
-        {!busy && !error && projects.length < 2 && <EmptyState title="可选项目不足两个" description="请先确认项目已通过审核，且有当前账号可见的文件。" />}
+        {!busy && !error && projects.length < 2 && <EmptyState title="可选集合不足两个" description="请先确认集合已入库，且有当前账号可见的文件。" />}
       </Card>
-      {busy && <LoadingBlock label={busy === "list" ? "正在读取项目" : `正在对齐 ${picked.length} 个项目的原文`} />}
+      {busy && <LoadingBlock label={busy === "list" ? "正在读取集合" : `正在对齐 ${picked.length} 个集合的原文`} />}
       {result && <Comparison result={result} />}
     </div>
   );
@@ -160,7 +160,7 @@ function Comparison({ result }: { result: CompareResult }) {
             { value: "all", label: `全部 ${result.rows.length}` }, { value: "diff", label: `只看差异 ${differences.length}` },
           ]} />
         </div>
-        <div className="overflow-x-auto" role="region" aria-label="项目对比表" tabIndex={0}>
+        <div className="overflow-x-auto" role="region" aria-label="对比分析表" tabIndex={0}>
           <table className={cn("w-full table-fixed border-separate border-spacing-0 text-[13px] leading-relaxed", result.projects.length === 3 ? "min-w-[840px]" : "min-w-[600px]")}>
             <thead>
               <tr>

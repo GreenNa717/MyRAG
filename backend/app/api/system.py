@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_admin
 from app.core.ai_client import ai_client
+from app.core.config import settings
 from app.core.db import get_session
 from app.models.entities import DataSource, EmbeddingProfile, IndexJob, ScanJob, User
 from app.services.embedding_profiles import (
@@ -88,6 +89,10 @@ async def system_status(
             "failed": scan_counts.get("failed", 0),
         },
         "sources": int(source_count),
+        "ingest": {
+            "require_review": bool(settings.ingest_require_review),
+            "default_answer_mode": settings.chat_default_answer_mode,
+        },
     }
 
 

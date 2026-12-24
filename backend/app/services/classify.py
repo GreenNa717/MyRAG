@@ -94,10 +94,14 @@ REPORT_EXTS = frozenset({".pdf", ".doc", ".docx", ".md", ".markdown", ".tex", ".
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"})
 PPT_EXTS = frozenset({".ppt", ".pptx", ".key"})
 
-# 文件名或路径里出现这些词，判为赛题/规则类文档
-RULE_HINT_RE = re.compile(r"规则|赛题|题目|评分|说明|rule|problem|statement|spec", re.IGNORECASE)
+# 文件名或路径里出现这些词，判为规范/说明类文档
+RULE_HINT_RE = re.compile(
+    r"规则|题目|评分|说明|规范|手册|指南|协议|标准|需求|"
+    r"rule|problem|statement|spec|manual|policy|guide|guideline",
+    re.IGNORECASE,
+)
 
-# 挂载目录可选的教学资料筛选。普通本地来源和网页投递沿用各自的扫描规则。
+# 挂载目录可选的可读文档筛选。普通本地来源和网页投递沿用各自的扫描规则。
 _DOCUMENTS = {".pdf", ".docx", ".pptx", ".md", ".markdown", ".tex", ".txt", ".html", ".htm"}
 _EXCLUDED_PATH = re.compile(
     r"报名|考评|签到|通讯录|身份证|花名册|个人信息|成绩表|名单|账号密码|帐号密码|密钥|"
@@ -158,7 +162,7 @@ def detect_language(file_name: str) -> str | None:
 def detect_doc_type(file_name: str, relative_path: str = "") -> str:
     """判定 doc_type：code / report / rule / ppt / other。
 
-    优先级：源码 > 赛题规则 > 演示文稿 > 报告文档 > 其他。
+    优先级：源码 > 规范/说明 > 演示文稿 > 文档/报告 > 其他。
     """
     ext = Path(file_name).suffix.lower()
     if ext in CODE_EXTS:

@@ -67,7 +67,7 @@ export function FileHistory({ file, onClose, onOpen }: {
                     onClick={() => onOpen({ chunk_id: version.chunk_id! })}>查看 v{version.version_no} 原文</button>
                 ) : null}
               </div>
-              <p className="text-[12.5px] text-ink2">{version.uploader ?? "未知提交人"}{version.graduated ? "（已毕业）" : ""}
+              <p className="text-[12.5px] text-ink2">{version.uploader ?? "未知上传者"}{version.graduated ? "（已停用）" : ""}
                 {" · "}提交于 {formatDateTime(version.created_at)}
                 {version.mtime ? ` · 文件修改于 ${formatDateTime(version.mtime)}` : ""}
               </p>

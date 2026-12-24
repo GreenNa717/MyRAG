@@ -1,4 +1,4 @@
-"""档案馆：项目卡片查询、详情、手工建项、归档锁死。"""
+"""知识库：集合卡片查询、详情、手工建集合、归档锁定。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
 class CreateProjectRequest(BaseModel):
-    """管理员手工建项。AI 自动建项走审核批准流程，不经过这里。"""
+    """管理员手工建集合。AI 自动建集合走入库批准流程，不经过这里。"""
 
     name: str = Field(min_length=1, max_length=255)
     competition: str | None = None
@@ -37,7 +37,7 @@ class CreateProjectRequest(BaseModel):
 
 
 class UpdateProjectRequest(BaseModel):
-    """项目字段微调。已归档项目不允许修改。"""
+    """集合字段微调。已归档集合不允许修改。"""
 
     name: str | None = None
     competition: str | None = None
@@ -49,7 +49,7 @@ class UpdateProjectRequest(BaseModel):
 
 
 def project_public(p: Project, file_count: int = 0) -> dict:
-    """项目卡片的对外结构。file_count 由调用方聚合后传入，避免 N+1 查询。"""
+    """集合卡片的对外结构。file_count 由调用方聚合后传入，避免 N+1 查询。"""
     return {
         "id": str(p.id),
         "name": p.name,
@@ -78,8 +78,8 @@ async def list_projects(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> list[dict]:
-    """项目卡片列表，支持年份 / 赛道 / 状态 / 关键词筛选。"""
-    # 同一批次的项目可能有相同时间戳，用主键固定分页顺序。
+    """集合卡片列表，支持年份 / 专题 / 状态 / 关键词筛选。"""
+    # 同一批次的集合可能有相同时间戳，用主键固定分页顺序。
     stmt = select(Project).order_by(Project.year.desc().nullslast(), Project.created_at.desc(), Project.id)
     allowed = await allowed_source_ids(session, user)
     if comparable:
@@ -96,7 +96,7 @@ async def list_projects(
         stmt = stmt.where(Project.name.ilike(f"%{q}%"))
     projects = (await session.execute(stmt.offset(offset).limit(limit))).scalars().all()
 
-    # 一次聚合所有项目的文件数，避免逐行查询
+    # 一次聚合所有集合的文件数，避免逐行查询
     counts: dict[uuid.UUID, int] = {}
     if projects:
         rows = (
@@ -120,11 +120,11 @@ async def get_project(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """项目详情：卡片信息 + 文件清单 + 索引状态分布。"""
+    """集合详情：卡片信息 + 文件清单 + 索引状态分布。"""
     allowed = await allowed_source_ids(session, user)
     project = await session.scalar(select(Project).where(Project.id == project_id, project_scope(user, allowed)))
     if project is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "集合不存在")
 
     # 最新批准版与当前可检索版可能不同。只取清单需要的版本，避免重复统计历史文件。
     scope = (FileAsset.project_id == project.id, FileAsset.is_deleted.is_(False),
@@ -197,7 +197,7 @@ async def create_project(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """管理员手工建项（AI 建议建项走审核台）。"""
+    """管理员手工建集合（AI 建议建集合走入库审核台）。"""
     project = Project(
         name=body.name,
         competition=body.competition,
@@ -223,12 +223,12 @@ async def update_project(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """修改项目字段。已归档项目只读；普通队员只能改自己参与的 draft 项目。"""
+    """修改集合字段。已归档集合只读；普通成员只能改自己参与的 draft 集合。"""
     project = await session.get(Project, project_id)
     if project is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "集合不存在")
     if project.status == "archived":
-        raise HTTPException(status.HTTP_409_CONFLICT, "项目已归档锁死，不可修改")
+        raise HTTPException(status.HTTP_409_CONFLICT, "集合已归档锁定，不可修改")
 
     if user.role != "admin":
         member = (
@@ -240,7 +240,7 @@ async def update_project(
             )
         ).scalar_one_or_none()
         if member is None:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "你不是该项目成员，无法修改")
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "你不是该集合成员，无法修改")
 
     for field in ("name", "competition", "year", "track", "summary", "tags", "status"):
         value = getattr(body, field)
@@ -258,10 +258,10 @@ async def archive_project(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """一键归档锁死。只改数据库状态，不动 NAS 上的任何文件。"""
+    """一键归档锁定。只改数据库状态，不动原始数据源上的任何文件。"""
     project = await session.get(Project, project_id)
     if project is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "集合不存在")
     if project.status == "archived":
         return project_public(project)
 
@@ -282,10 +282,10 @@ async def reindex_project(
     """重跑索引：把未就绪/失败的文件重新入队，由后台 worker 断点续跑。"""
     project = await session.get(Project, project_id)
     if project is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "项目不存在")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "集合不存在")
 
     if project.status == "archived":
-        raise HTTPException(status.HTTP_409_CONFLICT, "项目已归档，不能重跑索引")
+        raise HTTPException(status.HTTP_409_CONFLICT, "集合已归档，不能重跑索引")
     queued = await enqueue_project_ingest(session, project.id)
     if queued:
         project.updated_at = datetime.now(UTC)

@@ -135,6 +135,23 @@ async def evaluate_qa(session, reader) -> dict:
     }
 
 
+async def evaluate_strict_quote(session, reader) -> dict:
+    """同样跑离线标注样例，验证严格逐字引用模式仍可用且引用预览一致。"""
+    from app.api import files
+
+    cases = [CASES[0], CASES[3], CASES[5], CASES[9]]
+    verified = 0
+    for case in cases:
+        done, answer, refs = await ask(reader, case.question, answer_mode="strict_quote")
+        assert done["answer_mode"] == "strict_quote"
+        assert case.supported(answer, refs), (case.question, answer, refs)
+        for ref in refs:
+            preview = await files.preview_chunk(uuid.UUID(ref["chunk_id"]), reader, session)
+            assert ref["snippet"] in preview["content"] and preview["relative_path"] == ref["path"]
+            verified += 1
+    return {"strict_quote_cases": len(cases), "strict_quote_verifications": verified}
+
+
 async def check_inputs(session, reader) -> None:
     """验证上传限制、长行拼接和混合扫描页，异常输入不应进入检索。"""
     from fastapi import HTTPException, UploadFile
@@ -145,20 +162,21 @@ async def check_inputs(session, reader) -> None:
     from check_documents import mixed_pdf
 
     limit = strategy.MAX_PROBLEM_CHARS
-    for value in (" " * 100, "短题面", "题" * (limit + 1)):
+    for value in (" " * 100, "短文本", "长" * (limit + 1)):
         try:
             strategy.StrategyRequest(problem_text=value)
         except ValidationError:
             continue
-        raise AssertionError("赛题长度校验失效")
+        raise AssertionError("需求长度校验失效")
 
-    text = "题" * limit
-    assert strategy._extract("题目.txt", text.encode()) == (text, [])
-    excerpt, warnings = strategy._extract("题目.md", (text + "尾").encode())
+    text = "长" * limit
+    assert strategy._extract("需求.txt", text.encode()) == (text, [])
+    excerpt, warnings = strategy._extract("需求.md", (text + "尾").encode())
     assert excerpt == text and len(warnings) == 1 and str(limit) in warnings[0]
     with patch.object(settings, "ocr_enabled", False):
-        excerpt, warnings = strategy._extract("题目.pdf", mixed_pdf(None))
-        assert excerpt == "Native searchable text" and len(warnings) == 1 and "1 页" in warnings[0]
+        excerpt, warnings = strategy._extract("需求.pdf", mixed_pdf(None))
+        # 混合 PDF 含 1 页可读原生文字与 2 页需 OCR 的扫描页（其中 1 页纯白）
+        assert excerpt == "Native searchable text" and len(warnings) == 1 and "2 页" in warnings[0]
 
     for name, data, status in (
         ("空文件.txt", b"", 400),
@@ -237,7 +255,7 @@ async def check_planning(session, reader, source_id) -> None:
     original = await session.scalar(select(func.count()).select_from(FileAsset))
     await check_inputs(session, reader)
     plan = await strategy.create_plan(strategy.StrategyRequest(problem_text=problem), reader, session)
-    upload = UploadFile(io.BytesIO(problem.encode()), filename="本届题面.md")
+    upload = UploadFile(io.BytesIO(problem.encode()), filename="本期需求.md")
     parsed = await strategy.create_plan_from_file(upload, reader, session)
     assert parsed == plan and original == await session.scalar(select(func.count()).select_from(FileAsset))
     assert len(plan["similar_projects"]) == 1 and "图像识别" in plan["similar_projects"][0]["name"]
@@ -315,6 +333,7 @@ async def evaluate(root: Path, port: int, *, live: bool) -> None:
                 stats,
             )
             result = await evaluate_qa(session, reader)
+            strict = await evaluate_strict_quote(session, reader)
             report = {
                 "mode": "configured" if live else "mock",
                 "chat": ai_client.describe()["chat"],
@@ -323,6 +342,7 @@ async def evaluate(root: Path, port: int, *, live: bool) -> None:
                 "vector_backend": (await vector_store.health(session))["mode"],
                 "rerank": "lexical",
                 **result,
+                **strict,
             }
             print(json.dumps(report, ensure_ascii=False, indent=2))
             await check_planning(session, reader, source_id)

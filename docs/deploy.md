@@ -68,6 +68,26 @@ npm start            # 生产模式，端口 3000
 >
 > 生产构建采用 standalone 输出时，需要把 `.next/static` 复制到 `.next/standalone/.next/`、把 `public` 复制到 `.next/standalone/` 后再运行 `node server.js`，否则静态资源会 404。`NEXT_PUBLIC_API_BASE` 是构建期变量，改动后需重新构建。
 
+### 2.4 旧库平滑升级（通用知识库改造）
+
+如果数据库来自早期版本，只需执行一次幂等增量迁移，**无需清库、无需重跑全量向量化、不触碰原始数据源文件**：
+
+```powershell
+psql -h 127.0.0.1 -p 5433 -U postgres -d myrag -v ON_ERROR_STOP=1 -f db/migrations/007_general_rag_defaults.sql
+```
+
+迁移仅新增可空列，可重复执行：
+
+- `data_sources.require_review`：`NULL` 继承全局默认 `INGEST_REQUIRE_REVIEW`（默认 `false` 直通入库），`TRUE` 人工审核，`FALSE` 强制直通；
+- `chat_messages.answer_mode`：记录单条助手回复的问答模式（`grounded` / `strict_quote`），旧消息保持为空。
+
+已有 `projects`、`files`、`document_chunks`、`chunk_embeddings` 与 `chunk_vectors_<dim>` 物理向量完全保留；旧枚举值在接口与界面映射为中性含义：`users.status=graduated` 展示为「已停用」、`files.doc_type=rule` 展示为「规范/说明」、`chat_sessions.mode=strategy` 展示为「专题规划」。
+
+相关配置（`.env`）：
+
+- `INGEST_REQUIRE_REVIEW=false`：全局默认直通入库；单个数据源可在「数据源」页或 `POST/PATCH /api/sources` 的 `require_review` 字段覆写。
+- `CHAT_DEFAULT_ANSWER_MODE=grounded`：默认问答风格为「总结归纳 + 强引用核对」，可设为 `strict_quote`（严格逐字引用），也可由单次问答请求的 `answer_mode` 覆盖。
+
 ---
 
 ## 3. 团队服务器部署（Docker Compose）
@@ -217,7 +237,7 @@ curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Beare
 
 ### 5.1 多轮问答与引用
 
-调用 `POST /api/chat/stream` 时，首问省略 `session_id`，追问带上 `session` 事件返回的 ID。服务最多使用最近四轮有效对话理解指代，每次重新核对当前用户、数据源、项目、年份和文件类型范围。可问“它的阈值是多少？”或“解释一下引用 [2]”。多个项目难以区分时，系统会提示指定项目或引用。历史引用失效后，重新打开会话时会隐藏相应回答。
+调用 `POST /api/chat/stream` 时，首问省略 `session_id`，追问带上 `session` 事件返回的 ID。服务最多使用最近四轮有效对话理解指代，每次重新核对当前用户、数据源、集合、年份和文件类型范围。可问“它的阈值是多少？”或“解释一下引用 [2]”。多个集合难以区分时，系统会提示指定集合或引用。历史引用失效后，重新打开会话时会隐藏相应回答。
 
 中文关键词召回保留完整词组、重叠短语和源码标识符，结合 PostgreSQL 的 `ILIKE`、`pg_trgm`、`myrag_zh_pairs` 二字词 GIN 和已有 `tsv` 全文索引；与 pgvector 向量通道并发召回后经 RRF 融合、真实重排和正文核对。旧 Markdown 分块在提取原句时按标题区分不同小节，历史分块的行号仍取自原索引。查询向量可附加 `AI_EMBED_QUERY_INSTRUCTION`（仅匹配当前模型身份），文档向量不附加。
 
@@ -233,7 +253,7 @@ curl -X POST http://<服务器>:8000/api/system/reembed -H "Authorization: Beare
 
 ### 5.2 OCR、版本和源码互指
 
-**升级已有库**。按第 5 节执行 `005_ocr_versions_file_links.sql`，已装过早期关系表的库也应再执行一次，补齐 `files.version_group` 和 `file_links.anchors`。全新库使用 `db/schema.sql`。切换到新代码后，可任选下列对应命令，从已发布分块生成旧项目的互指关系。该操作不读取 NAS，也无需重建向量。
+**升级已有库**。按第 5 节执行 `005_ocr_versions_file_links.sql`，已装过早期关系表的库也应再执行一次，补齐 `files.version_group` 和 `file_links.anchors`；通用知识库改造还需执行 `007_general_rag_defaults.sql`（见 2.4）。全新库使用 `db/schema.sql`。切换到新代码后，可任选下列对应命令，从已发布分块生成旧集合的互指关系。该操作不读取 NAS，也无需重建向量。
 
 ```powershell
 # Windows，在 backend 目录下执行
@@ -249,35 +269,37 @@ docker compose exec -T backend python -m app.services.file_links
 
 `OCR_LANGUAGES` 默认 `chi_sim+eng`，`OCR_DPI` 默认 220，`OCR_PSM` 默认 6，`OCR_TIMEOUT` 默认每次 120 秒，`OCR_MAX_PIXELS` 默认 1600 万像素；便携安装可设 `OCR_DATA_PATH` 指向 `tessdata` 目录。PDF 渲染前会缩放，独立图片超限会提示缩小后重试。支持 PNG、JPEG、WebP 和多帧 TIFF。PDF 优先使用文字层，无文字且含图片的页才尝试识别；灰度渲染后整页纯白单色的扫描图直接记为 `EMPTY`，不调用 OCR；其他空白页同样记为 `EMPTY`。Office 嵌图按 XML 关系读取内嵌图片；静态图首帧无文字时，多帧 GIF 会追加识别中间帧与末尾帧（最多到第 240 帧，并按像素限制累计解码量），不做全帧遍历。含可选页眉和扫描正文的页面、复杂表格、低清晰度扫描件和复杂动图仍可能提取不全或出现错字，重要结论请核对原件。
 
-**旧版二进制 Word**。少数 `.doc` 文件（或扩展名写成 `.docx`、实际为 OLE 复合文档的历史文件）标准库无法解析。配置 `TIKA_JAR` 指向 Apache Tika app JAR（如 `tika-app-3.4.0.jar`）并确保本机有 Java 时，解析器仅在遇到 OLE Word 时启动本地子进程提取纯文本，保留原文件 SHA-256 校验，不改写 NAS 原件。默认 `TIKA_JAR` 为空，普通部署无需安装 Java；超过 32 MiB、加密或缺少 WordDocument 流的 OLE 文件会被拒绝。`nas.md` 的知识库白名单仍不因配置 Tika 而扩大，军师上传暂不支持旧版 `.doc`。相关回归见 `scripts/check_documents.py`。
+**旧版二进制 Word**。少数 `.doc` 文件（或扩展名写成 `.docx`、实际为 OLE 复合文档的历史文件）标准库无法解析。配置 `TIKA_JAR` 指向 Apache Tika app JAR（如 `tika-app-3.4.0.jar`）并确保本机有 Java 时，解析器仅在遇到 OLE Word 时启动本地子进程提取纯文本，保留原文件 SHA-256 校验，不改写 NAS 原件。默认 `TIKA_JAR` 为空，普通部署无需安装 Java；超过 32 MiB、加密或缺少 WordDocument 流的 OLE 文件会被拒绝。`nas.md` 的知识库白名单仍不因配置 Tika 而扩大，专题规划上传暂不支持旧版 `.doc`。相关回归见 `scripts/check_documents.py`。
 
-管理员在未归档项目中点击「重试索引与补识别」。已就绪的混合文档只补 `OCR_NEEDED` 页，已有分块和引用 ID 保持不变；补页时若重新核实为纯白扫描页，会将该页更新为 `EMPTY`、减少待识别页数，但不生成空白分块。整份没有可索引文字的文档会标记失败，重试时重新解析。关闭 OCR 时跳过的独立图片需要在启用后重新扫描或投递。识别在索引阶段执行，问答可直接引用识别文字和页码。
+管理员在未归档集合中点击「重试索引与补识别」。已就绪的混合文档只补 `OCR_NEEDED` 页，已有分块和引用 ID 保持不变；补页时若重新核实为纯白扫描页，会将该页更新为 `EMPTY`、减少待识别页数，但不生成空白分块。整份没有可索引文字的文档会标记失败，重试时重新解析。关闭 OCR 时跳过的独立图片需要在启用后重新扫描或投递。识别在索引阶段执行，问答可直接引用识别文字和页码。
 
-**版本和原文**。同一项目、同一来源按逻辑路径串联新版，网页投递忽略系统生成的批次目录与随机前缀，数据库来源按记录主键区分。同源内容指纹相同会跳过。批准时 `parent_file_id` 指向上一版，后续版本通过 `version_group` 继承首版 ID。项目清单显示最新批准版，检索使用最近一份 `READY` 版本。新版未就绪或失败时旧版继续可查。文件履历展示提交人、时间和已知的页数、行数、符号数变化，历史原文入口打开已发布的首个片段。NAS 原件保持只读，网页上传原件保留在上传目录。升级前没有记录的版本关系不会自动猜测合并。
+**版本和原文**。同一集合、同一来源按逻辑路径串联新版，网页投递忽略系统生成的批次目录与随机前缀，数据库来源按记录主键区分。同源内容指纹相同会跳过。批准时 `parent_file_id` 指向上一版，后续版本通过 `version_group` 继承首版 ID。集合清单显示最新批准版，检索使用最近一份 `READY` 版本。新版未就绪或失败时旧版继续可查。文件履历展示提交人、时间和已知的页数、行数、符号数变化，历史原文入口打开已发布的首个片段。NAS 原件保持只读，网页上传原件保留在上传目录。升级前没有记录的版本关系不会自动猜测合并。
 
-索引发布后，系统根据报告、规则文档和演示文稿正文中的文件名、符号、术语与参数匹配同项目源码。每对文件最多保存 24 个定位点。点击项目清单、履历或引用预览中的关联按钮可在报告和源码间跳转。两个端点都需符合当前数据源权限，关联仅供导航。对应接口为 `GET /api/files/{file_id}/versions` 和 `GET /api/files/{file_id}/links`。
+索引发布后，系统根据文档、规范/说明和演示文稿正文中的文件名、符号、术语与参数匹配同集合源码。每对文件最多保存 24 个定位点。点击集合清单、履历或引用预览中的关联按钮可在文档和源码间跳转。两个端点都需符合当前数据源权限，关联仅供导航。对应接口为 `GET /api/files/{file_id}/versions` 和 `GET /api/files/{file_id}/links`。
 
 **大文档续跑**。文本及超限源码从检查点恢复流位置、行号和章节，旧任务兼容顺序跳过。PDF 可按页读取，DOCX 按段落和表格行释放节点，恢复时仍需顺序解析前面的 XML。`INDEX_EMBED_BATCH` 同时约束超长单页产生的每批分块数。运行 `scripts/check_documents.py` 可在临时 PostgreSQL 集群验证，先设置 `PGBIN` 或将 PostgreSQL 工具加入 `PATH`。默认模拟识别，设置 `MYRAG_OCR_FONT` 为中文字体文件路径后使用真实 Tesseract。
 
-### 5.3 备赛军师、技术对比与模型评测
+### 5.3 专题规划、对比分析与模型评测
 
-#### 从赛题到开局清单
+#### 从课题需求到调研清单
 
-在 `/strategy` 粘贴 10 到 20000 字有效正文，或上传不超过 20 MiB 的 PDF、DOCX、PPTX、MD、TXT。旧版 `.doc`、`.ppt` 需要先转换。上传仅用于本次解析，不登记文件、不创建审核单、不写入索引。文件正文超长时仅分析前 20000 字，界面会提示截断。扫描 PDF 依赖第 5.2 节的 OCR 配置，跳过的扫描页或解析失败页会显示数量和首个原因。请核对题末的评分条件和交付要求。
+在 `/strategy` 粘贴 10 到 20000 字有效需求正文，或上传不超过 20 MiB 的 PDF、DOCX、PPTX、MD、TXT。旧版 `.doc`、`.ppt` 需要先转换。上传仅用于本次解析，不登记文件、不创建审核单、不写入索引。文件正文超长时仅分析前 20000 字，界面会提示截断。扫描 PDF 依赖第 5.2 节的 OCR 配置，跳过的扫描页或解析失败页会显示数量和首个原因。请核对需求末尾的验收条件与交付要求。
 
-粘贴使用 `POST /api/strategy/plan` 的 `problem_text` 字段，上传使用 `POST /api/strategy/plan/file` 的 `file` 表单字段。军师从当前账号可见的已发布原文中筛选最多 3 个项目、6 条可复用资料和 5 条风险记录。每条历史记录的 `citation_index` 对应 `citations` 中从 1 开始的编号。只有源码命中时会单独标明。未找到相关资料时，历史推荐和引用为空，仍会生成基于题面的行动建议。
+粘贴使用 `POST /api/strategy/plan` 的 `problem_text` 字段，上传使用 `POST /api/strategy/plan/file` 的 `file` 表单字段。专题规划从当前账号可见的已发布原文中筛选最多 3 个参考集合、6 条可复用资料/源码和 5 条风险与注意事项记录。每条历史记录的 `citation_index` 对应 `citations` 中从 1 开始的编号。只有源码命中时会单独标明。未找到相关资料时，历史推荐和引用为空，仍会生成基于需求描述的行动建议。
 
-清单的勾选状态只保存在当前页面。切换题目或刷新前，可导出带 UTF-8 BOM 的 TXT，保留勾选状态、解析提示、原文和位置。命中至少两个项目时，可在新标签页打开对比，原清单保留在原标签页。
+调研清单的勾选状态只保存在当前页面。切换需求或刷新前，可导出带 UTF-8 BOM 的 TXT，保留勾选状态、解析提示、原文和位置。命中至少两个集合时，可在新标签页打开对比分析，原清单保留在原标签页。
 
-#### 核对技术差异
+#### 核对方案差异
 
-`GET /api/projects?comparable=true&limit=500&offset=0` 分页列出当前账号有可见文件的整理中或归档项目。`GET /api/compare?project_ids=a,b,c` 接收 2 到 3 个不同的项目 UUID，去重后按选择顺序排列。可见范围变化后请刷新列表。
+`GET /api/projects?comparable=true&limit=500&offset=0` 分页列出当前账号有可见文件的整理中或归档集合。`GET /api/compare?project_ids=a,b,c` 接收 2 到 3 个不同的集合 UUID，去重后按选择顺序排列。可见范围变化后请刷新列表。
 
-文件数和文件构成按每条版本链中最新批准的版本统计。技术方案、源码实现、效果和风险从当前 `READY` 版本抽取，每个维度展示一条代表性摘录，可点击文件名定位。缺少记录的列不参与差异判断。高亮表示已有记录的文字存在差异，测试条件不同时不宜据此给项目排名。规则抽取可能漏掉非典型表述，重要结论请回到原文核实。
+文件数和文件构成按每条版本链中最新批准的版本统计。「方案与思路 / 实现细节 / 实验与结果 / 局限与风险」从当前 `READY` 版本抽取，每个维度展示一条代表性摘录，可点击文件名定位。缺少记录的列不参与差异判断。高亮表示已有记录的文字存在差异，测试条件不同时不宜据此给集合排名。规则抽取可能漏掉非典型表述，重要结论请回到原文核实。
 
 #### 在隔离库评测
 
-从仓库根目录运行。后端虚拟环境需装好项目依赖，`initdb`、`pg_ctl` 和 `psql` 需在 `PATH` 或 `PGBIN` 指向的目录内。脚本创建独立临时 PostgreSQL 实例，复制 `mock_nas`，依次执行扫描、审批、索引、问答事件流、原文预览、军师与项目对比，退出时回收临时库。保留仓库自带的示例文件和路径，标注用例依赖这些内容。
+从仓库根目录运行。后端虚拟环境需装好项目依赖，`initdb`、`pg_ctl` 和 `psql` 需在 `PATH` 或 `PGBIN` 指向的目录内。脚本创建独立临时 PostgreSQL 实例，复制 `mock_nas`，依次执行扫描、直通入库与人工审核、索引、问答事件流（`grounded` 与 `strict_quote` 双模式）、原文预览、专题规划与对比分析，退出时回收临时库。保留仓库自带的示例文件和路径，标注用例依赖这些内容。
+
+问答双模式说明：默认 `grounded` 允许在引用角标约束下总结、归纳、对比，校验器检查数值/单位/方向/变化关系必须由被引用证据正文支撑；`strict_quote` 保持逐字严格核对。可通过 `.env` 的 `CHAT_DEFAULT_ANSWER_MODE` 切换默认值，或单次请求传 `answer_mode`。
 
 ```powershell
 & '.\backend\.venv\Scripts\python.exe' -B -X utf8 'scripts\evaluate.py'
@@ -303,6 +325,7 @@ docker compose exec -T backend python -m app.services.file_links
 | `answer_with_expected_source` | 同一条结论含标注要点，且其角标指向标注来源与原文锚点 |
 | `correct_refusals` | 无依据问题返回约定的拒答文本且引用为空 |
 | `verified_excerpts`、`citations` | 逐条通过预览核对摘录、路径、页码和行号范围，分别统计通过数和总数 |
+| `strict_quote_cases`、`strict_quote_verifications` | 严格逐字模式额外抽检的标注用例数与通过的引用核对数 |
 | `p95_ms` | 按 SSE `done` 事件的服务端本轮问答耗时计算第 95 百分位，包含检索和生成 |
 
 评测按标注要点检查 12 道有依据问题和 5 道无依据问题。遇到索引缺失、未通过的用例或引用不符会以非零状态退出。离线成绩只描述该样本的回归结果。仪表盘的「无引用率」沿用 API 字段 `no_answer_rate`，包括拒答和澄清，不能用来推算回答正确率。
@@ -385,9 +408,9 @@ WHERE f.index_status = 'READY' AND NOT f.is_deleted
 | :--- | :--- |
 | 打开页面空白 / 接口 401 | 后端未启动或 `NEXT_PUBLIC_API_BASE` 写错；先访问 `/api/health` 确认。 |
 | 端口 3000 被占用 | Windows 上常见，改用 `http://localhost:3000`，或改 `FRONTEND_PORT` 后重启。 |
-| 上传后项目里没有文件 | 文件停在待审队列，需要管理员在审核台批准，批准后才会切分入库。 |
-| 文件索引失败 | 项目详情里能看到失败原因；仪表盘「索引健康」卡片可直接重试。 |
+| 上传后集合里没有文件 | 默认直通入库会自动创建/归入集合并入队；若数据源开启了人工审核，文件会停在待审队列，需要管理员在入库审核台批准后才会切分入库。 |
+| 文件索引失败 | 集合详情里能看到失败原因；仪表盘「索引健康」卡片可直接重试。 |
 | 提示「旧版 Word 无法解析」 | `.doc/.ppt` 二进制格式无可靠纯 Python 解析器。请另存为 `.docx/.pptx` 后重新投递；确需直接解析旧版 `.doc` 时配置 `TIKA_JAR` 并安装 Java（见第 5.2 节），同时确认来源白名单允许该扩展名。 |
 | 向量查询很慢或问答突然十几秒 | 大批量导入后先执行 `ANALYZE` 刷新统计信息；核对向量 SQL 是否使用 HNSW。若后台索引正在占用 GPU，确认 Qwen 服务已加载带 `GpuQueue` 的最新版 `scripts/serve_qwen.py`。 |
 | 百炼返回 `HTTP 400 (Arrearage)` | 账户欠费，Worker 会暂停并在 `INDEX_BILLING_RETRY_SECONDS` 后重试，不消耗任务次数；续费后在数据源页核对模型档案覆盖率，或按 5.4 节切换其它向量模型档案继续补齐。 |
-| 问答总说找不到资料 | 检查项目状态是否为 `draft/archived`（待审项目不参与检索），以及文件是否为 `READY`。 |
+| 问答总说找不到资料 | 检查集合状态是否为 `draft/archived`（待审集合不参与检索），以及文件是否为 `READY`。 |

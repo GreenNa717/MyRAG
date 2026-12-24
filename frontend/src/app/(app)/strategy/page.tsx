@@ -34,7 +34,7 @@ function Checklist({ plan }: { plan: StrategyPlan }) {
   }
 
   function download() {
-    const lines = ["备赛开局清单", plan.problem_summary, ...plan.warnings];
+    const lines = ["专题规划与调研清单", plan.problem_summary, ...plan.warnings];
     plan.checklist.forEach((group, i) => {
       lines.push("", group.title);
       group.items.forEach((item, j) => lines.push(`[${checked.has(`${i}-${j}`) ? "x" : " "}] ${item}`));
@@ -46,14 +46,14 @@ function Checklist({ plan }: { plan: StrategyPlan }) {
     }
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob(["\ufeff", lines.join("\r\n")], { type: "text/plain;charset=utf-8" }));
-    link.download = "备赛开局清单.txt";
+    link.download = "专题规划调研清单.txt";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
   return (
     <Card>
-      <CardTitle label="CHECKLIST · 行动计划" title="备赛开局清单" align="center" />
+      <CardTitle label="CHECKLIST · 调研清单" title="专题规划与调研清单" align="center" />
       <div className="my-4 flex flex-wrap items-center justify-center gap-4">
         <span aria-live="polite" className="font-mono text-xs text-accent">已完成 {checked.size} / {total}</span>
         <Button size="sm" variant="outline" onClick={download}>导出清单与出处</Button>
@@ -80,7 +80,7 @@ function Checklist({ plan }: { plan: StrategyPlan }) {
   );
 }
 
-/** 军师和档案共用原文预览。编号只指向实际展示的摘录，同一分块内不同句子可分别高亮。 */
+/** 专题规划和知识库共用原文预览。编号只指向实际展示的摘录，同一分块内不同句子可分别高亮。 */
 function PlanResult({ plan, name }: { plan: StrategyPlan; name: string }) {
   const [preview, setPreview] = useState<ProjectCitation | null>(null);
   const source = (index: number) => plan.citations[index - 1];
@@ -89,13 +89,13 @@ function PlanResult({ plan, name }: { plan: StrategyPlan; name: string }) {
     <div className="mt-5 flex min-w-0 flex-col gap-4 [overflow-wrap:anywhere]">
       {plan.warnings.map((warning) => <Alert key={warning} tone="warn">{warning}</Alert>)}
       <Card>
-        <CardTitle label={name || "本次赛题"} title={ids.length ? `匹配到 ${ids.length} 个往届项目` : "没有找到相关往届资料"} align="center" />
+        <CardTitle label={name || "本次专题"} title={ids.length ? `匹配到 ${ids.length} 个参考集合` : "没有找到相关参考资料"} align="center" />
         <p className="mx-auto mt-2 max-w-[650px] text-center text-[13px] leading-relaxed text-ink2">{plan.problem_summary}</p>
-        {!ids.length && <p className="mt-4 text-center text-[13px] text-ink2">下方仅根据题面整理行动建议。可补充技术名词、函数名或具体指标后重试。</p>}
+        {!ids.length && <p className="mt-4 text-center text-[13px] text-ink2">下方仅根据需求描述整理建议。可补充技术名词、函数名或具体指标后重试。</p>}
         {ids.length >= 2 && (
           <div className="mt-4 text-center">
             <Link className="text-[13px] font-medium text-accent hover:underline" target="_blank" rel="noopener" href={`/compare?ids=${ids.join(",")}`}>
-              对比这 {ids.length} 个项目 ↗
+              对比这 {ids.length} 个集合 ↗
             </Link>
           </div>
         )}
@@ -121,7 +121,7 @@ function PlanResult({ plan, name }: { plan: StrategyPlan; name: string }) {
       {ids.length > 0 && (
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
-            <CardTitle label="REFERENCE · 复用前核对接口" title="源码与参考资料" align="center" />
+            <CardTitle label="REFERENCE · 复用前核对接口" title="可复用资料与源码" align="center" />
             {!plan.reusable.some((item) => item.doc_type === "code") && <p className="mt-3 text-center text-xs text-ink3">没有匹配的源码，以下为文档依据。</p>}
             {plan.reusable.map((item) => (
               <section key={item.chunk_id} className="hairline mt-4 pt-3 text-[12.5px] leading-relaxed">
@@ -136,8 +136,8 @@ function PlanResult({ plan, name }: { plan: StrategyPlan; name: string }) {
             ))}
           </Card>
           <Card>
-            <CardTitle label="REVIEW · 历史原文" title="往年避坑指南" align="center" />
-            {!plan.pitfalls.length && <p className="mt-4 text-center text-[13px] text-ink3">匹配资料中未发现明确的风险或复盘记录。</p>}
+            <CardTitle label="REVIEW · 历史原文" title="风险与注意事项" align="center" />
+            {!plan.pitfalls.length && <p className="mt-4 text-center text-[13px] text-ink3">匹配资料中未发现明确的风险或注意事项记录。</p>}
             {plan.pitfalls.map((item) => (
               <section key={item.citation_index} className="hairline mt-4 pt-3 text-[12.5px] leading-relaxed">
                 <p className="font-medium text-ink">{source(item.citation_index).project} · {item.title}</p>
@@ -162,7 +162,7 @@ export default function StrategyPage() {
   const [error, setError] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
-  /** 编辑、换文件或请求失败后清除上一个题目的结果。 */
+  /** 编辑、换文件或请求失败后清除上一次需求的结果。 */
   function edit(value: string) {
     setProblem(value);
     setError("");
@@ -176,7 +176,7 @@ export default function StrategyPage() {
     setError("");
     setFileName(file?.name ?? "");
     if (file && file.size > 20 * 1024 * 1024) return setError("文件超过 20 MB 上限");
-    if (!file && (problem.trim().length < 10 || problem.trim().length > 20000)) return setError("请输入 10 到 20000 字有效赛题正文");
+    if (!file && (problem.trim().length < 10 || problem.trim().length > 20000)) return setError("请输入 10 到 20000 字有效需求正文");
     setBusy(true);
     try {
       const result = file ? await planStrategyFromFile(file) : await planStrategy(problem.trim());
@@ -191,24 +191,24 @@ export default function StrategyPage() {
 
   return (
     <div className="page-wrap pb-16">
-      <PageHeader kicker="STRATEGY · 备赛军师" title="备赛开局清单" description="从往届方案里找技术依据，核对源码、复盘记录和本届评分条件。" />
+      <PageHeader kicker="PLANNING · 专题规划" title="专题规划 / 调研清单" description="输入研究课题、工程需求或业务目标，从知识库生成带原文出处的参考集合、可复用资料与风险提示。" />
       <Card>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-1">
-          <label className="label-mono" htmlFor="problem">赛题正文 · {problem.length} / 20000</label>
-          <Button variant="ghost" size="sm" onClick={() => edit(SAMPLE)} disabled={busy}>填入示例赛题</Button>
+          <label className="label-mono" htmlFor="problem">需求描述 · {problem.length} / 20000</label>
+          <Button variant="ghost" size="sm" onClick={() => edit(SAMPLE)} disabled={busy}>填入示例课题</Button>
         </div>
         <Textarea id="problem" rows={5} value={problem} onChange={(e) => edit(e.target.value)} disabled={busy}
-          placeholder="粘贴题目、约束与交付要求，或直接上传赛题文件…" className="leading-relaxed" />
+          placeholder="粘贴课题、需求目标、约束与交付要求，或直接上传文档…" className="leading-relaxed" />
         <div className="mt-4 flex flex-wrap justify-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}><IconUpload size={14} />上传赛题文件</Button>
-          <Button size="sm" onClick={() => void generate()} disabled={busy}><IconCompass size={14} />生成开局清单</Button>
+          <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}><IconUpload size={14} />上传需求文档</Button>
+          <Button size="sm" onClick={() => void generate()} disabled={busy}><IconCompass size={14} />生成调研清单</Button>
         </div>
         <p className="mt-3 text-center text-[11.5px] text-ink3">上传后自动分析，不入库。支持 PDF、DOCX、PPTX、MD、TXT，最大 20 MB。</p>
         <input ref={fileRef} type="file" className="hidden" accept=".pdf,.docx,.pptx,.md,.txt" disabled={busy}
           onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void generate(file); }} />
       </Card>
       {error && <Alert tone="danger" className="mt-4">{error}</Alert>}
-      {busy && <LoadingBlock label={fileName ? "正在提取题面并查找往届资料" : "正在比对往届项目"} />}
+      {busy && <LoadingBlock label={fileName ? "正在提取需求并查找参考资料" : "正在匹配知识库参考资料"} />}
       {plan && <PlanResult plan={plan} name={fileName} />}
     </div>
   );

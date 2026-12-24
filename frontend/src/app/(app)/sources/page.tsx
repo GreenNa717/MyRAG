@@ -3,8 +3,8 @@
 /**
  * 数据源管理（管理员可编辑，成员只读）。
  *
- * NAS 不再是唯一入口：本地目录（云服务器磁盘 / U 盘 / 已挂载 NAS）、
- * S3 兼容对象存储、外部数据库表都可以登记为数据源，扫描后同样生成待审批次。
+ * 本地目录（云服务器磁盘 / U 盘 / 已挂载 NAS）、S3 兼容对象存储、外部数据库表
+ * 都可以登记为数据源。默认直通入库；每个数据源可覆写为「人工审核后入库」。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -60,6 +60,8 @@ interface FormState {
   visibility: "public" | "restricted";
   group_strategy: "top_dir" | "single";
   enabled: boolean;
+  /** 入库审核策略：inherit 继承全局默认，false 直通入库，true 人工审核 */
+  require_review: "inherit" | "false" | "true";
   root: string;
   endpoint_url: string;
   region: string;
@@ -83,6 +85,7 @@ const EMPTY_FORM: FormState = {
   visibility: "public",
   group_strategy: "top_dir",
   enabled: true,
+  require_review: "inherit",
   root: "./mock_nas",
   endpoint_url: "",
   region: "us-east-1",
@@ -114,6 +117,12 @@ function formFromSource(source: DataSource): FormState {
     visibility: source.visibility,
     group_strategy: source.group_strategy,
     enabled: source.enabled,
+    require_review:
+      source.require_review === null || source.require_review === undefined
+        ? "inherit"
+        : source.require_review
+          ? "true"
+          : "false",
     root: text("root", "./mock_nas"),
     endpoint_url: text("endpoint_url"),
     region: text("region", "us-east-1"),
@@ -165,7 +174,17 @@ function payloadFromForm(form: FormState): SourcePayload {
     visibility: form.visibility,
     group_strategy: form.group_strategy,
     enabled: form.enabled,
+    // null 表示恢复继承全局默认 INGEST_REQUIRE_REVIEW
+    require_review: form.require_review === "inherit" ? null : form.require_review === "true",
   };
+}
+
+/** 数据源卡片上的入库审核策略文案。 */
+function reviewPolicyLabel(source: DataSource): string {
+  if (source.require_review === true) return "人工审核";
+  if (source.require_review === false) return "直通入库";
+  const fallback = source.global_require_review ? "人工审核" : "直通入库";
+  return `继承默认（${fallback}）`;
 }
 
 /** 配置摘要，给卡片展示用。 */
@@ -252,7 +271,7 @@ export default function SourcesPage() {
             if (job.status === "done") {
               setMessage({
                 tone: "ok",
-                text: `扫描完成：${job.result?.message ?? "已生成待审批次"}`,
+                text: `扫描完成：${job.result?.message ?? "已完成入库处理"}`,
               });
               clearJob();
               await load();
@@ -472,7 +491,7 @@ export default function SourcesPage() {
       <PageHeader
         kicker="SOURCES · 数据源"
         title="数据源"
-        description="NAS 只是本地目录的一种挂载方式。这里统一管理本地目录、对象存储与外部数据库，扫描后同样生成待审批次。"
+        description="统一管理本地目录、对象存储与外部数据库。默认直通入库（自动去重、归入或创建集合并入队索引），也可按数据源开启人工审核。"
         actions={
           <>
             {isAdmin ? (
@@ -651,6 +670,13 @@ export default function SourcesPage() {
                   <Badge tone={source.visibility === "public" ? "ok" : "warn"}>
                     {source.visibility === "public" ? "全员可读" : "受限"}
                   </Badge>
+                  <Badge
+                    tone={
+                      source.require_review_effective ?? source.require_review ? "warn" : "ok"
+                    }
+                  >
+                    入库：{reviewPolicyLabel(source)}
+                  </Badge>
                   {!source.enabled ? <Badge tone="danger">已停用</Badge> : null}
                   {source.builtin ? <Badge>内置</Badge> : null}
                 </div>
@@ -736,7 +762,7 @@ export default function SourcesPage() {
               <Input
                 value={form.name}
                 onChange={(event) => setForm({ ...form, name: event.target.value })}
-                placeholder="如：往届竞赛资料 NAS"
+                placeholder="如：研发文档库 / 共享资料目录"
                 disabled={saving}
               />
             </Field>
@@ -776,8 +802,30 @@ export default function SourcesPage() {
                 }
                 disabled={saving}
               >
-                <option value="top_dir">顶层目录 / 前缀各成一个项目</option>
-                <option value="single">整个数据源作为一个项目</option>
+                <option value="top_dir">顶层目录 / 前缀各成一个集合</option>
+                <option value="single">整个数据源作为一个集合</option>
+              </Select>
+            </Field>
+            <Field
+              label="入库审核策略"
+              className="sm:col-span-2"
+              hint="直通模式：扫描完成后自动去重、归入或创建集合并入队索引；人工审核模式：生成待审建议单，由管理员在入库审核台确认。"
+            >
+              <Select
+                value={form.require_review}
+                onChange={(event) =>
+                  setForm({
+                    ...form,
+                    require_review: event.target.value as FormState["require_review"],
+                  })
+                }
+                disabled={saving}
+              >
+                <option value="inherit">
+                  继承全局默认（{status?.ingest?.require_review ? "人工审核后入库" : "直通入库"}）
+                </option>
+                <option value="false">直通入库（自动去重并归入/创建集合）</option>
+                <option value="true">人工审核后入库（管理员确认后入库）</option>
               </Select>
             </Field>
           </div>
@@ -821,7 +869,7 @@ export default function SourcesPage() {
                 <Input
                   value={form.prefix}
                   onChange={(event) => setForm({ ...form, prefix: event.target.value })}
-                  placeholder="competitions/"
+                  placeholder="docs/"
                   disabled={saving}
                 />
               </Field>
@@ -905,7 +953,7 @@ export default function SourcesPage() {
                   <Input
                     value={form.group_column}
                     onChange={(event) => setForm({ ...form, group_column: event.target.value })}
-                    placeholder="如 project_id"
+                    placeholder="如 collection_id"
                     disabled={saving}
                   />
                 </Field>

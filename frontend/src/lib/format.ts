@@ -61,8 +61,8 @@ export function formatPercent(value: number, digits = 1): string {
 /** 文档类型中文名。 */
 export const DOC_TYPE_LABEL: Record<string, string> = {
   code: "源码",
-  report: "报告",
-  rule: "赛题",
+  report: "文档/报告",
+  rule: "规范/说明",
   ppt: "演示",
   other: "其他",
 };
@@ -77,7 +77,7 @@ export const INDEX_STATUS_LABEL: Record<string, string> = {
   SKIPPED: "已跳过",
 };
 
-/** 项目状态中文名。 */
+/** 集合状态中文名。 */
 export const PROJECT_STATUS_LABEL: Record<string, string> = {
   pending_review: "待审核",
   draft: "整理中",
@@ -91,11 +91,17 @@ export const REVIEW_STATUS_LABEL: Record<string, string> = {
   rejected: "已退回",
 };
 
-/** 问答模式中文名。 */
+/** 会话模式中文名。 */
 export const CHAT_MODE_LABEL: Record<string, string> = {
   qa: "问答",
-  compare: "版本对比",
-  strategy: "备赛建议",
+  compare: "对比分析",
+  strategy: "专题规划",
+};
+
+/** 问答风格中文名：默认归纳引用，可切严格逐字。 */
+export const ANSWER_MODE_LABEL: Record<string, string> = {
+  grounded: "归纳引用",
+  strict_quote: "严格逐字",
 };
 
 /** 截断过长文本，保留完整语义的单位为字符。 */

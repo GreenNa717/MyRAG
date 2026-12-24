@@ -69,7 +69,7 @@ class DocumentUnit:
 
 @dataclass(slots=True)
 class ParsedBlock:
-    """兼容旧接口的解析结果块（供备赛军师上传赛题文件使用）。"""
+    """兼容旧接口的解析结果块（供专题规划上传课题/需求文件使用）。"""
 
     text: str
     page_num: int | None = None
@@ -909,7 +909,7 @@ def count_units(file_name: str, source: Any) -> int:
 
 
 def parse_document(file_name: str, raw: bytes) -> list[ParsedBlock] | None:
-    """兼容旧接口：把结构化文档一次性解析成块列表（仅用于赛题小文件）。
+    """兼容旧接口：把结构化文档一次性解析成块列表（仅用于专题规划的小文件）。
 
     返回 None 表示不需要专门解析，调用方回退到纯文本解码。
     """

@@ -1,4 +1,4 @@
-"""赛题分析只读取输入，不登记文件或写入索引。"""
+"""专题规划只读取输入，不登记文件或写入索引。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ FORMATS = {".pdf", ".docx", ".pptx", ".md", ".txt"}
 
 
 class StrategyRequest(BaseModel):
-    """先去除首尾空白，再按有效正文长度校验。"""
+    """专题规划入参：课题、工程需求或业务目标正文。"""
 
     problem_text: str = Field(min_length=10, max_length=MAX_PROBLEM_CHARS)
 
@@ -69,7 +69,7 @@ def _extract(name: str, raw: bytes) -> tuple[str, list[str]]:
         warnings.append(f"有 {skipped} 页未能提取，首个原因是{reason[:120]}。")
     text = "".join(parts).strip()
     if len(text) < 10:
-        raise DocumentParseError("未读到至少 10 字赛题正文。" + "".join(warnings))
+        raise DocumentParseError("未读到至少 10 字有效正文。" + "".join(warnings))
     return text, warnings
 
 
@@ -79,7 +79,7 @@ async def create_plan(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """根据粘贴的赛题生成清单。"""
+    """根据粘贴的课题或需求生成专题规划与调研清单。"""
     return await build_strategy_plan(
         session, body.problem_text, source_ids=await allowed_source_ids(session, user)
     )
@@ -108,6 +108,6 @@ async def create_plan_from_file(
     except DocumentParseError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(422, "赛题解析失败，请检查格式、加密或损坏情况") from exc
+        raise HTTPException(422, "文档解析失败，请检查格式、加密或损坏情况") from exc
     plan = await build_strategy_plan(session, text, source_ids=await allowed_source_ids(session, user))
     return {**plan, "warnings": warnings}

@@ -117,7 +117,7 @@ function PreviewBody({ originalId, originalExcerpt, onClose }: {
             {data.symbol_name ? <Badge tone="violet">{data.symbol_name}</Badge> : null}
           </div>
 
-          {/* 源码走高亮 + 真实行号；报告与赛题保持纯文本，避免把正文当成代码 */}
+          {/* 源码走高亮 + 真实行号；文档与规范保持纯文本，避免把正文当成代码 */}
           {data.doc_type === "code" ? (
             <CodeBlock
               code={data.content || "// 该片段没有可展示的正文"}

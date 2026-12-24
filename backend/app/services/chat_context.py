@@ -14,24 +14,27 @@ from app.models.entities import ChatMessage
 from app.services.retrieval import RetrievalHit, SearchFilters, matching_projects, visible_chunks
 
 HISTORY_TURNS = 4
-_AMBIGUOUS_PROJECT = "上一轮涉及多个项目，请指定项目名或引用编号。"
+_AMBIGUOUS_PROJECT = "上一轮涉及多个集合，请指定集合名或引用编号。"
 _AMBIGUOUS_CITATION = "请指定上一轮的一条引用编号，以便核对原文。"
 _MISSING_CITATION = "上一轮没有这个引用编号，请核对后再问。"
 _REFERENCE = re.compile(
     r"(?<!其)它|上述|前面|上面|刚才|上次|上文|前者|后者|这[个段份种项些套]|那[个段份种些套]|"
-    r"该(?:项目|方案|算法|函数|模型|文件|代码|方法)|^那.+呢[?？]?$"
+    r"该(?:项目|集合|方案|算法|函数|模型|文件|代码|方法)|^那.+呢[?？]?$"
 )
 _CONTINUE = re.compile(
     r"(?:能|请|可以)?(?:继续|展开|详细|再说|再讲|再解释|还有|具体点|再详细|然后|换个说法|举个例子)"
     r"(?:介绍|说明|一点|一下|下去|[讲说吗呢吧？?。!！ ])*"
 )
-_YEAR = re.compile(r"(?<!\d)(20\d{2})(?=\s*(?:年|省赛|国赛|校赛|市赛|届))")
-_LABEL = re.compile(r"(?:20\d{2}\s*年?\s*)?(?:国赛|省赛|校赛|市赛)\s*(?:[a-h]\s*题)?")
+_YEAR = re.compile(r"(?<!\d)(20\d{2})(?=\s*(?:年|届|级|版|期|卷|度))")
+# 通用编号标签识别：可选的年份前缀 + 最多 4 个汉字 + A-H 题 / 第 X 套（份/章/部分）
+_LABEL = re.compile(
+    r"(?:20\d{2}\s*年?\s*)?[\u3400-\u9fff]{0,4}\s*(?:[a-h]\s*题|第[一二三四五六七八九十\d]+(?:套|份|章|部分))"
+)
 _REF_NUMBER = re.compile(r"(?<![a-zA-Z0-9_)])\[(\d{1,4})\]")
 _POSITION = re.compile(r"前者|后者")
 _SHORT_DETAIL = re.compile(
     r"^(?:那|还有)?(?:平均|单次|实际|运行|时间|空间)?"
-    r"(?:耗时|复杂度|阈值|分辨率|准确率|召回率|速度|性能|原理|缺点|优点|实现方式|训练数据|竞赛满分|满分|请求方式|请求方法)"
+    r"(?:耗时|复杂度|阈值|分辨率|准确率|召回率|速度|性能|原理|缺点|优点|实现方式|训练数据|满分|请求方式|请求方法)"
 )
 
 
@@ -96,7 +99,7 @@ async def _recent_turns(session: AsyncSession, sid: uuid.UUID, filters: SearchFi
 
 
 def _project_alias(query: str, name: str) -> str:
-    # 目录名常包含年份、赛别和题号。只用完整名称或分隔出的连续名称认定项目。
+    # 目录名常包含年份、编号和题号。只用完整名称或分隔出的连续名称认定集合。
     name = normalize(name)
     aliases = [name, *re.split(r"[\W_]+", _LABEL.sub(" ", name))]
     return max((a for a in aliases if len(a) >= 3 and a in query and not a.isdigit()), key=len, default="")
@@ -113,10 +116,9 @@ def _focus(text: str) -> str:
     text = re.sub(r"(?<=率)(?:提高|提升|上升|增加|降低|下降)", " ", text)
     text = re.sub(r"(?:终止|停止)搜索", "终止", text)
     text = re.sub(r"(?:需要|应该|应当|必须)(?=创建|新建|提交|打开)", " ", text)
-    text = re.sub(r"(?:项目)?文件(?:名(?:称)?|叫什么)", " 文件 ", text)
-    text = re.sub(r"(第[一二三四五六七八九十\d]+套)", r" \1 ", text)
+    text = re.sub(r"(?:项目|集合)?文件(?:名(?:称)?|叫什么)", " 文件 ", text)
+    text = re.sub(r"(第[一二三四五六七八九十\d]+(?:套|份|章|册|期|部分))", r" \1 ", text)
     text = re.sub(r"(?:由)?几名", " ", text)
-    text = re.sub(r"(?<=选手)组成", " ", text)
     text = re.sub(r"(?:单张图?片?|图片单张)(?:推理)?(?:需要|花费)?(?=多少毫秒)", "单张 ", text)
     text = re.sub(r"(?:需要|分别|大约|大概)?(?:是多少|有多少|为多少|要多久|多久|多长时间|有几个|有多大)(?:张图片|张图)?", " ", text)
     text = re.sub(r"是?(?:怎么|如何)(?:做|实现|处理|计算|解决|避免|进行)?", " ", text)
@@ -148,6 +150,8 @@ async def prepare_question(
             text = text.replace(alias, " ")
     if years:
         text = _LABEL.sub(" ", _YEAR.sub(" ", text)).replace("年", " ")
+    else:
+        text = _LABEL.sub(" ", text)
     focus = _focus(text)
     expand = bool(_CONTINUE.fullmatch(text))
     numbers = _REF_NUMBER.findall(text)
@@ -166,7 +170,7 @@ async def prepare_question(
 
     history = await _recent_turns(session, sid, filters) if continuing else []
     if not history:
-        return Question(query, query, "", filters, clarification="当前范围内没有可接续的引用，请补充项目名、文件名或具体问题。")
+        return Question(query, query, "", filters, clarification="当前范围内没有可接续的引用，请补充集合名、文件名或具体问题。")
     last = history[-1]
     refs = last.sources
     index = 1

@@ -1,4 +1,4 @@
-"""成员管理。仅管理员可建号、改角色、办理毕业归档。"""
+"""成员管理。仅管理员可建号、改角色、停用/恢复账号。"""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class UpdateUserRequest(BaseModel):
 async def list_users(
     _: User = Depends(require_admin), session: AsyncSession = Depends(get_session)
 ) -> list[dict]:
-    """列出全部成员，包含已毕业账号（署名需要）。"""
+    """列出全部成员，包含已停用账号（历史署名需要）。"""
     rows = (await session.execute(select(User).order_by(User.created_at))).scalars().all()
     return [user_public(u) for u in rows]
 
@@ -79,7 +79,7 @@ async def update_user(
     _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """修改成员信息。设为 graduated 后该账号立即无法登录，但历史署名保留。"""
+    """修改成员信息。状态设为 graduated（已停用）后立即无法登录，但历史署名保留。"""
     user = await session.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "成员不存在")

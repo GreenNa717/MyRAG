@@ -23,7 +23,7 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     session: AsyncSession = Depends(get_session),
 ) -> User:
-    """解析 Bearer Token 并返回用户。毕业账号一律拒绝访问。"""
+    """解析 Bearer Token 并返回用户。已停用账号一律拒绝访问。"""
     if credentials is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "未登录")
 
@@ -41,7 +41,7 @@ async def get_current_user(
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在")
     if user.status != "active":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号已毕业归档，无法登录")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号已停用，无法登录")
     return user
 
 

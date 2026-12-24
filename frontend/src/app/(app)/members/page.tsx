@@ -3,11 +3,11 @@
 /**
  * 成员管理页（仅管理员）。
  *
- * 团队账号的生命周期都在这一页处理：
- *   * 建号：新队员入队时创建账号；
- *   * 改角色：在队长 / 普通队员之间切换；
- *   * 毕业归档：把离队账号置为 graduated，禁止登录但保留历史署名；
- *   * 重置密码：队员忘记密码时由管理员直接设新密码。
+ * 账号的生命周期都在这一页处理：
+ *   * 建号：新成员加入时创建账号；
+ *   * 改角色：在管理员 / 普通成员之间切换；
+ *   * 停用账号：把停用账号置为 graduated（兼容枚举），禁止登录但保留历史署名；
+ *   * 重置密码：成员忘记密码时由管理员直接设新密码。
  *
  * 页面自身不做权限判断的兜底逻辑，真正拦截在后端；这里只负责把
  * 非管理员引到一句清晰提示上，避免出现满屏报错。
@@ -33,7 +33,6 @@ const EMPTY_FORM = {
   display_name: "",
   password: "",
   role: "member" as "member" | "admin",
-  cohort_year: "",
 };
 
 export default function MembersPage() {
@@ -87,7 +86,6 @@ export default function MembersPage() {
         display_name: form.display_name.trim(),
         password: form.password,
         role: form.role,
-        cohort_year: form.cohort_year ? Number(form.cohort_year) : null,
       });
       setMembers((prev) => [...prev, created]);
       setCreateOpen(false);
@@ -136,7 +134,7 @@ export default function MembersPage() {
         <Card>
           <EmptyState
             title="没有管理权限"
-            description="成员建号、毕业归档与密码重置都由管理员处理，需要变更时找队长即可。"
+            description="成员建号、停用/恢复与密码重置都由管理员处理，需要变更时联系管理员即可。"
           />
         </Card>
       </div>
@@ -148,9 +146,9 @@ export default function MembersPage() {
   return (
     <div className="page-wrap pb-16">
       <PageHeader
-        kicker="MEMBERS · 队伍名册"
+        kicker="MEMBERS · 成员名册"
         title="成员管理"
-        description="在队成员可以登录与投递资料；毕业归档后账号立即失效，但历史署名永久保留。"
+        description="启用账号可以登录与投递资料；停用后账号立即失效，但历史署名永久保留。"
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
@@ -175,7 +173,7 @@ export default function MembersPage() {
           <CardTitle
             label="ROSTER"
             title="成员名册"
-            right={<Badge tone="ok">在队 {activeCount}</Badge>}
+            right={<Badge tone="ok">可用 {activeCount}</Badge>}
           />
 
           <div className="mt-5 flex flex-col divide-y divide-[var(--line)]">
@@ -192,10 +190,10 @@ export default function MembersPage() {
                     <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
                       <span className="text-[14px] font-medium text-ink">{member.display_name}</span>
                       <span className="font-mono text-[10.5px] text-ink3">@{member.username}</span>
-                      {graduated ? <Badge tone="neutral">已毕业</Badge> : null}
+                      {graduated ? <Badge tone="neutral">已停用</Badge> : null}
                     </div>
                     <div className="mt-1 font-mono text-[10.5px] text-ink3">
-                      {member.cohort_year ? `${member.cohort_year} 届 · ` : ""}
+                      {member.cohort_year ? `分组备注 ${member.cohort_year} · ` : ""}
                       {graduated ? "历史署名保留" : "可登录"}
                     </div>
                   </div>
@@ -214,7 +212,7 @@ export default function MembersPage() {
                       }
                       aria-label={`${member.display_name} 的角色`}
                     >
-                      <option value="member">普通队员</option>
+                      <option value="member">普通成员</option>
                       <option value="admin">管理员</option>
                     </Select>
                   </div>
@@ -237,18 +235,18 @@ export default function MembersPage() {
                       variant={graduated ? "subtle" : "danger"}
                       size="sm"
                       disabled={busy || member.id === user.id}
-                      title={member.id === user.id ? "不能把自己归档" : undefined}
+                      title={member.id === user.id ? "不能停用自己的账号" : undefined}
                       onClick={() =>
                         void patchMember(
                           member,
                           { status: graduated ? "active" : "graduated" },
                           graduated
-                            ? `${member.display_name} 已恢复在队状态`
-                            : `${member.display_name} 已办理毕业归档`,
+                            ? `${member.display_name} 已恢复启用`
+                            : `${member.display_name} 已停用`,
                         )
                       }
                     >
-                      {graduated ? "恢复在队" : "毕业归档"}
+                      {graduated ? "恢复启用" : "停用账号"}
                     </Button>
                   </div>
                 </div>
@@ -295,18 +293,18 @@ export default function MembersPage() {
       >
         <div className="flex flex-col gap-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="姓名 / 署名">
+            <Field label="姓名 / 显示名">
               <Input
                 value={form.display_name}
                 onChange={(event) => setForm({ ...form, display_name: event.target.value })}
-                placeholder="例：24届张三"
+                placeholder="例：张三"
               />
             </Field>
             <Field label="登录账号">
               <Input
                 value={form.username}
                 onChange={(event) => setForm({ ...form, username: event.target.value })}
-                placeholder="拼音或学号"
+                placeholder="拼音、工号或邮箱前缀"
                 autoComplete="off"
               />
             </Field>
@@ -318,14 +316,6 @@ export default function MembersPage() {
                 autoComplete="new-password"
               />
             </Field>
-            <Field label="届别（选填）">
-              <Input
-                value={form.cohort_year}
-                onChange={(event) => setForm({ ...form, cohort_year: event.target.value })}
-                placeholder="例：2024"
-                inputMode="numeric"
-              />
-            </Field>
           </div>
 
           <Field label="角色">
@@ -333,7 +323,7 @@ export default function MembersPage() {
               value={form.role}
               onChange={(event) => setForm({ ...form, role: event.target.value as "member" | "admin" })}
             >
-              <option value="member">普通队员</option>
+              <option value="member">普通成员</option>
               <option value="admin">管理员</option>
             </Select>
           </Field>

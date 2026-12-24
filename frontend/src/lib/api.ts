@@ -139,12 +139,17 @@ export interface ChatFilters {
   source_ids?: string[] | null;
 }
 
+/** 问答风格：grounded 归纳引用（默认）| strict_quote 严格逐字。 */
+export type AnswerMode = "grounded" | "strict_quote";
+
 /** 问答入参。 */
 export interface ChatStreamRequest {
   query: string;
   session_id?: string | null;
   mode?: "qa" | "compare" | "strategy";
   filters?: ChatFilters | null;
+  /** 为空时使用后端默认 CHAT_DEFAULT_ANSWER_MODE（默认 grounded） */
+  answer_mode?: AnswerMode | null;
 }
 
 /** 问答完成时的元数据，旧版服务无检索改写。 */
@@ -153,6 +158,7 @@ interface ChatDone {
   session_id: string;
   latency_ms: number;
   rewritten_query?: string;
+  answer_mode?: AnswerMode;
   /** 指定历史引用时跳过召回和重排，只返回前置处理耗时。 */
   retrieval?: {
     keyword?: number;
@@ -304,9 +310,9 @@ export function fetchDashboard(): Promise<DashboardSummary> {
   return request<DashboardSummary>("/api/dashboard/summary");
 }
 
-/* ------------------------------ 档案馆 ------------------------------ */
+/* ------------------------------ 知识库集合 ------------------------------ */
 
-/** 项目列表筛选条件。 */
+/** 集合列表筛选条件。 */
 export interface ProjectQuery {
   comparable?: boolean;
   offset?: number;
@@ -317,7 +323,7 @@ export interface ProjectQuery {
   limit?: number;
 }
 
-/** 查询项目卡片列表。 */
+/** 查询知识集合列表。 */
 export function listProjects(query: ProjectQuery = {}): Promise<ProjectCard[]> {
   const params = new URLSearchParams();
   if (query.comparable) params.set("comparable", "true");
@@ -331,7 +337,7 @@ export function listProjects(query: ProjectQuery = {}): Promise<ProjectCard[]> {
   return request<ProjectCard[]>(`/api/projects${suffix}`);
 }
 
-/** 项目详情（含文件清单）。 */
+/** 集合详情（含文件清单）。 */
 export function getProject(projectId: string): Promise<ProjectDetail> {
   return request<ProjectDetail>(`/api/projects/${projectId}`);
 }
@@ -345,12 +351,12 @@ export function listFileLinks(fileId: string): Promise<{ file_id: string; links:
   return request(`/api/files/${fileId}/links`);
 }
 
-/** 归档锁死项目（管理员）。 */
+/** 归档锁定集合（管理员）。 */
 export function archiveProject(projectId: string): Promise<ProjectCard> {
   return sendJson<ProjectCard>(`/api/projects/${projectId}/archive`, "POST");
 }
 
-/** 重跑索引的结果：重置了多少个文件、项目是否已进入队列。 */
+/** 重跑索引的结果：重置了多少个文件、集合是否已进入队列。 */
 export interface ReindexResult {
   project_id: string;
   project_name: string;
@@ -359,7 +365,7 @@ export interface ReindexResult {
 }
 
 /**
- * 重跑某个项目的解析与向量化（管理员）。
+ * 重跑某个集合的解析与向量化（管理员）。
  *
  * 会把 FAILED / PENDING 的文件重置后重新切分，索引失败时用它一键重试。
  */
@@ -367,7 +373,7 @@ export function reindexProject(projectId: string): Promise<ReindexResult> {
   return sendJson<ReindexResult>(`/api/projects/${projectId}/reindex`, "POST");
 }
 
-/* ------------------------------ 审核台 ------------------------------ */
+/* ------------------------------ 入库审核 ------------------------------ */
 
 /** 审核单列表。status 传 all 查全部。 */
 export function listReviews(reviewStatus = "pending"): Promise<ReviewSummary[]> {
@@ -436,6 +442,8 @@ export interface SourcePayload {
   visibility?: "public" | "restricted";
   group_strategy?: "top_dir" | "single";
   enabled?: boolean;
+  /** 入库审核策略覆写：null 继承全局默认，true 人工审核，false 直通入库 */
+  require_review?: boolean | null;
 }
 
 /** 新建数据源（管理员）。 */
@@ -523,24 +531,39 @@ export function listTools(): Promise<ToolInfo[]> {
 
 /* ------------------------------ 网页投递 ------------------------------ */
 
-/** 投递结果：生成了一条待审建议单，等管理员确认。 */
+/** 投递结果：默认直通入库已自动批准入队，开启人工审核时保留待审建议单。 */
 export interface UploadResult {
   batch_id: string;
   review_id: string;
   file_count: number;
+  project_id?: string | null;
+  auto_approved?: boolean;
   message: string;
+}
+
+/** 网页投递的可选集合归属：加入已有集合，或新建/复用指定名称的集合。 */
+export interface UploadTarget {
+  project_id?: string | null;
+  project_name?: string;
 }
 
 /**
  * 网页投递资料。
  *
- * 用 multipart 一次上传多个文件（可混入 zip），后端会自动解包并生成建议单。
+ * 用 multipart 一次上传多个文件（可混入 zip），后端自动解包、去重并入队索引
+ * （数据源开启人工审核时改为生成待审建议单）。
  * 这里不设 Content-Type，交给浏览器自动补 boundary。
  */
-export function uploadFiles(files: File[], note: string): Promise<UploadResult> {
+export function uploadFiles(
+  files: File[],
+  note: string,
+  target: UploadTarget = {},
+): Promise<UploadResult> {
   const form = new FormData();
   files.forEach((file) => form.append("files", file));
   form.append("note", note);
+  if (target.project_id) form.append("project_id", target.project_id);
+  if (target.project_name) form.append("project_name", target.project_name);
   return request<UploadResult>("/api/files/upload", { method: "POST", body: form });
 }
 
@@ -548,6 +571,8 @@ export function uploadFiles(files: File[], note: string): Promise<UploadResult> 
 const uploadProgress = new WeakMap<File, {
   userId?: string;
   note: string;
+  project_id: string;
+  project_name: string;
   upload_id: string;
   chunk_size: number;
   next: number;
@@ -566,21 +591,45 @@ async function chunkHeaders(blob: Blob): Promise<Record<string, string>> {
 /**
  * 单文件分片上传（支撑数 GB 大文档）。
  *
- * 流程：init 拿 upload_id → 逐片 PUT → complete 合并并生成审核单。
+ * 流程：init 拿 upload_id → 逐片 PUT → complete 合并并直通入库或生成审核单。
  * onProgress 回调已上传字节数与总字节数，供弹窗展示进度。
  */
 export async function uploadFileChunked(
   file: File,
   note: string,
   onProgress?: (uploaded: number, total: number) => void,
+  target: UploadTarget = {},
 ): Promise<UploadResult> {
   const userId = getCachedUser()?.id;
+  const projectId = target.project_id ?? "";
+  const projectName = target.project_name ?? "";
   let state = uploadProgress.get(file);
-  if (!state || state.note !== note || state.userId !== userId) {
+  if (
+    !state ||
+    state.note !== note ||
+    state.userId !== userId ||
+    state.project_id !== projectId ||
+    state.project_name !== projectName
+  ) {
     const init = await sendJson<{ upload_id: string; chunk_size: number }>(
-      "/api/files/upload/init", "POST", { file_name: file.name, file_size: file.size, note },
+      "/api/files/upload/init",
+      "POST",
+      {
+        file_name: file.name,
+        file_size: file.size,
+        note,
+        project_id: projectId || null,
+        project_name: projectName,
+      },
     );
-    state = { ...init, note, userId, next: 0 };
+    state = {
+      ...init,
+      note,
+      userId,
+      project_id: projectId,
+      project_name: projectName,
+      next: 0,
+    };
     uploadProgress.set(file, state);
   }
   const size = state.chunk_size;
@@ -628,7 +677,7 @@ export interface UpdateUserPayload {
   cohort_year?: number | null;
 }
 
-/** 成员列表（含已毕业账号，署名需要）。 */
+/** 成员列表（含已停用账号，历史署名需要）。 */
 export function listUsers(): Promise<User[]> {
   return request<User[]>("/api/users");
 }
@@ -638,27 +687,27 @@ export function createUser(payload: CreateUserPayload): Promise<User> {
   return sendJson<User>("/api/users", "POST", payload);
 }
 
-/** 修改成员：改角色、办毕业、重置密码。 */
+/** 修改成员：改角色、停用/恢复账号、重置密码。 */
 export function updateUser(userId: string, payload: UpdateUserPayload): Promise<User> {
   return sendJson<User>(`/api/users/${userId}`, "PATCH", payload);
 }
 
-/* ------------------------------ 多项目对比 ------------------------------ */
+/* ------------------------------ 对比分析 ------------------------------ */
 
-/** 拉取 2~3 个项目的结构化对比。 */
+/** 拉取 2~3 个集合的结构化对比。 */
 export function compareProjects(projectIds: string[]): Promise<CompareResult> {
   const params = new URLSearchParams({ project_ids: projectIds.join(",") });
   return request<CompareResult>(`/api/compare?${params.toString()}`);
 }
 
-/* ------------------------------ 备赛军师 ------------------------------ */
+/* ------------------------------ 专题规划 ------------------------------ */
 
-/** 粘贴赛题文本生成开局清单。 */
+/** 粘贴课题或需求文本生成专题规划与调研清单。 */
 export function planStrategy(problemText: string): Promise<StrategyPlan> {
   return sendJson<StrategyPlan>("/api/strategy/plan", "POST", { problem_text: problemText });
 }
 
-/** 直接上传赛题文件（PDF / Word / PPT / 文本）生成开局清单。 */
+/** 直接上传课题/需求文件（PDF / Word / PPT / 文本）生成专题规划。 */
 export function planStrategyFromFile(file: File): Promise<StrategyPlan> {
   const form = new FormData();
   form.append("file", file);

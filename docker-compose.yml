@@ -1,4 +1,4 @@
-# 竞赛团队智能档案馆 —— 一键部署编排
+# 通用 RAG 知识库 —— 一键部署编排
 #
 # 四个容器：db（PostgreSQL + pgvector）、backend（FastAPI API）、worker（索引消费者）、
 # frontend（Next.js）。索引/解析/向量化放到独立 worker，几十万页大文档不会拖慢问答接口。
@@ -20,6 +20,9 @@ x-backend-env: &backend-env
   UPLOAD_ROOT: /data/uploads
   TEMP_ROOT: /data/tmp
   AI_PROVIDER: ${AI_PROVIDER:-mock}
+  # 默认直通入库；单个数据源可在界面/API 覆写。问答默认归纳引用，可切严格逐字
+  INGEST_REQUIRE_REVIEW: ${INGEST_REQUIRE_REVIEW:-false}
+  CHAT_DEFAULT_ANSWER_MODE: ${CHAT_DEFAULT_ANSWER_MODE:-grounded}
   AI_CHAT_PROVIDER: ${AI_CHAT_PROVIDER:-}
   AI_CHAT_BASE_URL: ${AI_CHAT_BASE_URL:-}
   AI_CHAT_API_KEY: ${AI_CHAT_API_KEY:-}

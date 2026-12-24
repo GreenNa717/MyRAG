@@ -1,4 +1,4 @@
-"""按赛题筛选已有资料。项目推荐、源码和历史风险均保留逐条可复查的原句。"""
+"""专题规划：按研究课题或工程需求筛选已有资料。集合推荐、可复用资料/源码和风险提示均保留逐条可复查的原句。"""
 
 from __future__ import annotations
 
@@ -24,9 +24,10 @@ MAX_REUSABLE_ITEMS = 6
 MAX_PITFALLS = 5
 # 时间、交付格式和通用动词保留在清单中，不用于证明技术相似性。
 _BOILERPLATE = re.compile(
-    r"比赛|竞赛|省赛|国赛|赛题|题目|请设计|设计|请实现|实现|根据|基于|请使用|提出|采用|使用|利用|给定|"
-    r"要求|需要|完成|构建|开发|输入|输出|给出|提交|完整|技术报告|报告|源码|代码|答辩|文档|评分|数据集|"
-    r"数据|系统|平台|算法|方案|模型|优化|进行|支持|提供|包括|格式|结果|以下|任务是|解决|并对|并用|并|用于"
+    r"课题|题目|请设计|设计|请实现|实现|根据|基于|请使用|提出|采用|使用|利用|给定|"
+    r"要求|需要|完成|构建|开发|输入|输出|给出|提交|完整|技术报告|报告|源码|代码|验收|文档|评分|数据集|"
+    r"数据|系统|平台|算法|方案|模型|优化|进行|支持|提供|包括|格式|结果|以下|任务是|解决|并对|并用|并|用于|"
+    r"调研|目标|业务|任务书"
 )
 _GENERIC = {
     "时间",
@@ -67,13 +68,13 @@ _GENERIC = {
     "for",
 }
 _REQUIREMENT = re.compile(
-    r"至少|至多|不低于|不高于|不得|不超过|小于|大于|低于|高于|必须|禁止|评分|分值|满分|\d+\s*%"
+    r"至少|至多|不低于|不高于|不得|不超过|小于|大于|低于|高于|必须|禁止|验收|标准|指标|\d+\s*%"
 )
-_DELIVERY = re.compile(r"提交|交付|答辩|演示|附件|格式")
+_DELIVERY = re.compile(r"提交|交付|验收|演示|附件|格式")
 
 
 def _topics(text: str) -> tuple[str, ...]:
-    """从全文挑选技术词。保留标识符和靠后的要求，避免长题面前言占满检索词数。"""
+    """从全文挑选技术词。保留标识符和靠后的要求，避免长需求前言占满检索词数。"""
     tokens = terms(_BOILERPLATE.sub(" ", text), limit=len(text))
     words = [w for w in tokens if w not in _GENERIC and not w[0].isdigit()]
     if len(words) > 20:
@@ -122,7 +123,7 @@ def _best_excerpt(hit: RetrievalHit, words: tuple[str, ...]) -> str:
 
 
 async def _ranked_hits(session: AsyncSession, words: tuple[str, ...], allowed: list[str] | None):
-    """一次混合检索后按项目聚合。长赛题的要求可能由不同文档覆盖，逐段重新核对技术词。"""
+    """一次混合检索后按集合聚合。长需求的要求可能由不同文档覆盖，逐段重新核对技术词。"""
     if not words or allowed == []:
         return []
     filters = SearchFilters(source_ids=allowed)
@@ -136,7 +137,7 @@ async def _ranked_hits(session: AsyncSession, words: tuple[str, ...], allowed: l
         actual = _matched(words, quote)
         if not actual:
             continue
-        # 单个宽泛短词不足以支撑整份长赛题。强标识符和多项一致的原句优先。
+        # 单个宽泛短词不足以支撑整份长需求。强标识符和多项一致的原句优先。
         if len(actual) == 1 and len(actual[0]) == 2 and len(words) > 2:
             continue
         weight = sum(min(len(t), 6) for t in actual)
@@ -153,36 +154,36 @@ async def _ranked_hits(session: AsyncSession, words: tuple[str, ...], allowed: l
 
 
 def _checklist(text: str, similar: list[dict], assets: list[dict], risks: list[dict]) -> list[dict]:
-    """分开列出题面硬约束、历史参考和建议动作，避免把往年参数误作本届要求。"""
+    """分开列出需求硬约束、历史参考和建议动作，避免把历史参数误作当前要求。"""
     sentences = list(dict.fromkeys(s.strip() for s in re.split(r"[\n。；;]", text) if s.strip()))
     criteria = [s for s in sentences if _REQUIREMENT.search(s) and len(s) <= 260][:5]
     delivery = [s for s in sentences if _DELIVERY.search(s) and len(s) <= 260][:4]
     reuse = [
-        f"验证 {item['path']} 的 {item['symbol'] or item['line_range'] or '代码片段'} 能否处理本题样例。"
+        f"验证 {item['path']} 的 {item['symbol'] or item['line_range'] or '代码片段'} 能否处理当前需求样例。"
         for item in assets
         if item["doc_type"] == "code"
     ][:3]
-    plan = [f"对照《{item['name']}》的原文，核对适用条件与本题的区别。" for item in similar[:2]]
+    plan = [f"对照《{item['name']}》的原文，核对适用条件与当前需求的区别。" for item in similar[:2]]
     return [
         {
-            "title": "核对题面与评分条件",
-            "items": criteria or ["从题面确认输入、输出和验收指标，补齐未写明的约束。"],
+            "title": "核对需求与验收条件",
+            "items": criteria or ["从需求描述确认输入、输出和验收指标，补齐未写明的约束。"],
         },
         {"title": "选择技术路线", "items": plan + ["先用一组样例跑通输入到输出，记录耗时和结果作为基线。"]},
         {"title": "验证可复用部分", "items": reuse or ["尚无匹配源码。先定义接口，用最小样例验证实现。"]},
         {
-            "title": "安排联调和复盘",
-            "items": ["明确数据、实现、测试和答辩分工，预留一次完整演练。"]
-            + [f"为往年记录设计回归样例“{r['detail']}”" for r in risks[:2]],
+            "title": "安排实施与复盘",
+            "items": ["明确数据、实现、测试和验收分工，预留一次完整演练。"]
+            + [f"针对已有记录中的风险设计回归样例“{r['detail']}”" for r in risks[:2]],
         },
-        {"title": "交付前复核", "items": delivery + ["按本届要求核对文件格式、命名、运行步骤和截止时间。"]},
+        {"title": "交付前复核", "items": delivery + ["按需求要求核对文件格式、命名、运行步骤和截止时间。"]},
     ]
 
 
 async def build_strategy_plan(
     session: AsyncSession, problem_text: str, *, source_ids: list[str] | None = None
 ) -> dict:
-    """没有匹配时仅返回题面清单。实际显示的每条历史摘录按首次出现顺序分配角标。"""
+    """没有匹配时仅返回需求清单。实际显示的每条历史摘录按首次出现顺序分配角标。"""
     text = problem_text.strip()
     groups = await _ranked_hits(session, _topics(text), source_ids)
     ids = [pid for pid, _ in groups]
@@ -227,7 +228,7 @@ async def build_strategy_plan(
                 "citation_index": ref["index"],
             }
         )
-        # 项目复盘通常位于单独小节，优先选中命中文档的风险，标明真实出处。
+        # 历史复盘通常位于单独小节，优先选中命中文档的风险，标明真实出处。
         for hit, quote in samples[pid]["risk"]:
             if any(item["detail"] == quote for item in risks):
                 continue
@@ -244,7 +245,7 @@ async def build_strategy_plan(
                 }
             )
 
-    # 只在入选项目中取候选，先按源码、再按不同项目轮流展示，避免一个项目挤满列表。
+    # 只在入选集合中取候选，先按源码、再按不同集合轮流展示，避免一个集合挤满列表。
     pool = [
         (hit.doc_type != "code", not hit.symbol_name, rank, order, hit, quote)
         for order, (pid, matches) in enumerate(groups)

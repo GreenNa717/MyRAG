@@ -73,7 +73,7 @@ class Settings(BaseSettings):
     # 对话、重排等允许按配置降级。向量只使用档案指定的模型。
     ai_fallback_to_mock: bool = True
 
-    # 对话模型（问答、审核摘要、军师文案等）
+    # 对话模型（问答、审核摘要、专题规划文案等）
     ai_chat_provider: str = ""          # mock | openai-compatible | ollama
     ai_chat_base_url: str = ""          # 例如 https://api.deepseek.com/v1
     ai_chat_api_key: str = ""
@@ -154,6 +154,13 @@ class Settings(BaseSettings):
     retrieval_rerank_min_score: float = 0.35
     retrieval_final_top_n: int = 5
 
+    # ---------- 入库与问答 ----------
+    # 默认直通入库：上传或扫描完成后自动去重、归入或创建集合并入队索引；
+    # 单个数据源可用 require_review 覆写；设为 true 时改为人工审核后入库。
+    ingest_require_review: bool = False
+    # 默认问答风格：grounded（总结归纳 + 强引用核对）或 strict_quote（严格逐字引用）
+    chat_default_answer_mode: Literal["grounded", "strict_quote"] = "grounded"
+
     # ---------- 跨域 ----------
     # 仅放行本机与局域网私有网段的任意端口：前端换端口或另一台电脑访问时不必改代码，
     # 同时又不会对公网来源开放。生产同源部署时该正则不会命中任何外部来源。
@@ -169,7 +176,7 @@ class Settings(BaseSettings):
     # 库中没有任何用户时，自动创建该管理员账号，避免装完无法登录
     bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: str = "admin123"
-    bootstrap_admin_display_name: str = "队长"
+    bootstrap_admin_display_name: str = "管理员"
 
     # ---------- 应用级密钥 ----------
     # 用于加密数据源凭据等敏感配置，生产环境务必替换为随机长串

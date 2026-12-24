@@ -46,7 +46,7 @@ async def _bootstrap() -> None:
     settings.upload_root_path.mkdir(parents=True, exist_ok=True)
     settings.temp_root_path.mkdir(parents=True, exist_ok=True)
     if not settings.nas_root_path.is_dir():
-        logger.warning("默认 NAS 路径不可用，请检查只读挂载")
+        logger.warning("默认本地数据源路径不可用，请检查目录或挂载")
 
     async with AsyncSessionLocal() as session:
         await ensure_builtin_sources(session)
@@ -95,8 +95,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="竞赛团队资料档案馆",
-    version="0.2.0",
+    title="MyRAG 通用知识库",
+    version="0.3.0",
     lifespan=lifespan,
 )
 

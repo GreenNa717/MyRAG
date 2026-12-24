@@ -53,18 +53,18 @@ export default function LoginPage() {
       <div className="pointer-events-none absolute inset-0 blueprint opacity-30" aria-hidden="true" />
 
       <Link href="/" className="relative mb-10 flex items-baseline gap-2" title="返回首页">
-        <span className="font-serif text-[24px] font-semibold tracking-wide text-ink">析源</span>
-        <span className="label-mono">ARCHIVE · 0.1</span>
+        <span className="font-serif text-[24px] font-semibold tracking-wide text-ink">MyRAG</span>
+        <span className="label-mono">KNOWLEDGE BASE</span>
       </Link>
 
       <Card className="relative w-full max-w-[404px] p-8">
         <div className="text-center">
           <div className="label-mono">SIGN IN · 内部账号</div>
-          <h1 className="mt-2 font-serif text-[24px] font-semibold text-ink">回到档案馆</h1>
+          <h1 className="mt-2 font-serif text-[24px] font-semibold text-ink">进入知识库</h1>
           <p className="mt-2 text-[12.5px] leading-relaxed text-ink2">
-            这里存放团队历届项目的代码、报告与赛题。
+            面向个人、科研与企业的通用 RAG 知识库。
             <br />
-            登录后即可检索，并向资料提问。
+            登录后即可检索资料，并带引用溯源地向知识库提问。
           </p>
         </div>
 
@@ -99,7 +99,7 @@ export default function LoginPage() {
 
           <Button type="submit" size="lg" block disabled={submitting || !username || !password}>
             {submitting ? <Spinner size={14} className="border-bg/40 border-t-bg" /> : null}
-            {submitting ? "正在验证" : "进入档案馆"}
+            {submitting ? "正在验证" : "进入知识库"}
           </Button>
         </form>
 

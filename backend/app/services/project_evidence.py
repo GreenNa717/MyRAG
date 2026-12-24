@@ -1,4 +1,4 @@
-"""对比和军师共用的原文摘录。候选按项目和用途分别限量，展示时只引用可预览的正文。"""
+"""对比分析与专题规划共用的原文摘录。候选按集合和用途分别限量，展示时只引用可预览的正文。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from app.services.retrieval import SEARCHABLE_PROJECT_STATUS, RetrievalHit, Sear
 METHOD = re.compile(r"采用|基于|选用|通过.{1,32}实现|使用|利用|选取|引入|算法为|模型为")
 RESULT = re.compile(r"耗时|用时|延迟|内存占用|吞吐量|准确率|召回率|精度|提升|降低|缩短|优于|节省|加速|减少")
 RISK = re.compile(
-    r"不一致|不统一|不稳定|不兼容|溢出|异常|崩溃|失败|误差过大|超时|否则|丢分|缺陷|局限|教训|不足|瓶颈|踩坑|最大问题|务必|应避免|注意[：:]"
+    r"不一致|不统一|不稳定|不兼容|溢出|异常|崩溃|失败|误差过大|超时|否则|缺陷|局限|教训|不足|瓶颈|隐患|最大问题|务必|应避免|注意事项|注意[：:]"
 )
 _DEFINITION = re.compile(r"(?:async\s+)?(?:def|class|func|function|struct|interface)\s+([a-zA-Z_]\w*)")
 _IMPORT_OR_COMMENT = re.compile(
@@ -28,7 +28,7 @@ _STATEMENT = re.compile(r"\w\s*\(|\w\s*=(?!=)|^(?:return|yield|throw|raise|selec
 
 
 def comparable_project(allowed: list[str] | None):
-    """选择器和对比请求使用相同的可见性条件，避免只凭项目 ID 读取不可见的档案。"""
+    """选择器和对比请求使用相同的可见性条件，避免只凭集合 ID 读取不可见的资料。"""
     has_file = (
         select(FileAsset.id)
         .where(
@@ -107,7 +107,7 @@ def observations(hit: RetrievalHit, key: str):
 async def project_samples(
     session: AsyncSession, ids: list[str], allowed: list[str] | None, *, risk_file_ids: set[str] | None = None
 ) -> dict[str, dict[str, list[tuple[RetrievalHit, str]]]]:
-    """每项目每维度最多提取 8 个候选 ID，一次回表复查 READY、来源权限和版本。"""
+    """每集合每维度最多提取 8 个候选 ID，一次回表复查 READY、来源权限和版本。"""
     result = {pid: defaultdict(list) for pid in ids}
     if not ids or allowed == [] or (risk_file_ids is not None and not risk_file_ids):
         return result
@@ -116,7 +116,7 @@ async def project_samples(
         if risk_file_ids is not None
         else {"method": METHOD, "result": RESULT, "risk": RISK, "implementation": None}
     )
-    # 与 chunk_body 一样跳过生成的项目名和标题，防止标题反复命中而挤掉真正的正文。
+    # 与 chunk_body 一样跳过生成的集合名和标题，防止标题反复命中而挤掉真正的正文。
     content = DocumentChunk.content
     divider = "\n" + "-" * 40 + "\n"
     pos = func.strpos(content, divider)
@@ -136,7 +136,7 @@ async def project_samples(
             )
         )
         if risk_file_ids is not None:
-            # 先限定军师实际命中的文件，再取候选，避免同项目的其他报告占满名额。
+            # 先限定专题规划实际命中的文件，再取候选，避免同集合的其他文档占满名额。
             base = base.where(DocumentChunk.file_id.in_(risk_file_ids))
         for marker in kinds.values():
             if marker:

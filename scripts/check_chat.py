@@ -49,19 +49,32 @@ async def seed(root: Path, port: int, *, live_models: bool = False):
         await scan_queue.execute_scan(session, source, admin.id)
         reviews_by_date = await session.scalars(select(ReviewTask.id).order_by(ReviewTask.created_at))
         for rid in reviews_by_date.all():
-            await reviews.approve_review(rid, reviews.ApproveRequest(), admin, session)
+            review = await session.get(ReviewTask, rid)
+            # 默认直通入库的批次已自动批准并留下 approved 记录，只需处理人工审核留下的待审单
+            if review is not None and review.status == "pending":
+                await reviews.approve_review(rid, reviews.ApproveRequest(), admin, session)
         await ingest.process_pending_jobs(30)
         return user, admin, source.id
 
 
-async def ask(user, query: str, sid: str | None = None, **filters) -> tuple[dict, str, list[dict]]:
+async def ask(
+    user, query: str, sid: str | None = None, answer_mode: str | None = None, **filters
+) -> tuple[dict, str, list[dict]]:
     from app.api import chat
+    from app.core.config import settings
 
-    request = chat.ChatRequest(query=query, session_id=sid, filters=chat.ChatFilters(**filters))
+    expected_mode = answer_mode or settings.chat_default_answer_mode
+    request = chat.ChatRequest(
+        query=query,
+        session_id=sid,
+        filters=chat.ChatFilters(**filters),
+        answer_mode=answer_mode,
+    )
     response = await chat.chat_stream(request, user)
     events = [(event["event"], json.loads(event["data"])) async for event in response.body_iterator]
     assert events[0][0] == "session" and events[-1][0] == "done", events
     done = events[-1][1]
+    assert done["answer_mode"] == expected_mode
     refs = None
     answer = ""
     for kind, data in events:
@@ -74,7 +87,12 @@ async def ask(user, query: str, sid: str | None = None, **filters) -> tuple[dict
     assert answer and refs is not None
     assert citation_numbers(answer) == {r["index"] for r in refs}
     stored = (await chat.list_messages(uuid.UUID(done["session_id"]), user))[-1]
-    assert stored["content"] == answer and stored["citations"] == refs and stored["id"] == done["message_id"]
+    assert (
+        stored["content"] == answer
+        and stored["citations"] == refs
+        and stored["id"] == done["message_id"]
+        and stored["answer_mode"] == expected_mode
+    )
     return done, answer, refs
 
 
@@ -183,7 +201,7 @@ async def checks(root: Path, port: int) -> None:
             narrowed, _, _ = await ask(reader, examples[2][0])
             with patch.object(ai_client, "chat", side_effect=AssertionError("不应调用生成模型")):
                 _, answer, refs = await ask(reader, "它的耗时呢？", mixed["session_id"])
-                assert not refs and "多个项目" in answer
+                assert not refs and "多个集合" in answer
                 assert not (await ask(reader, "它的阈值呢？", interrupted["session_id"]))[2]
                 assert not (await ask(reader, "解释引用[2]", narrowed["session_id"], source_ids=[]))[2]
                 for query in ["量子计算机的发明人是谁？", "图像识别项目的采购预算是多少？", "智慧调度平台获奖奖金是多少？",
@@ -209,9 +227,12 @@ async def checks(root: Path, port: int) -> None:
                 for delta in ["没有角标的断言\n", "阈值为 0.99 [1]\n", "阈值为 0.35 [", "99]\n"]:
                     yield delta
 
+            from app.services.chat_answer import NO_EVIDENCE
+
             with patch.object(ai_client, "chat", new=bad_model):
                 _, answer, refs = await ask(reader, examples[2][0])
-                assert not refs and "0.99" not in answer and "核对" in answer
+                # grounded 模式下没有通过核对的引用时统一拒答
+                assert not refs and "0.99" not in answer and answer == NO_EVIDENCE
 
             async def second_only(messages):
                 entry = json.loads(messages[-1]["content"])["资料"][1]
@@ -238,15 +259,34 @@ async def checks(root: Path, port: int) -> None:
 
             with patch.object(ai_client, "chat", new=mixed_numbers):
                 _, answer, refs = await ask(reader, "智慧调度平台的平均耗时是多少？")
-                assert answer == "平均耗时为 0.21 秒。 [1]", answer
+                assert answer == "平均耗时为 0.21 秒 [1]", answer
 
             async def mixed_rates(messages):
                 yield "小目标召回率为 6.2 个百分点。 [1]\n小目标召回率提升 6.2%。 [1]\n小目标召回率提升 6.2 个百分点。 [1]"
 
             with patch.object(ai_client, "chat", new=mixed_rates):
                 _, answer, _ = await ask(reader, "小目标召回率提高了多少？")
-                assert answer == "小目标召回率提升 6.2 个百分点。 [1]", answer
+                assert answer == "小目标召回率提升 6.2 个百分点 [1]", answer
+
+            async def grounded_summary(messages):
+                yield "图像识别方案采用 YOLOv8 做目标检测。 [1]\n"
+                yield "训练数据由队员自行标注 3200 张，并使用余弦退火学习率。 [1]\n"
+                yield "平均耗时从 1.8 秒上升到 0.21 秒。 [1]\n"
+
+            with patch.object(ai_client, "chat", new=grounded_summary):
+                done, answer, refs = await ask(reader, "2024 省赛 B 题的图像识别方案用了哪些算法？")
+                assert done["answer_mode"] == "grounded"
+                assert "YOLOv8" in answer and "3200" in answer and "上升到" not in answer, answer
+                assert refs and [r["index"] for r in refs] == list(range(1, len(refs) + 1))
+            with patch.object(ai_client, "chat", new=grounded_summary):
+                done, answer, refs = await ask(
+                    reader, "2024 省赛 B 题的图像识别方案用了哪些算法？", answer_mode="strict_quote"
+                )
+                assert done["answer_mode"] == "strict_quote"
+                # 严格逐字模式不接受归纳性改写，整句被拒绝时返回未能核对提示
+                assert "YOLOv8 做目标检测" not in answer and answer and "0.21" not in answer, answer
             print("通过：拒绝无角标、越界和原文数值不符的结论，跨包角标仅保留实际引用并重编号")
+            print("通过：grounded 归纳总结接纳合理改写、拒绝颠倒方向，strict_quote 维持逐字严格核对")
 
             latest, _, _ = await ask(reader, examples[1][0])
             source = await session.scalar(select(DataSource).where(DataSource.id == source_id))

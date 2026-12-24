@@ -65,6 +65,8 @@ export interface ChatMessage {
   error?: string;
   latency_ms?: number;
   followUp?: boolean;
+  /** 该条回复使用的问答模式：grounded 归纳引用 / strict_quote 严格逐字 */
+  answer_mode?: string | null;
 }
 
 /** 历史会话摘要。 */
@@ -82,6 +84,7 @@ export interface StoredMessage {
   content: string;
   citations: Citation[] | null;
   rewritten_query?: string | null;
+  answer_mode?: string | null;
   created_at: string;
 }
 
@@ -96,7 +99,7 @@ export interface DashboardSummary {
   };
   review: { pending: number; oldest_waiting_hours: number | null };
   index: Record<"PENDING" | "PARSING" | "EMBEDDING" | "READY" | "FAILED" | "SKIPPED", number>;
-  /** 近 7 天索引耗时与失败项目分布。 */
+  /** 近 7 天索引耗时与失败集合分布。 */
   indexing: {
     indexed_7d: number;
     avg_seconds: number;
@@ -111,7 +114,7 @@ export interface DashboardSummary {
   };
 }
 
-/** 档案馆项目卡片。 */
+/** 知识集合卡片。字段名沿用后端 projects 结构以保持兼容。 */
 export interface ProjectCard {
   id: string;
   name: string;
@@ -127,7 +130,7 @@ export interface ProjectCard {
   created_at: string | null;
 }
 
-/** 项目内单个文件。 */
+/** 集合内单个文件。 */
 export interface ProjectFile {
   id: string;
   file_name: string;
@@ -154,7 +157,7 @@ export interface ProjectFile {
   job_error?: string | null;
 }
 
-/** 报告与源码之间的互指文件。 */
+/** 文档与源码之间的互指文件。 */
 export interface RelatedFile {
   id: string;
   chunk_id: string;
@@ -190,7 +193,7 @@ export interface FileVersion {
   created_at: string | null;
 }
 
-/** 项目详情 = 卡片信息 + 文件清单。 */
+/** 集合详情 = 卡片信息 + 文件清单。 */
 export interface ProjectDetail extends ProjectCard {
   ocr_enabled: boolean;
   files: ProjectFile[];
@@ -212,7 +215,7 @@ export interface ReviewSummary {
   created_at: string;
 }
 
-/** AI 项目卡建议。 */
+/** AI 集合卡建议。 */
 export interface ProjectProposal {
   name: string;
   competition?: string;
@@ -244,6 +247,10 @@ export interface SuggestionIssue {
 export interface AiSuggestion {
   scan_group?: string;
   project_proposal?: ProjectProposal;
+  /** 上传/扫描时指定的目标集合 id（旧记录可能没有） */
+  target_project_id?: string | null;
+  /** 该批次是否由默认直通入库自动批准 */
+  auto_approved?: boolean;
   stats?: {
     file_count?: number;
     code_count?: number;
@@ -326,6 +333,12 @@ export interface DataSource {
   enabled: boolean;
   builtin: boolean;
   group_strategy: "top_dir" | "single";
+  /** 入库审核策略覆写：null 继承全局默认，true 人工审核，false 直通入库 */
+  require_review?: boolean | null;
+  /** 生效策略（后端计算）：true 人工审核，false 直通入库 */
+  require_review_effective?: boolean;
+  /** 全局默认 INGEST_REQUIRE_REVIEW */
+  global_require_review?: boolean;
   status: string;
   last_scan_at: string | null;
   last_error: string | null;
@@ -342,12 +355,7 @@ export interface ScanJobInfo {
   status: "pending" | "running" | "done" | "failed" | "canceled";
   progress: Record<string, number | string>;
   result?: {
-    created?: Array<{
-      batch_id: string;
-      origin_path: string;
-      file_count: number;
-      issue_count: number;
-    }>;
+    created?: Array<ScanCreatedBatch>;
     message?: string;
   };
   error: string | null;
@@ -357,17 +365,24 @@ export interface ScanJobInfo {
   finished_at: string | null;
 }
 
+/** 扫描入库产出的单个批次：直通模式带 auto_approved 与集合信息，人工审核模式等待处理。 */
+export interface ScanCreatedBatch {
+  batch_id: string;
+  review_id?: string;
+  origin_path: string;
+  file_count: number;
+  issue_count: number;
+  project_id?: string | null;
+  project_name?: string | null;
+  auto_approved?: boolean;
+}
+
 /** 数据源扫描结果（异步模式带 job_id，同步模式带 created）。 */
 export interface SourceScanResult {
   job_id?: string;
   status?: string;
   progress?: Record<string, number | string>;
-  created: Array<{
-    batch_id: string;
-    origin_path: string;
-    file_count: number;
-    issue_count: number;
-  }>;
+  created: ScanCreatedBatch[];
   message: string;
 }
 
@@ -445,6 +460,11 @@ export interface SystemStatus {
     profiles: EmbeddingProfileInfo[];
   };
   sources: number;
+  /** 入库与问答默认策略（旧版后端可能缺省）。 */
+  ingest?: {
+    require_review: boolean;
+    default_answer_mode: "grounded" | "strict_quote";
+  };
 }
 
 /** 工具注册表条目。 */
@@ -455,20 +475,20 @@ export interface ToolInfo {
   allowed: boolean;
 }
 
-/* ------------------------------ 多项目对比 ------------------------------ */
+/* ------------------------------ 对比分析 ------------------------------ */
 
-/** 对比表格的一行：一个维度在各项目上的取值。 */
+/** 对比表格的一行：一个维度在各集合上的取值。 */
 export interface CompareRow {
   key: string;
   label: string;
   values: string[];
-  /** 各项目取值是否不同，用于前端高亮差异行。 */
+  /** 各集合取值是否不同，用于前端高亮差异行。 */
   diff: boolean;
   incomplete: boolean;
   sources: (ProjectCitation | null)[] | null;
 }
 
-/** 对比和军师均以可在预览中查到的连续原句定位。 */
+/** 对比分析和专题规划均以可在预览中查到的连续原句定位。 */
 export interface ProjectCitation extends Citation {
   project_id: string;
   file_name: string;
@@ -476,7 +496,7 @@ export interface ProjectCitation extends Citation {
   symbol_name: string | null;
 }
 
-/** 单个项目的对比素材。 */
+/** 单个集合的对比素材。 */
 export interface CompareProject {
   id: string;
   name: string;
@@ -493,7 +513,7 @@ export interface CompareProject {
   key_files: string[];
 }
 
-/** 多项目对比接口的完整返回值。 */
+/** 对比分析接口的完整返回值。 */
 export interface CompareResult {
   projects: CompareProject[];
   rows: CompareRow[];
@@ -501,9 +521,9 @@ export interface CompareResult {
   differences: string[];
 }
 
-/* ------------------------------ 备赛军师 ------------------------------ */
+/* ------------------------------ 专题规划 ------------------------------ */
 
-/** 相似往届项目。 */
+/** 知识库中与课题/需求相关的参考集合。 */
 export interface StrategyProject {
   project_id: string;
   citation_index: number;
@@ -528,7 +548,7 @@ export interface StrategyReuse {
   score: number;
 }
 
-/** 历史踩坑点。 */
+/** 历史风险与注意事项。 */
 export interface StrategyPitfall {
   title: string;
   project_id: string;
@@ -543,7 +563,7 @@ export interface StrategyChecklistGroup {
   items: string[];
 }
 
-/** 《备赛开局清单》完整结构。 */
+/** 《专题规划 / 调研清单》完整结构。 */
 export interface StrategyPlan {
   problem_summary: string;
   warnings: string[];

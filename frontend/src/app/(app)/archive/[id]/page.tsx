@@ -1,10 +1,10 @@
 "use client";
 
 /**
- * 项目详情页。
+ * 集合详情页。
  *
- * 展示项目卡片信息与文件清单、索引状态；
- * 管理员可以对未归档项目执行「归档锁死」，锁死后任何成员都不能再修改。
+ * 展示集合卡片信息与文件清单、索引状态；
+ * 管理员可以对未归档集合执行「归档锁定」，锁定后任何成员都不能再修改。
  */
 
 import Link from "next/link";
@@ -55,7 +55,7 @@ export default function ProjectDetailPage() {
     try {
       setProject(await getProject(projectId));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "项目读取失败");
+      setError(err instanceof Error ? err.message : "集合读取失败");
     } finally {
       setLoading(false);
     }
@@ -96,7 +96,7 @@ export default function ProjectDetailPage() {
     try {
       await archiveProject(project.id);
       setArchiveOpen(false);
-      setNotice("项目已归档锁死，文件与元数据都不再允许修改。");
+      setNotice("集合已归档锁定，文件与元数据都不再允许修改。");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "归档失败");
@@ -108,7 +108,7 @@ export default function ProjectDetailPage() {
   if (loading) {
     return (
       <div className="page-wrap pb-16">
-        <LoadingBlock label="正在打开项目" />
+        <LoadingBlock label="正在打开集合" />
       </div>
     );
   }
@@ -116,12 +116,12 @@ export default function ProjectDetailPage() {
   if (error || !project) {
     return (
       <div className="page-wrap pb-16">
-        <PageHeader kicker="ARCHIVE · 项目详情" title="打不开这个项目" description={error ?? undefined} />
+        <PageHeader kicker="LIBRARY · 集合详情" title="打不开这个集合" description={error ?? undefined} />
         <div className="flex justify-center">
           <Link href="/archive">
             <Button variant="outline" size="sm">
               <IconArrowLeft size={14} />
-              返回档案馆
+              返回知识库
             </Button>
           </Link>
         </div>
@@ -144,21 +144,21 @@ export default function ProjectDetailPage() {
           className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-ink3 transition-colors duration-150 hover:text-ink2"
         >
           <IconArrowLeft size={13} />
-          返回档案馆
+          返回知识库
         </Link>
       </div>
 
       <PageHeader
         className="pt-4"
-        kicker={`ARCHIVE · ${project.year ?? "未标年份"} · ${project.source === "manual" ? "手工建项" : "AI 建项"}`}
+        kicker={`LIBRARY · ${project.year ?? "未标年份"} · ${project.source === "manual" ? "手工创建" : "自动创建"}`}
         title={project.name}
-        description={project.summary ?? "这个项目还没有摘要，文件清单已经整理在下面。"}
+        description={project.summary ?? "这个集合还没有摘要，文件清单已经整理在下面。"}
         actions={
           <>
             <Link href="/chat">
               <Button size="sm" variant="outline">
                 <IconChat size={14} />
-                就这个项目提问
+                就这个集合提问
               </Button>
             </Link>
             <Button variant="ghost" size="sm" onClick={() => void load()}>
@@ -168,7 +168,7 @@ export default function ProjectDetailPage() {
             {user.role === "admin" && !archived ? (
               <Button size="sm" variant="danger" onClick={() => setArchiveOpen(true)}>
                 <IconLock size={14} />
-                归档锁死
+                归档锁定
               </Button>
             ) : null}
           </>
@@ -186,7 +186,7 @@ export default function ProjectDetailPage() {
       ) : null}
       {archived ? (
         <Alert tone="info" className="mb-4">
-          该项目已于 {formatDateTime(project.locked_at)} 归档锁死，只读可检索。
+          该集合已于 {formatDateTime(project.locked_at)} 归档锁定，只读可检索。
         </Alert>
       ) : null}
 
@@ -225,7 +225,7 @@ export default function ProjectDetailPage() {
         </div>
 
         <p className="hairline mt-5 pt-3 text-center font-mono text-[10.5px] text-ink3">
-          建项 {formatDateTime(project.created_at)}
+          创建 {formatDateTime(project.created_at)}
           {project.locked_at ? ` · 锁定 ${formatDateTime(project.locked_at)}` : ""}
         </p>
       </Card>
@@ -245,7 +245,7 @@ export default function ProjectDetailPage() {
         </div>
 
         {project.files.length === 0 ? (
-          <p className="px-5 py-12 text-center text-[12.5px] text-ink3">项目里还没有文件。</p>
+          <p className="px-5 py-12 text-center text-[12.5px] text-ink3">集合里还没有文件。</p>
         ) : (
           <ul>
             {project.files.map((file, index) => (
@@ -316,7 +316,7 @@ export default function ProjectDetailPage() {
       </Card>
 
       <p className="mt-6 text-center text-[11.5px] leading-relaxed text-ink3">
-        档案馆对所有数据源只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。
+        知识库对所有数据源只读：这里的所有操作只改数据库索引，不会移动或覆盖原始文件。
       </p>
 
       {history && !preview ? (
@@ -329,8 +329,8 @@ export default function ProjectDetailPage() {
         open={archiveOpen}
         onClose={() => setArchiveOpen(false)}
         title="归档后不可再修改"
-        kicker="LOCK · 归档锁死"
-        description="文件依旧可被检索与引用，只是项目信息与文件归属全部冻结。"
+        kicker="LOCK · 归档锁定"
+        description="文件依旧可被检索与引用，只是集合信息与文件归属全部冻结。"
         footer={
           <>
             <Button variant="ghost" onClick={() => setArchiveOpen(false)} disabled={archiving}>
@@ -344,7 +344,7 @@ export default function ProjectDetailPage() {
         }
       >
         <p className="text-center text-[12.5px] leading-relaxed text-ink2">
-          即将锁死「{project.name}」。归档后普通成员不能再修改项目，管理员也不能再向该项目追加文件。
+          即将锁定「{project.name}」。归档后普通成员不能再修改集合，管理员也不能再向该集合追加文件。
         </p>
       </Modal>
     </div>

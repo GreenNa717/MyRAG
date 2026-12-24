@@ -28,9 +28,9 @@ export default function LandingPage() {
       <div className="cursor-layer" id="cursor-layer" aria-hidden="true" />
 
       <header className="topbar">
-        <a className="brand" data-draw="ingest" href="/" aria-label="析源首页">
-          <b>析源</b>
-          <span>NAS ARCHIVE · 0.1</span>
+        <a className="brand" data-draw="ingest" href="/" aria-label="MyRAG 首页">
+          <b>MyRAG</b>
+          <span>RAG KNOWLEDGE BASE · 1.0</span>
         </a>
         <div className="top-actions">
           <nav className="top-links" data-draw="chunk" aria-label="页面导航">
@@ -43,7 +43,7 @@ export default function LandingPage() {
             <span>◐ 宣纸</span>
           </button>
           <a className="tbtn tbtn-primary" data-draw="cite" href="/login">
-            进入档案馆 →
+            进入知识库 →
           </a>
         </div>
       </header>
@@ -58,11 +58,11 @@ export default function LandingPage() {
               </div>
               <h1 id="build-title" data-draw="rerank" data-speed="26">每句回答，都有出处</h1>
               <p className="sub" id="build-sub" data-draw="chunk">
-                把 NAS、云盘和数据库里的资料，变成可检索、可引用的回答。
+                把本地目录、对象存储和数据库里的资料，变成可检索、可引用的回答。
               </p>
               <div className="cta">
                 <a className="btn btn-solid" id="build-primary" data-draw="verify" href="/login">
-                  进入档案馆 →
+                  进入知识库 →
                 </a>
                 <a className="btn btn-line" id="build-secondary" data-draw="cite" href="#metrics">
                   查看实测 ↓
@@ -77,7 +77,7 @@ export default function LandingPage() {
                   <i />
                   <i />
                 </span>
-                <span className="tab">析源工作台</span>
+                <span className="tab">MyRAG 工作台</span>
                 <span className="mock-tools">
                   <button
                     className="icon-btn"
@@ -96,8 +96,8 @@ export default function LandingPage() {
 
               <div className="mock-body">
                 <aside className="mock-side" data-draw="ingest" aria-label="数据源">
-                  <div className="side-item active">NAS 归档</div>
-                  <div className="side-item">2024省赛B题</div>
+                  <div className="side-item active">本地资料库</div>
+                  <div className="side-item">产品需求文档</div>
                   <div className="side-item">技术报告.md</div>
                   <div className="side-chip">BM25 + RRF</div>
                 </aside>
@@ -322,7 +322,7 @@ export default function LandingPage() {
                 </p>
                 <div className="viz tw" data-speed="3">
                   <div className="page-row">
-                    <span>省赛B题.pdf</span>
+                    <span>可行性报告.pdf</span>
                     <span className="page-bar">
                       <i style={{ width: "72%" }} />
                     </span>
@@ -397,19 +397,19 @@ export default function LandingPage() {
 
               <article className="bcard w7" data-draw="verify">
                 <h3 className="tw" data-speed="14">
-                  审核台与权限
+                  入库审核与权限
                 </h3>
                 <p className="desc tw" data-speed="7">
-                  批次审批后入库，数据源分级授权，关键操作留痕。
+                  默认直通入库，可按数据源开启人工审核；分级授权，关键操作留痕。
                 </p>
                 <div className="viz tw" data-speed="3">
                   <div className="review-row">
-                    <span>2024省赛B题</span>
+                    <span>产品需求文档</span>
                     <span className="badge ok">已通过</span>
                     <span>128 分块</span>
                   </div>
                   <div className="review-row">
-                    <span>课程设计归档</span>
+                    <span>项目资料归档</span>
                     <span className="badge warn">待审核</span>
                     <span>42 分块</span>
                   </div>
@@ -489,7 +489,7 @@ export default function LandingPage() {
                   文档接入
                 </span>
                 <span className="cn tw" data-speed="7">
-                  扫描 NAS / 跳过依赖
+                  扫描目录 / 跳过依赖
                 </span>
               </button>
               <button className="node" type="button" data-index="1" data-draw="chunk" style={nodeStyle("#5eead4")}>
@@ -686,13 +686,13 @@ export default function LandingPage() {
             <div className="cta-card" data-draw="embed">
               <div className="cta-head">
                 <div className="kicker tw" data-speed="10">
-                  开始使用 · 析源 0.1
+                  开始使用 · MyRAG 1.0
                 </div>
                 <h2 className="tw" data-speed="20">
-                  开始使用析源
+                  开始使用 MyRAG
                 </h2>
                 <p className="tw" data-speed="7">
-                  接入资料源，审核入库，然后直接提问。
+                  接入资料源，直通或审核入库，然后直接提问。
                 </p>
               </div>
               <div className="start-steps">
@@ -712,10 +712,10 @@ export default function LandingPage() {
                     02
                   </span>
                   <b className="tw" data-speed="12">
-                    审核入库
+                    直通或审核入库
                   </b>
                   <p className="tw" data-speed="7">
-                    批次审批、解析、向量化
+                    自动去重、归入集合、解析向量化
                   </p>
                 </div>
                 <div className="step" data-draw="cite">
@@ -726,13 +726,13 @@ export default function LandingPage() {
                     带引用问答
                   </b>
                   <p className="tw" data-speed="7">
-                    混合检索、逐句引用、拒答
+                    归纳引用 / 严格逐字、无依据拒答
                   </p>
                 </div>
               </div>
               <div className="cta-actions">
                 <a className="btn btn-light tw" data-draw="bm25" data-speed="8" href="/login">
-                  进入档案馆 →
+                  进入知识库 →
                 </a>
                 <a className="btn btn-ghost tw" data-draw="chunk" data-speed="8" href="/sources">
                   管理数据源
@@ -747,7 +747,7 @@ export default function LandingPage() {
         <div className="wrap footer-grid">
           <div className="footer-brand" data-draw="ingest">
             <b className="tw" data-speed="10">
-              析源
+              MyRAG
             </b>
             <span className="tw" data-speed="7">
               资料只读 · 引用可查
@@ -764,7 +764,7 @@ export default function LandingPage() {
               主题
             </a>
             <a className="tw" data-speed="7" href="/login">
-              进入档案馆
+              进入知识库
             </a>
           </div>
           <div className="footer-copy tw" data-draw="cite" data-speed="6">

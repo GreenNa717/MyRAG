@@ -45,7 +45,7 @@ async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户名或密码不正确")
     if user.status != "active":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号已毕业归档，无法登录")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "该账号已停用，无法登录")
 
     token = create_access_token(str(user.id), {"role": user.role})
     return {"token": token, "user": user_public(user)}

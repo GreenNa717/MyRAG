@@ -40,12 +40,12 @@ interface NavItem {
 /** 全站导航表。顺序即侧栏顺序：先日常使用，再管理与维护。 */
 const NAV_ITEMS: NavItem[] = [
   { href: "/chat", label: "对话", en: "CHAT", icon: IconChat },
-  { href: "/dashboard", label: "仪表盘", en: "DASHBOARD", icon: IconDashboard },
-  { href: "/review", label: "审核台", en: "REVIEW", icon: IconReview, adminOnly: true },
+  { href: "/archive", label: "知识库", en: "LIBRARY", icon: IconArchive },
   { href: "/sources", label: "数据源", en: "SOURCES", icon: IconServer },
-  { href: "/archive", label: "档案馆", en: "ARCHIVE", icon: IconArchive },
-  { href: "/compare", label: "项目对比", en: "COMPARE", icon: IconCompare },
-  { href: "/strategy", label: "备赛军师", en: "STRATEGY", icon: IconCompass },
+  { href: "/compare", label: "对比分析", en: "COMPARE", icon: IconCompare },
+  { href: "/strategy", label: "专题规划", en: "PLANNING", icon: IconCompass },
+  { href: "/dashboard", label: "仪表盘", en: "DASHBOARD", icon: IconDashboard },
+  { href: "/review", label: "入库审核", en: "REVIEW", icon: IconReview, adminOnly: true },
   { href: "/members", label: "成员管理", en: "MEMBERS", icon: IconUsers, adminOnly: true },
 ];
 
@@ -58,8 +58,8 @@ function isActive(pathname: string, href: string): boolean {
 function Brand() {
   return (
     <Link href="/" className="group flex items-baseline gap-2" title="回到首页">
-      <span className="font-serif text-[21px] font-semibold tracking-wide text-ink">析源</span>
-      <span className="label-mono transition-colors duration-150 group-hover:text-ink2">ARCHIVE · 0.1</span>
+      <span className="font-serif text-[21px] font-semibold tracking-wide text-ink">MyRAG</span>
+      <span className="label-mono transition-colors duration-150 group-hover:text-ink2">KNOWLEDGE BASE</span>
     </Link>
   );
 }
@@ -101,7 +101,7 @@ export function AppShell({
       <aside className="hidden w-[240px] shrink-0 flex-col border-r border-line bg-surface/60 px-4 py-5 lg:flex">
         <div className="px-2">
           <Brand />
-          <div className="mt-2 text-[11.5px] text-ink3">竞赛团队资料档案馆</div>
+          <div className="mt-2 text-[11.5px] text-ink3">通用 RAG 知识库</div>
         </div>
 
         <nav className="mt-8 flex flex-col gap-1">
